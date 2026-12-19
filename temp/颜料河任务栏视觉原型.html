@@ -1,0 +1,799 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>颜料河任务栏 — 视觉与涨落交互原型</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    :root {
+      --bg: #0f141e;
+      --panel: #161d2b;
+      --border: rgba(255, 255, 255, 0.10);
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-text: #082f49;
+    }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      -webkit-font-smoothing: antialiased;
+    }
+    .shell {
+      width: 100%;
+      max-width: 1040px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      font-size: 13px;
+    }
+    .btn-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .pill-btn {
+      border: none;
+      cursor: pointer;
+      padding: 6px 12px;
+      border-radius: 7px;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--muted);
+      background: transparent;
+      transition: all 0.16s ease;
+    }
+    .pill-btn:hover {
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.06);
+    }
+    .pill-btn.active {
+      background: var(--accent);
+      color: var(--accent-text);
+    }
+    .sliders {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 16px;
+      color: var(--muted);
+      font-size: 12.5px;
+    }
+    .sliders label {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .sliders input[type="range"] {
+      width: 84px;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    .desktop-frame {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      min-height: 360px;
+      max-height: 620px;
+      border-radius: 12px;
+      overflow: hidden;
+      background: #131c2e;
+      border: 1px solid var(--border);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+      user-select: none;
+    }
+    .wallpaper-layer {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    .win-app {
+      position: absolute;
+      box-shadow: 0 18px 45px rgba(10, 18, 35, 0.34), 0 0 0 1px rgba(15, 23, 42, 0.08);
+      transition:
+        left 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+        top 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+        width 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+        height 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+        border-radius 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+        opacity 0.24s ease,
+        transform 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+        background-color 0.4s ease,
+        color 0.4s ease;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      background: #ffffff;
+      color: #1e293b;
+    }
+    .win-app.state-desktop {
+      left: 22%; top: 16%; width: 56%; height: 60%;
+      border-radius: 10px; opacity: 0;
+      transform: scale(0.94) translateY(14px);
+      pointer-events: none;
+    }
+    .win-app.state-small {
+      left: 18%; top: 10%; width: 64%; height: 66%;
+      border-radius: 10px; opacity: 1;
+      transform: scale(1) translateY(0);
+    }
+    .win-app.state-max {
+      left: 0; top: 0; width: 100%; height: calc(100% - 44px);
+      border-radius: 0; opacity: 1;
+      transform: scale(1) translateY(0);
+      box-shadow: none;
+    }
+    .win-header {
+      height: 34px;
+      padding: 0 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid rgba(15, 23, 42, 0.06);
+      background: rgba(248, 250, 252, 0.85);
+      flex-shrink: 0;
+      transition: background-color 0.35s ease;
+    }
+    .win-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 500;
+      opacity: 0.78;
+    }
+    .win-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 2px;
+      background: #0ea5e9;
+      display: inline-block;
+    }
+    .win-ctrls {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      font-size: 12px;
+      opacity: 0.55;
+    }
+    .win-ctrls span {
+      cursor: pointer;
+      padding: 2px 4px;
+    }
+    .win-ctrls span:hover { opacity: 1; }
+    .win-body {
+      flex: 1;
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .skeleton {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      max-width: 460px;
+    }
+    .sk-line {
+      height: 10px;
+      border-radius: 5px;
+      background: currentColor;
+      opacity: 0.10;
+    }
+    .sk-title {
+      height: 14px;
+      width: 200px;
+      border-radius: 6px;
+      background: currentColor;
+      opacity: 0.16;
+    }
+    .win-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-top: 12px;
+      border-top: 1px solid rgba(128, 128, 128, 0.12);
+      font-size: 12px;
+      opacity: 0.48;
+    }
+    .river-canvas {
+      position: absolute;
+      left: 0;
+      bottom: 0;
+      width: 100%;
+      height: 46px;
+      pointer-events: none;
+      display: block;
+    }
+    .taskbar-icons {
+      position: absolute;
+      left: 0;
+      bottom: 0;
+      width: 100%;
+      height: 44px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      pointer-events: none;
+    }
+    .tb-center {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+    }
+    .tb-icon {
+      width: 18px;
+      height: 18px;
+      border-radius: 4px;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+      position: relative;
+      display: inline-block;
+    }
+    .tb-icon.round { border-radius: 50%; }
+    .active-pill {
+      position: absolute;
+      bottom: -8px;
+      left: 50%;
+      transform: translateX(-50%);
+      height: 2.5px;
+      width: 14px;
+      border-radius: 2px;
+      background: #0ea5e9;
+      transition: width 0.3s ease, opacity 0.3s ease;
+    }
+    .tb-tray {
+      position: absolute;
+      right: 14px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 11.5px;
+      line-height: 1.18;
+      color: rgba(255, 255, 255, 0.94);
+      text-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+      transition: color 0.7s ease, text-shadow 0.7s ease;
+    }
+    .tb-tray.dark-text {
+      color: rgba(18, 28, 46, 0.88);
+      text-shadow: 0 1px 3px rgba(255, 255, 255, 0.65);
+    }
+    .tb-clock {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+    .tb-date {
+      opacity: 0.75;
+      font-size: 10px;
+    }
+    .note {
+      text-align: center;
+      font-size: 12px;
+      color: var(--muted);
+      opacity: 0.8;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="topbar">
+      <div class="btn-group" id="sceneBtns">
+        <button data-scene="desktop" class="pill-btn">桌面</button>
+        <button data-scene="small" class="pill-btn">白·小窗口</button>
+        <button data-scene="max-white" class="pill-btn active">全屏(白)</button>
+        <button data-scene="max-warm" class="pill-btn">切软件(暖)</button>
+        <button data-scene="max-dark" class="pill-btn">切软件(深)</button>
+      </div>
+
+      <div class="sliders">
+        <label>
+          <span>河流流速</span>
+          <input id="flowSlider" type="range" min="0.1" max="1.0" step="0.05" value="0.28" />
+        </label>
+        <label>
+          <span>涨落慵懒度</span>
+          <input id="paceSlider" type="range" min="0.4" max="1.6" step="0.1" value="1.0" />
+        </label>
+      </div>
+    </div>
+
+    <div class="desktop-frame" id="frame">
+      <canvas class="wallpaper-layer" id="wpCanvas"></canvas>
+
+      <div class="win-app state-max" id="winApp">
+        <div class="win-header" id="winHeader">
+          <div class="win-title-wrap">
+            <span class="win-dot" id="winDot"></span>
+            <span id="winTitle">颜料河任务栏视觉原型 — 反复切换“白·小窗口 / 全屏(白)”或中途打断观察涨落</span>
+          </div>
+          <div class="win-ctrls">
+            <span id="btnMin" title="回桌面">—</span>
+            <span id="btnMax" title="切换小窗口/全屏">▢</span>
+            <span id="btnClose" title="回桌面">✕</span>
+          </div>
+        </div>
+        <div class="win-body">
+          <div class="skeleton">
+            <div class="sk-title"></div>
+            <div class="sk-line" style="width: 100%"></div>
+            <div class="sk-line" style="width: 82%"></div>
+            <div class="sk-line" style="width: 64%"></div>
+          </div>
+          <div class="win-footer">
+            <span>退潮未完成时切回全屏，会带着水流的惯性自然衔接流回来</span>
+            <span style="font-family: monospace" id="tideReadout">100%</span>
+          </div>
+        </div>
+      </div>
+
+      <canvas class="river-canvas" id="riverCanvas"></canvas>
+
+      <div class="taskbar-icons">
+        <div class="tb-center">
+          <svg width="18" height="18" viewBox="0 0 16 16" fill="none">
+            <rect x="1" y="1" width="6.2" height="6.2" rx="1" fill="#38bdf8"/>
+            <rect x="8.8" y="1" width="6.2" height="6.2" rx="1" fill="#38bdf8"/>
+            <rect x="1" y="8.8" width="6.2" height="6.2" rx="1" fill="#0ea5e9"/>
+            <rect x="8.8" y="8.8" width="6.2" height="6.2" rx="1" fill="#0ea5e9"/>
+          </svg>
+          <span class="tb-icon" style="background: rgba(251, 191, 36, 0.95)"></span>
+          <span class="tb-icon round" style="background: rgba(14, 165, 233, 0.95)">
+            <span id="activePill" class="active-pill"></span>
+          </span>
+          <span class="tb-icon" style="background: rgba(129, 140, 248, 0.95)"></span>
+          <span class="tb-icon" style="background: rgba(52, 211, 153, 0.95)"></span>
+          <span class="tb-icon" style="background: rgba(251, 113, 133, 0.95)"></span>
+        </div>
+
+        <div class="tb-tray dark-text" id="tbTray">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="19.5" r="1" fill="currentColor"/>
+          </svg>
+          <div class="tb-clock">
+            <div id="clockTime">22:51</div>
+            <div class="tb-date" id="clockDate">2026/12/19</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="note">离线独立原型文件 · 可随时双击在浏览器中打开对比与调参</div>
+  </div>
+
+  <script>
+    const frame = document.getElementById('frame');
+    const wpCanvas = document.getElementById('wpCanvas');
+    const wpCtx = wpCanvas.getContext('2d');
+    const riverCanvas = document.getElementById('riverCanvas');
+    const winApp = document.getElementById('winApp');
+    const winHeader = document.getElementById('winHeader');
+    const winDot = document.getElementById('winDot');
+    const tbTray = document.getElementById('tbTray');
+    const activePill = document.getElementById('activePill');
+    const tideReadout = document.getElementById('tideReadout');
+    const sceneBtns = document.querySelectorAll('#sceneBtns button');
+    const paceSlider = document.getElementById('paceSlider');
+    const flowSlider = document.getElementById('flowSlider');
+
+    // Sync clock display with current local time
+    function updateClock() {
+      const d = new Date();
+      const pad = n => String(n).padStart(2, '0');
+      document.getElementById('clockTime').textContent = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      document.getElementById('clockDate').textContent = `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
+    }
+    updateClock();
+    setInterval(updateClock, 15000);
+
+    const THEMES = {
+      white: {
+        bg: '#ffffff', headerBg: 'rgba(248, 250, 252, 0.85)', text: '#1e293b', dot: '#0ea5e9',
+        rgb: [0.99, 0.995, 1.0], mid: [0.80, 0.89, 0.98], darkTray: true
+      },
+      warm: {
+        bg: '#fdf6ec', headerBg: 'rgba(248, 237, 224, 0.88)', text: '#4a3728', dot: '#f59e0b',
+        rgb: [0.99, 0.94, 0.87], mid: [0.94, 0.80, 0.68], darkTray: true
+      },
+      dark: {
+        bg: '#151b28', headerBg: 'rgba(17, 22, 34, 0.92)', text: '#cbd5e1', dot: '#818cf8',
+        rgb: [0.10, 0.14, 0.23], mid: [0.24, 0.32, 0.50], darkTray: false
+      }
+    };
+
+    let isFullscreen = true;
+    let activeTheme = THEMES.white;
+    let targetWin = [...THEMES.white.rgb];
+    let currWin = [...THEMES.white.rgb];
+    let targetMid = [...THEMES.white.mid];
+    let currMid = [...THEMES.white.mid];
+
+    let tide = 1.0;
+    let tideVel = 0.0;
+    let targetTide = 1.0;
+    let laziness = parseFloat(paceSlider.value);
+    let flowSpeed = parseFloat(flowSlider.value);
+
+    paceSlider.addEventListener('input', () => { laziness = parseFloat(paceSlider.value); });
+    flowSlider.addEventListener('input', () => { flowSpeed = parseFloat(flowSlider.value); });
+
+    const mouse = { x: 0.5, energy: 0, targetE: 0, lastX: 0.5 };
+
+    function applyThemeVisuals(t) {
+      activeTheme = t;
+      targetWin = [...t.rgb];
+      targetMid = [...t.mid];
+      winApp.style.backgroundColor = t.bg;
+      winApp.style.color = t.text;
+      winHeader.style.backgroundColor = t.headerBg;
+      winDot.style.backgroundColor = t.dot;
+    }
+
+    function setScene(scene) {
+      sceneBtns.forEach(b => b.classList.toggle('active', b.dataset.scene === scene));
+
+      if (scene === 'desktop') {
+        isFullscreen = false;
+        targetTide = 0.0;
+        winApp.className = 'win-app state-desktop';
+        activePill.style.width = '0px';
+        activePill.style.opacity = '0';
+      } else if (scene === 'small') {
+        isFullscreen = false;
+        targetTide = 0.0;
+        applyThemeVisuals(THEMES.white);
+        winApp.className = 'win-app state-small';
+        activePill.style.width = '6px';
+        activePill.style.opacity = '0.9';
+      } else {
+        isFullscreen = true;
+        targetTide = 1.0;
+        const nextTheme = scene === 'max-warm' ? THEMES.warm : (scene === 'max-dark' ? THEMES.dark : THEMES.white);
+        applyThemeVisuals(nextTheme);
+        winApp.className = 'win-app state-max';
+        activePill.style.width = '14px';
+        activePill.style.opacity = '1';
+      }
+    }
+
+    sceneBtns.forEach(b => b.addEventListener('click', () => setScene(b.dataset.scene)));
+    document.getElementById('btnMin').addEventListener('click', () => setScene('desktop'));
+    document.getElementById('btnClose').addEventListener('click', () => setScene('desktop'));
+    document.getElementById('btnMax').addEventListener('click', () => {
+      setScene(isFullscreen ? 'small' : 'max-white');
+    });
+
+    frame.addEventListener('mousemove', e => {
+      const rect = frame.getBoundingClientRect();
+      const nx = (e.clientX - rect.left) / rect.width;
+      const distBottom = rect.height - (e.clientY - rect.top);
+      if (distBottom < 80) {
+        const sp = Math.min(1, Math.abs(nx - mouse.lastX) * 14);
+        mouse.x = nx;
+        mouse.targetE = Math.min(1, mouse.targetE + sp * 0.25);
+      }
+      mouse.lastX = nx;
+    });
+
+    // --- Scenic Wallpaper Engine Backdrop ---
+    let wpW = 0, wpH = 0;
+    function drawWallpaper(t) {
+      const sky = wpCtx.createLinearGradient(0, 0, wpW * 0.2, wpH);
+      sky.addColorStop(0, '#16284a');
+      sky.addColorStop(0.45, '#2b4f7e');
+      sky.addColorStop(0.74, '#6b8ab3');
+      sky.addColorStop(1, '#264062');
+      wpCtx.fillStyle = sky;
+      wpCtx.fillRect(0, 0, wpW, wpH);
+
+      const sx = wpW * (0.66 + Math.sin(t * 0.08) * 0.03);
+      const sy = wpH * 0.65;
+      const sun = wpCtx.createRadialGradient(sx, sy, 6, sx, sy, wpW * 0.48);
+      sun.addColorStop(0, 'rgba(255, 206, 162, 0.50)');
+      sun.addColorStop(0.42, 'rgba(220, 146, 148, 0.22)');
+      sun.addColorStop(1, 'rgba(40, 68, 112, 0)');
+      wpCtx.fillStyle = sun;
+      wpCtx.fillRect(0, 0, wpW, wpH);
+
+      wpCtx.beginPath();
+      wpCtx.moveTo(0, wpH);
+      wpCtx.lineTo(0, wpH * 0.72);
+      wpCtx.bezierCurveTo(wpW * 0.20, wpH * 0.56, wpW * 0.38, wpH * 0.74, wpW * 0.58, wpH * 0.62);
+      wpCtx.bezierCurveTo(wpW * 0.78, wpH * 0.52, wpW * 0.90, wpH * 0.68, wpW, wpH * 0.61);
+      wpCtx.lineTo(wpW, wpH);
+      wpCtx.closePath();
+      wpCtx.fillStyle = 'rgba(22, 37, 64, 0.72)';
+      wpCtx.fill();
+
+      const lakeY = wpH * 0.77;
+      const lake = wpCtx.createLinearGradient(0, lakeY, wpW, wpH);
+      lake.addColorStop(0, '#213e66');
+      lake.addColorStop(0.45, '#37628f');
+      lake.addColorStop(0.75, '#666284');
+      lake.addColorStop(1, '#294870');
+      wpCtx.fillStyle = lake;
+      wpCtx.fillRect(0, lakeY, wpW, wpH - lakeY);
+
+      for (let i = 0; i < 7; i++) {
+        const rx = wpW * (0.52 + i * 0.045 + Math.sin(t * 0.65 + i) * 0.02);
+        const ry = lakeY + 7 + i * 9;
+        const rw = 54 - i * 4;
+        wpCtx.fillStyle = `rgba(255, 210, 175, ${(0.14 - i * 0.015).toFixed(3)})`;
+        wpCtx.beginPath();
+        wpCtx.ellipse(rx, ry, rw, 2.5, 0, 0, Math.PI * 2);
+        wpCtx.fill();
+      }
+    }
+
+    // --- WebGL Long-Stream Pigment River Shader ---
+    // Use standard premultipliedAlpha: true + (col * alpha, alpha) so Edge/Chrome/Electron all composite identically!
+    const gl = riverCanvas.getContext('webgl', { alpha: true, premultipliedAlpha: true, antialias: true });
+
+    const vsSrc = `
+      attribute vec2 a_pos;
+      varying vec2 v_uv;
+      void main() {
+        v_uv = a_pos * 0.5 + 0.5;
+        gl_Position = vec4(a_pos, 0.0, 1.0);
+      }
+    `;
+
+    const fsSrc = `
+      precision highp float;
+      varying vec2 v_uv;
+
+      uniform float u_time;
+      uniform float u_tide;
+      uniform float u_attached;
+      uniform float u_mouseX;
+      uniform float u_mouseE;
+      uniform vec3 u_winCol;
+      uniform vec3 u_midCol;
+
+      float hash(vec2 p) {
+        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+      }
+      float noise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+          mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x),
+          f.y
+        );
+      }
+
+      float longStream(
+        vec2 uv, float tFlow, float tDrift,
+        float startA, float endB,
+        float baseY, float ampY, float waveFreq, float wavePhase,
+        float maxHalfW, float flowRate, float layerLift
+      ) {
+        float shift = 0.045 * sin(tDrift + wavePhase);
+        float A = startA + shift;
+        float B = endB + shift;
+
+        float s = (uv.x - A) / max(0.2, (B - A));
+        if (s <= 0.0 || s >= 1.0) return 0.0;
+
+        float taperIn  = smoothstep(0.0, 0.28, s);
+        float taperOut = 1.0 - smoothstep(0.72, 1.0, s);
+        float taper = taperIn * taperOut;
+
+        float md = abs(uv.x - u_mouseX);
+        float stir = exp(-md * md * 20.0) * u_mouseE * 0.045 * sin(uv.x * 8.0 - tFlow + wavePhase);
+
+        float xRad = uv.x * 6.28318;
+        float undul = 0.68 * sin(xRad * waveFreq - tFlow * flowRate + wavePhase)
+                    + 0.32 * sin(xRad * (waveFreq * 1.61) - tFlow * flowRate * 0.65 + wavePhase * 2.1);
+
+        float yRiseOffset = (1.0 - layerLift) * 0.32;
+        float cy = (baseY - yRiseOffset) + ampY * undul + stir;
+
+        float innerFlow = 0.78 + 0.22 * noise(vec2(uv.x * 5.2 - tFlow * flowRate * 0.65, uv.y * 2.0 + wavePhase));
+        float widthMod  = 0.72 + 0.28 * sin(xRad * (waveFreq * 0.85) - tFlow * flowRate * 0.9 + wavePhase + 1.2);
+
+        float halfW = maxHalfW * taper * widthMod * (0.25 + 0.75 * layerLift);
+        if (halfW <= 0.002) return 0.0;
+
+        float dist = abs(uv.y - cy);
+        float feather = halfW * 1.15 + 0.032;
+        float body = 1.0 - smoothstep(max(0.0, halfW - feather * 0.55), halfW + feather, dist);
+        float halo = exp(-(dist * dist) / max(0.001, (halfW + feather * 0.5) * (halfW + feather * 0.5) * 1.4));
+
+        return clamp(mix(body, halo, 0.68) * innerFlow * taper * smoothstep(0.0, 0.25, layerLift), 0.0, 1.0);
+      }
+
+      void main() {
+        if (u_tide <= 0.001) {
+          gl_FragColor = vec4(0.0);
+          return;
+        }
+
+        float x = v_uv.x;
+        float y = v_uv.y;
+        float tFlow = u_time;
+        float tDrift = u_time * 0.07;
+
+        float tideWave = 0.14 * sin(x * 4.4 - tFlow * 0.95)
+                       + 0.08 * sin(x * 7.6 - tFlow * 0.62 + 1.7)
+                       - (x - 0.5) * 0.16;
+
+        float localTide = clamp(u_tide * 1.18 - 0.08 + tideWave * sin(u_tide * 3.14159), 0.0, 1.0);
+
+        float liftBase = smoothstep(0.00, 0.62, localTide);
+        float liftMid  = smoothstep(0.16, 0.82, localTide);
+        float liftTop  = smoothstep(0.36, 0.96, localTide) * (0.25 + 0.75 * u_attached);
+
+        float freeWave = 0.09 * sin(x * 5.2 - tFlow * 0.85) + 0.05 * sin(x * 8.4 - tFlow * 0.55 + 1.1);
+        float surfaceY = mix(localTide * 1.04 - 0.04 + freeWave, localTide * 1.20 - 0.02, u_attached);
+        float featherSpan = mix(0.38, 0.22, u_attached);
+        float sLow = max(0.0, surfaceY - featherSpan);
+        float sHigh = max(sLow + 0.04, surfaceY + 0.06);
+        float surfaceMask = 1.0 - smoothstep(sLow, sHigh, y);
+
+        float detachTopFade = 1.0 - smoothstep(0.58 + freeWave * 0.8, 1.0, y);
+        surfaceMask *= mix(detachTopFade, 1.0, u_attached);
+
+        vec3 wpDeep     = vec3(0.20, 0.36, 0.56);
+        vec3 wpBlue     = vec3(0.29, 0.50, 0.73);
+        vec3 wpSkyMist  = vec3(0.50, 0.70, 0.87);
+        vec3 wpLavender = vec3(0.49, 0.53, 0.72);
+        vec3 wpPeach    = vec3(0.87, 0.72, 0.68);
+
+        float bedCurrent = noise(vec2(x * 3.8 - tFlow * 0.22, y * 1.6));
+        vec3 col = mix(wpDeep, wpBlue, 0.42 + 0.36 * bedCurrent + 0.22 * y);
+
+        float c1 = longStream(v_uv, tFlow, tDrift, -0.35, 1.35, 0.30, 0.16, 0.62, 0.5, 0.24, 0.58, liftBase);
+        col = mix(col, wpSkyMist, c1 * 0.80);
+
+        float c2 = longStream(v_uv, tFlow, tDrift, -0.40, 1.40, 0.18, 0.13, 0.50, 2.8, 0.21, 0.46, liftBase);
+        col = mix(col, wpLavender, c2 * 0.64);
+
+        float c3 = longStream(v_uv, tFlow, tDrift, -0.30, 1.35, 0.58, 0.17, 0.72, 1.6, 0.21, 0.66, liftMid);
+        col = mix(col, u_midCol, c3 * 0.82);
+
+        float hWarm = longStream(v_uv, tFlow, tDrift, 0.28, 1.45, 0.34, 0.16, 0.58, 4.4, 0.18, 0.54, liftMid);
+        col = mix(col, wpPeach, hWarm * 0.58);
+
+        float hBlueHigh = longStream(v_uv, tFlow, tDrift, -0.35, 0.86, 0.72, 0.17, 0.68, 3.5, 0.16, 0.60, liftMid);
+        col = mix(col, wpSkyMist, hBlueHigh * 0.74);
+
+        float wMain = longStream(v_uv, tFlow, tDrift, -0.35, 1.35, 0.88, 0.13, 0.56, 2.2, 0.22, 0.64, liftTop);
+        col = mix(col, u_winCol, wMain * 0.92);
+
+        float wSub = longStream(v_uv, tFlow, tDrift, 0.10, 1.40, 0.68, 0.15, 0.78, 5.1, 0.14, 0.72, liftTop);
+        float awayFade = smoothstep(0.22, 0.62, y);
+        col = mix(col, u_winCol, wSub * awayFade * 0.76);
+
+        float seamMelt = smoothstep(0.88, 1.0, y) * liftTop * u_attached;
+        col = mix(col, u_winCol, seamMelt * 0.68);
+
+        float riverPresence = smoothstep(0.0, 0.22, localTide);
+        float alpha = clamp(surfaceMask * riverPresence, 0.0, 1.0);
+
+        gl_FragColor = vec4(col * alpha, alpha);
+      }
+    `;
+
+    function compile(type, src) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      return s;
+    }
+
+    let prog = null, locs = {};
+    if (gl) {
+      prog = gl.createProgram();
+      gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
+      gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
+      gl.linkProgram(prog);
+      gl.useProgram(prog);
+
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, -1,1, 1,-1, 1,1]), gl.STATIC_DRAW);
+      const aPos = gl.getAttribLocation(prog, 'a_pos');
+      gl.enableVertexAttribArray(aPos);
+      gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+      ['u_time','u_tide','u_attached','u_mouseX','u_mouseE','u_winCol','u_midCol'].forEach(n => {
+        locs[n] = gl.getUniformLocation(prog, n);
+      });
+    }
+
+    function resize() {
+      const rect = frame.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      wpW = rect.width;
+      wpH = rect.height;
+      wpCanvas.width = Math.max(1, Math.floor(wpW * dpr));
+      wpCanvas.height = Math.max(1, Math.floor(wpH * dpr));
+      wpCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      riverCanvas.width = Math.max(1, Math.floor(wpW * dpr));
+      riverCanvas.height = Math.max(1, Math.floor(46 * dpr));
+      if (gl) gl.viewport(0, 0, riverCanvas.width, riverCanvas.height);
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    let simTime = 0;
+    let wallTime = 0;
+    let attached = 1.0;
+    let lastNow = performance.now();
+    function tick(now) {
+      const dt = Math.min(0.05, (now - lastNow) * 0.001);
+      lastNow = now;
+      wallTime += dt;
+      const motionBoost = 1.0 + Math.abs(tideVel) * 1.4;
+      simTime += dt * (flowSpeed * 1.45) * motionBoost;
+
+      const targetAttach = isFullscreen ? 1.0 : 0.0;
+      const attachRate = isFullscreen ? 4.5 : 8.5;
+      attached += (targetAttach - attached) * Math.min(1, dt * attachRate);
+
+      const omega = (targetTide > tide ? 2.1 : 1.75) / laziness;
+      const accel = (targetTide - tide) * omega * omega - 2.0 * omega * tideVel;
+      tideVel += accel * dt;
+      tide += tideVel * dt;
+      if (tide < 0.001 && targetTide === 0 && Math.abs(tideVel) < 0.01) { tide = 0; tideVel = 0; }
+      if (tide > 0.999 && targetTide === 1 && Math.abs(tideVel) < 0.01) { tide = 1; tideVel = 0; }
+      tide = Math.max(0, Math.min(1, tide));
+
+      const wantDarkText = tide > 0.52 && activeTheme.darkTray;
+      tbTray.className = wantDarkText ? 'tb-tray dark-text' : 'tb-tray';
+      tideReadout.textContent = Math.round(tide * 100) + '%';
+
+      for (let i = 0; i < 3; i++) {
+        currWin[i] += (targetWin[i] - currWin[i]) * Math.min(1, dt * 2.2);
+        currMid[i] += (targetMid[i] - currMid[i]) * Math.min(1, dt * 2.2);
+      }
+
+      mouse.targetE *= Math.pow(0.25, dt);
+      mouse.energy += (mouse.targetE - mouse.energy) * Math.min(1, dt * 5.0);
+
+      drawWallpaper(wallTime);
+
+      if (gl && prog) {
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.uniform1f(locs.u_time, simTime);
+        gl.uniform1f(locs.u_tide, tide);
+        gl.uniform1f(locs.u_attached, attached);
+        gl.uniform1f(locs.u_mouseX, mouse.x);
+        gl.uniform1f(locs.u_mouseE, mouse.energy);
+        gl.uniform3fv(locs.u_winCol, currWin);
+        gl.uniform3fv(locs.u_midCol, currMid);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      }
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  </script>
+</body>
+</html>
