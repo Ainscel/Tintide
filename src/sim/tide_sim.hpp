@@ -13,6 +13,8 @@ struct TideStats {
     float maxTide = 0.0f;
     float avgVelocity = 0.0f;
     bool bowWaveActive = false;
+    float maxBowStrength = 0.0f;
+    float bowDirection = 0.0f; // -1 left, 0 none, +1 right
 };
 
 class TideSim {
@@ -28,11 +30,16 @@ public:
     ) noexcept;
 
     [[nodiscard]] float SampleTideAt(float normalizedX) const noexcept;
+    [[nodiscard]] const std::array<float, kTideSampleCount>& HeightField() const noexcept { return tideH_; }
     [[nodiscard]] float SwellCenter() const noexcept { return swellCenter_; }
     [[nodiscard]] float DrainCenter() const noexcept { return drainCenter_; }
+    [[nodiscard]] float SimTime() const noexcept { return simTime_; }
+    [[nodiscard]] float Attached() const noexcept { return attached_; }
+    [[nodiscard]] float ShorelineSmooth() const noexcept { return shorelineSmooth_; }
 
 private:
     float NextRandomUnit() noexcept;
+    void TriggerDirectionShift(bool goingUp) noexcept;
 
     std::array<float, kTideSampleCount> tideH_{};
     std::array<float, kTideSampleCount> tideV_{};
@@ -49,6 +56,7 @@ private:
     float surgeAge_ = 10.0f;
     float calmElapsed_ = 0.0f;
     bool wasMaximized_ = false;
+    bool hadActiveDip_ = false;
     std::uint32_t rngState_ = 0x54696E74u;
 };
 
