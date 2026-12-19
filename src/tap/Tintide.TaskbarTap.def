@@ -1,0 +1,4 @@
+LIBRARY Tintide.TaskbarTap
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE

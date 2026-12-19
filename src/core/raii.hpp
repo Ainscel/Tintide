@@ -1,0 +1,274 @@
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <Windows.h>
+#include <objbase.h>
+
+#include <utility>
+
+namespace tintide {
+
+class UniqueHandle {
+public:
+    UniqueHandle() noexcept = default;
+    explicit UniqueHandle(HANDLE handle) noexcept : handle_(Normalize(handle)) {}
+    ~UniqueHandle() noexcept { Reset(); }
+
+    UniqueHandle(const UniqueHandle&) = delete;
+    UniqueHandle& operator=(const UniqueHandle&) = delete;
+
+    UniqueHandle(UniqueHandle&& other) noexcept
+        : handle_(std::exchange(other.handle_, nullptr)) {}
+
+    UniqueHandle& operator=(UniqueHandle&& other) noexcept {
+        if (this != &other) {
+            Reset();
+            handle_ = std::exchange(other.handle_, nullptr);
+        }
+        return *this;
+    }
+
+    void Reset(HANDLE newHandle = nullptr) noexcept {
+        if (handle_ != nullptr) {
+            ::CloseHandle(handle_);
+        }
+        handle_ = Normalize(newHandle);
+    }
+
+    [[nodiscard]] HANDLE Get() const noexcept { return handle_; }
+    [[nodiscard]] HANDLE* Put() noexcept {
+        Reset();
+        return &handle_;
+    }
+    [[nodiscard]] explicit operator bool() const noexcept { return handle_ != nullptr; }
+
+private:
+    static HANDLE Normalize(HANDLE handle) noexcept {
+        return (handle == INVALID_HANDLE_VALUE) ? nullptr : handle;
+    }
+
+    HANDLE handle_ = nullptr;
+};
+
+class UniqueModule {
+public:
+    UniqueModule() noexcept = default;
+    explicit UniqueModule(HMODULE module) noexcept : module_(module) {}
+    ~UniqueModule() noexcept { Reset(); }
+
+    UniqueModule(const UniqueModule&) = delete;
+    UniqueModule& operator=(const UniqueModule&) = delete;
+
+    UniqueModule(UniqueModule&& other) noexcept
+        : module_(std::exchange(other.module_, nullptr)) {}
+
+    UniqueModule& operator=(UniqueModule&& other) noexcept {
+        if (this != &other) {
+            Reset();
+            module_ = std::exchange(other.module_, nullptr);
+        }
+        return *this;
+    }
+
+    void Reset(HMODULE newModule = nullptr) noexcept {
+        if (module_ != nullptr) {
+            ::FreeLibrary(module_);
+        }
+        module_ = newModule;
+    }
+
+    [[nodiscard]] HMODULE Get() const noexcept { return module_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return module_ != nullptr; }
+
+private:
+    HMODULE module_ = nullptr;
+};
+
+class UniqueRegKey {
+public:
+    UniqueRegKey() noexcept = default;
+    explicit UniqueRegKey(HKEY key) noexcept : key_(key) {}
+    ~UniqueRegKey() noexcept { Reset(); }
+
+    UniqueRegKey(const UniqueRegKey&) = delete;
+    UniqueRegKey& operator=(const UniqueRegKey&) = delete;
+
+    UniqueRegKey(UniqueRegKey&& other) noexcept
+        : key_(std::exchange(other.key_, nullptr)) {}
+
+    UniqueRegKey& operator=(UniqueRegKey&& other) noexcept {
+        if (this != &other) {
+            Reset();
+            key_ = std::exchange(other.key_, nullptr);
+        }
+        return *this;
+    }
+
+    void Reset(HKEY newKey = nullptr) noexcept {
+        if (key_ != nullptr) {
+            ::RegCloseKey(key_);
+        }
+        key_ = newKey;
+    }
+
+    [[nodiscard]] HKEY Get() const noexcept { return key_; }
+    [[nodiscard]] HKEY* Put() noexcept {
+        Reset();
+        return &key_;
+    }
+    [[nodiscard]] explicit operator bool() const noexcept { return key_ != nullptr; }
+
+private:
+    HKEY key_ = nullptr;
+};
+
+class UniqueWinEventHook {
+public:
+    UniqueWinEventHook() noexcept = default;
+    explicit UniqueWinEventHook(HWINEVENTHOOK hook) noexcept : hook_(hook) {}
+    ~UniqueWinEventHook() noexcept { Reset(); }
+
+    UniqueWinEventHook(const UniqueWinEventHook&) = delete;
+    UniqueWinEventHook& operator=(const UniqueWinEventHook&) = delete;
+
+    UniqueWinEventHook(UniqueWinEventHook&& other) noexcept
+        : hook_(std::exchange(other.hook_, nullptr)) {}
+
+    UniqueWinEventHook& operator=(UniqueWinEventHook&& other) noexcept {
+        if (this != &other) {
+            Reset();
+            hook_ = std::exchange(other.hook_, nullptr);
+        }
+        return *this;
+    }
+
+    void Reset(HWINEVENTHOOK newHook = nullptr) noexcept {
+        if (hook_ != nullptr) {
+            ::UnhookWinEvent(hook_);
+        }
+        hook_ = newHook;
+    }
+
+    [[nodiscard]] HWINEVENTHOOK Get() const noexcept { return hook_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return hook_ != nullptr; }
+
+private:
+    HWINEVENTHOOK hook_ = nullptr;
+};
+
+class UniqueLocalMem {
+public:
+    UniqueLocalMem() noexcept = default;
+    explicit UniqueLocalMem(HLOCAL mem) noexcept : mem_(mem) {}
+    ~UniqueLocalMem() noexcept { Reset(); }
+
+    UniqueLocalMem(const UniqueLocalMem&) = delete;
+    UniqueLocalMem& operator=(const UniqueLocalMem&) = delete;
+
+    UniqueLocalMem(UniqueLocalMem&& other) noexcept
+        : mem_(std::exchange(other.mem_, nullptr)) {}
+
+    UniqueLocalMem& operator=(UniqueLocalMem&& other) noexcept {
+        if (this != &other) {
+            Reset();
+            mem_ = std::exchange(other.mem_, nullptr);
+        }
+        return *this;
+    }
+
+    void Reset(HLOCAL newMem = nullptr) noexcept {
+        if (mem_ != nullptr) {
+            ::LocalFree(mem_);
+        }
+        mem_ = newMem;
+    }
+
+    [[nodiscard]] HLOCAL Get() const noexcept { return mem_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return mem_ != nullptr; }
+
+private:
+    HLOCAL mem_ = nullptr;
+};
+
+class UniqueSid {
+public:
+    UniqueSid() noexcept = default;
+    explicit UniqueSid(PSID sid) noexcept : sid_(sid) {}
+    ~UniqueSid() noexcept { Reset(); }
+
+    UniqueSid(const UniqueSid&) = delete;
+    UniqueSid& operator=(const UniqueSid&) = delete;
+
+    void Reset(PSID newSid = nullptr) noexcept {
+        if (sid_ != nullptr) {
+            ::LocalFree(sid_);
+        }
+        sid_ = newSid;
+    }
+
+    [[nodiscard]] PSID Get() const noexcept { return sid_; }
+    [[nodiscard]] PSID* Put() noexcept {
+        Reset();
+        return &sid_;
+    }
+    [[nodiscard]] explicit operator bool() const noexcept { return sid_ != nullptr; }
+
+private:
+    PSID sid_ = nullptr;
+};
+
+class UniqueBstr {
+public:
+    UniqueBstr() noexcept = default;
+    explicit UniqueBstr(BSTR value) noexcept : value_(value) {}
+    ~UniqueBstr() noexcept { Reset(); }
+
+    UniqueBstr(const UniqueBstr&) = delete;
+    UniqueBstr& operator=(const UniqueBstr&) = delete;
+
+    void Reset(BSTR newValue = nullptr) noexcept {
+        if (value_ != nullptr) {
+            ::SysFreeString(value_);
+        }
+        value_ = newValue;
+    }
+
+    [[nodiscard]] BSTR Get() const noexcept { return value_; }
+    [[nodiscard]] BSTR* Put() noexcept {
+        Reset();
+        return &value_;
+    }
+    [[nodiscard]] explicit operator bool() const noexcept { return value_ != nullptr; }
+
+private:
+    BSTR value_ = nullptr;
+};
+
+class CoInitGuard {
+public:
+    explicit CoInitGuard(DWORD coInitFlags = COINIT_APARTMENTTHREADED) noexcept
+        : hr_(::CoInitializeEx(nullptr, coInitFlags)) {}
+
+    ~CoInitGuard() noexcept {
+        if (SUCCEEDED(hr_)) {
+            ::CoUninitialize();
+        }
+    }
+
+    CoInitGuard(const CoInitGuard&) = delete;
+    CoInitGuard& operator=(const CoInitGuard&) = delete;
+
+    [[nodiscard]] HRESULT Result() const noexcept { return hr_; }
+    [[nodiscard]] bool Succeeded() const noexcept { return SUCCEEDED(hr_); }
+
+private:
+    HRESULT hr_ = E_FAIL;
+};
+
+} // namespace tintide

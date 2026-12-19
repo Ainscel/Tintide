@@ -1,2 +1,12 @@
 *.md
-prd/
+docs/
+temp/
+
+# Build outputs & runtime artifacts
+build/
+out/
+logs/
+.vs/
+*.pdb
+*.ilk
+*.user

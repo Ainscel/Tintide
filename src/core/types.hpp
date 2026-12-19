@@ -1,0 +1,110 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace tintide {
+
+inline constexpr std::size_t kTideSampleCount = 64;
+
+struct RgbColor {
+    float r = 0.0f;
+    float g = 0.0f;
+    float b = 0.0f;
+};
+
+struct WindowPalette {
+    RgbColor winRgb{0.99f, 0.995f, 1.0f};
+    RgbColor midRgb{0.80f, 0.89f, 0.98f};
+};
+
+struct WallpaperPalette {
+    RgbColor deep{0.20f, 0.36f, 0.56f};
+    RgbColor blue{0.29f, 0.50f, 0.73f};
+    RgbColor skyMist{0.50f, 0.70f, 0.87f};
+    RgbColor lavender{0.49f, 0.53f, 0.72f};
+    RgbColor peach{0.87f, 0.72f, 0.68f};
+};
+
+inline WindowPalette ResolvePresetPalette(std::string_view presetName) noexcept {
+    if (presetName == "warm") {
+        return WindowPalette{
+            RgbColor{0.99f, 0.93f, 0.84f},
+            RgbColor{0.95f, 0.78f, 0.64f}
+        };
+    }
+    if (presetName == "dark") {
+        return WindowPalette{
+            RgbColor{0.10f, 0.14f, 0.23f},
+            RgbColor{0.24f, 0.32f, 0.52f}
+        };
+    }
+    if (presetName == "mint") {
+        return WindowPalette{
+            RgbColor{0.91f, 0.98f, 0.95f},
+            RgbColor{0.64f, 0.88f, 0.83f}
+        };
+    }
+    // Default: "white"
+    return WindowPalette{
+        RgbColor{0.99f, 0.995f, 1.0f},
+        RgbColor{0.80f, 0.89f, 0.98f}
+    };
+}
+
+enum class FrameRateTier : std::uint8_t {
+    Sleep0Fps = 0,
+    Calm30Fps = 1,
+    Active60Fps = 2
+};
+
+struct DippedWindow {
+    float left = 0.0f;            // Normalized [0, 1] across taskbar width
+    float right = 0.0f;           // Normalized [0, 1] across taskbar width
+    float penetrationPx = 0.0f;   // Depth below taskbar top edge in pixels
+    float taskbarHeightPx = 46.0f;
+    float vxNormalized = 0.0f;    // Horizontal velocity in taskbar-widths/sec
+    float vyPixels = 0.0f;        // Vertical velocity in px/sec (+down, -up)
+};
+
+struct DesktopSnapshot {
+    bool hasMaximizedWindow = false;
+    bool isSuppressed = false;         // Lock screen, monitor off, fullscreen game/video, or paused
+    bool systemUsesLightTheme = false; // true => dark taskbar text, false => white taskbar text
+    std::uint32_t taskbarWidthPx = 1920;
+    std::uint32_t taskbarHeightPx = 48;
+    std::vector<DippedWindow> dippedWindows;
+    std::string colorPreset = "white";
+    float mouseX = 0.5f;
+    float mouseEnergy = 0.0f;          // Reserved; fixed to 0.0 in Stage 1
+};
+
+struct RenderFrame {
+    // 64 x 1 RGBA8 texture bytes: R = localTide, G = localFull, B = 0, A = 255
+    std::array<std::uint8_t, kTideSampleCount * 4> tideTexBytes{};
+    float maxTide = 0.0f;
+    float avgTide = 0.0f;
+    float avgVelocity = 0.0f;
+    float simTime = 0.0f;
+    float attached = 0.0f;
+    float shorelineSmooth = 1.0f;
+    float mouseX = 0.5f;
+    float mouseEnergy = 0.0f;
+
+    RgbColor prevWin{0.99f, 0.995f, 1.0f};
+    RgbColor prevMid{0.80f, 0.89f, 0.98f};
+    RgbColor nextWin{0.99f, 0.995f, 1.0f};
+    RgbColor nextMid{0.80f, 0.89f, 0.98f};
+    float swapT = 1.0f;
+    float prevSeed = 0.0f;
+    float currSeed = 0.0f;
+
+    WallpaperPalette wallpaper{};
+    bool systemUsesLightTheme = false;
+    FrameRateTier targetFpsTier = FrameRateTier::Calm30Fps;
+};
+
+} // namespace tintide

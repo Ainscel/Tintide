@@ -1,0 +1,62 @@
+#pragma once
+
+#include <guiddef.h>
+
+#include <cstdint>
+
+namespace tintide::tap {
+
+// Fixed CLSID for Tintide.TaskbarTap.dll COM activation via InitializeXamlDiagnosticsEx.
+// {9E72A4D1-6B3C-4F18-9A42-5C31E8D7B204}
+inline constexpr CLSID kTintideTapClsid = {
+    0x9e72a4d1,
+    0x6b3c,
+    0x4f18,
+    {0x9a, 0x42, 0x5c, 0x31, 0xe8, 0xd7, 0xb2, 0x04}
+};
+
+inline constexpr wchar_t kTapDllFileName[] = L"Tintide.TaskbarTap.dll";
+inline constexpr wchar_t kTapLogFileName[] = L"tintide_tap.log";
+inline constexpr wchar_t kProbeInitPrefix[] = L"probe";
+inline constexpr wchar_t kServeInitPrefix[] = L"serve:";
+inline constexpr wchar_t kTapServerPipePrefix[] = L"\\\\.\\pipe\\TintideTapServer_";
+
+inline constexpr std::uint32_t kTapMessageMagic = 0x54494E54u; // 'TINT'
+
+enum class TapCommand : std::uint32_t {
+    Hello = 1,
+    MountSurface = 2,
+    SetVisible = 3,
+    Detach = 4,      // Restores native taskbar; TAP stays dormant for instant reconnect
+    ShutdownTap = 5  // Restores native taskbar & stops dormant TAP server (DLL upgrade)
+};
+
+enum class TapStatus : std::uint32_t {
+    Ok = 0,
+    HashMismatch = 1,
+    NotReady = 2,
+    Failed = 3
+};
+
+struct TapMessage {
+    std::uint32_t magic = kTapMessageMagic;
+    TapCommand command = TapCommand::Hello;
+    std::uint64_t surfaceHandleValue = 0;     // MountSurface: duplicated DComp surface handle
+    std::uint64_t hostProcessHandleValue = 0; // MountSurface: duplicated host process handle (SYNCHRONIZE)
+    std::uint64_t dllHash = 0;                // Hello: FNV-1a 64-bit hash of host's Tintide.TaskbarTap.dll
+    float logicalWidth = 0.0f;
+    float logicalHeight = 0.0f;
+    std::uint32_t visible = 1;
+    std::uint32_t reserved = 0;
+};
+
+struct TapReply {
+    std::uint32_t magic = kTapMessageMagic;
+    TapStatus status = TapStatus::Ok;
+    std::uint64_t dllHash = 0;
+};
+
+static_assert(sizeof(TapMessage) == 48, "TapMessage binary layout must remain fixed across processes");
+static_assert(sizeof(TapReply) == 16, "TapReply binary layout must remain fixed across processes");
+
+} // namespace tintide::tap
