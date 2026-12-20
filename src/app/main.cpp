@@ -42,6 +42,7 @@ constexpr UINT_PTR kTimerRemount = 1;
 constexpr UINT_PTR kTimerSensorCoalesce = 2;
 constexpr UINT_PTR kTimerVelocityDecay = 3;
 constexpr UINT_PTR kTimerQunsRecheck = 4;
+constexpr UINT_PTR kTimerSensorSettle = 5;
 
 constexpr int kMaxRemountAttempts = 25;
 constexpr UINT kQunsRecheckIntervalMs = 400;
@@ -258,7 +259,7 @@ void ApplySuppressionUpdate(
 
     const bool wokeFromFreezeOrPause = (wasFrozen && !nowFrozen) || (wasPaused && !nowPaused);
     if (wokeFromFreezeOrPause && triggerSensorScanOnWake) {
-        ctx.windowSensor.ScanNow();
+        ctx.windowSensor.ScanNow("WAKE");
     }
 }
 
@@ -397,12 +398,12 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
 
     if (msg == WM_TIMER) {
-        if (wParam == kTimerSensorCoalesce || wParam == kTimerVelocityDecay) {
+        if (wParam == kTimerSensorCoalesce || wParam == kTimerVelocityDecay || wParam == kTimerSensorSettle) {
             ctx->windowSensor.HandleTimer(wParam);
             return 0;
         }
         if (wParam == kTimerQunsRecheck) {
-            ctx->windowSensor.ScanNow();
+            ctx->windowSensor.ScanNow("QUNS_RECHECK");
             return 0;
         }
         if (wParam == kTimerRemount) {
@@ -634,6 +635,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         hostHwnd,
         kTimerSensorCoalesce,
         kTimerVelocityDecay,
+        kTimerSensorSettle,
         initialMetrics,
         [hostHwnd, &ctx](const tintide::sensors::DesktopClassification& classification) {
             ctx.latestClassification = classification;

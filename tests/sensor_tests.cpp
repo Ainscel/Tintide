@@ -45,6 +45,7 @@ void TestMaximizedAndShowDesktopZOrderStop() {
 
         const auto res = tintide::sensors::EvaluateDesktopWindows(windows, geom, vel, 1.0, false);
         SENSOR_EXPECT(res.hasMaximizedWindow);
+        SENSOR_EXPECT(res.primaryMaximizedWindowId == 1001);
         SENSOR_EXPECT(!res.isSuppressed);
         SENSOR_EXPECT(res.dippedWindows.empty());
     }
@@ -245,6 +246,99 @@ void TestFullscreenSuppressionAndEndToEndSimIntegration() {
     }
 }
 
+void TestPostMaximizeTransientGlitchAbsorption() {
+    tintide::sensors::ClassificationStabilizer stab;
+
+    tintide::sensors::DesktopClassification desktop{};
+    tintide::sensors::DesktopClassification maximized{};
+    maximized.hasMaximizedWindow = true;
+    maximized.primaryMaximizedWindowId = 4242;
+
+    // 1. Initial Desktop -> Maximized at t = 1.000s publishes immediately
+    auto s0 = stab.Update(desktop, 0.500, false);
+    SENSOR_EXPECT(s0.shouldPublish);
+    SENSOR_EXPECT(!s0.published.hasMaximizedWindow);
+
+    auto s1 = stab.Update(maximized, 1.000, false);
+    SENSOR_EXPECT(s1.shouldPublish);
+    SENSOR_EXPECT(s1.published.hasMaximizedWindow);
+    SENSOR_EXPECT(!s1.needsConfirmTimer);
+
+    // 2. Transient false Desktop reading 90ms after entering Maximized (exact Win11 DWM glitch window)
+    //    must be held for confirmation instead of immediately dropping to Desktop.
+    auto s2 = stab.Update(desktop, 1.090, false);
+    SENSOR_EXPECT(!s2.shouldPublish);
+    SENSOR_EXPECT(s2.needsConfirmTimer);
+    SENSOR_EXPECT(s2.pendingDropStarted);
+    SENSOR_EXPECT(s2.confirmDelayMs >= 30u);
+    SENSOR_EXPECT(stab.HasPendingDrop());
+
+    // 3. Recovery 20ms later (t = 1.110s) absorbs the glitch without ever publishing Desktop!
+    auto s3 = stab.Update(maximized, 1.110, false);
+    SENSOR_EXPECT(s3.shouldPublish);
+    SENSOR_EXPECT(s3.glitchAbsorbed);
+    SENSOR_EXPECT(s3.published.hasMaximizedWindow);
+    SENSOR_EXPECT(!stab.HasPendingDrop());
+
+    // 4. Genuine fast exit 200ms after maximizing: held at t = 1.200s, confirmed at t = 1.235s
+    auto s4 = stab.Update(desktop, 1.200, false);
+    SENSOR_EXPECT(!s4.shouldPublish);
+    SENSOR_EXPECT(s4.needsConfirmTimer);
+    SENSOR_EXPECT(s4.pendingDropStarted);
+
+    auto s5 = stab.Update(desktop, 1.215, false);
+    SENSOR_EXPECT(!s5.shouldPublish);
+    SENSOR_EXPECT(s5.needsConfirmTimer);
+    SENSOR_EXPECT(!s5.pendingDropStarted);
+
+    auto s6 = stab.Update(desktop, 1.235, false);
+    SENSOR_EXPECT(s6.shouldPublish);
+    SENSOR_EXPECT(!s6.published.hasMaximizedWindow);
+    SENSOR_EXPECT(!s6.glitchAbsorbed);
+    SENSOR_EXPECT(!stab.HasPendingDrop());
+}
+
+void TestSteadyExitAndImmediateNonDesktopTransitions() {
+    tintide::sensors::ClassificationStabilizer stab;
+
+    tintide::sensors::DesktopClassification desktop{};
+    tintide::sensors::DesktopClassification maximized{};
+    maximized.hasMaximizedWindow = true;
+    tintide::sensors::DesktopClassification suppressed{};
+    suppressed.isSuppressed = true;
+    tintide::sensors::DesktopClassification localized{};
+    tintide::DippedWindow snap{};
+    snap.left = 0.0f;
+    snap.right = 0.5f;
+    snap.penetrationPx = 48.0f;
+    snap.taskbarHeightPx = 48.0f;
+    snap.isSnapped = true;
+    localized.dippedWindows.push_back(snap);
+    localized.snappedSpanCount = 1;
+
+    // 1. Steady-state Maximized (> 350ms) exits to Desktop with 0ms latency
+    (void)stab.Update(maximized, 1.000, false);
+    auto steadyExit = stab.Update(desktop, 1.500, false);
+    SENSOR_EXPECT(steadyExit.shouldPublish);
+    SENSOR_EXPECT(!steadyExit.needsConfirmTimer);
+    SENSOR_EXPECT(!steadyExit.published.hasMaximizedWindow);
+
+    // 2. Fullscreen suppression right after maximizing publishes with 0ms latency
+    (void)stab.Update(maximized, 2.000, false);
+    auto fsEnter = stab.Update(suppressed, 2.080, false);
+    SENSOR_EXPECT(fsEnter.shouldPublish);
+    SENSOR_EXPECT(!fsEnter.needsConfirmTimer);
+    SENSOR_EXPECT(fsEnter.published.isSuppressed);
+
+    // 3. Snap-fit localized window right after maximizing publishes with 0ms latency
+    (void)stab.Update(maximized, 3.000, false);
+    auto locEnter = stab.Update(localized, 3.080, false);
+    SENSOR_EXPECT(locEnter.shouldPublish);
+    SENSOR_EXPECT(!locEnter.needsConfirmTimer);
+    SENSOR_EXPECT(!locEnter.published.hasMaximizedWindow);
+    SENSOR_EXPECT(locEnter.published.dippedWindows.size() == 1);
+}
+
 } // namespace
 
 int main() {
@@ -254,9 +348,11 @@ int main() {
     TestDpiPenetrationConversionAndMultiWindowCap();
     TestVelocitySmoothingTeleportClampAndIdleDecay();
     TestFullscreenSuppressionAndEndToEndSimIntegration();
+    TestPostMaximizeTransientGlitchAbsorption();
+    TestSteadyExitAndImmediateNonDesktopTransitions();
 
     if (gFailures == 0) {
-        std::cout << "[PASS] All sensor_tests passed (6 suites).\n";
+        std::cout << "[PASS] All sensor_tests passed (8 suites).\n";
         return 0;
     }
     std::cerr << "[FAIL] sensor_tests failed with " << gFailures << " failure(s).\n";

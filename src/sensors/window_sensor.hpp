@@ -29,6 +29,7 @@ public:
         HWND hostHwnd,
         UINT_PTR coalesceTimerId,
         UINT_PTR decayTimerId,
+        UINT_PTR settleTimerId,
         const TaskbarMetrics& initialMetrics,
         ClassificationCallback onClassification,
         TaskbarLocationCallback onTaskbarLocationChanged
@@ -37,7 +38,7 @@ public:
 
     void UpdateTaskbarMetrics(const TaskbarMetrics& metrics);
     void HandleTimer(UINT_PTR timerId);
-    void ScanNow();
+    void ScanNow(const char* trigger = "MANUAL");
 
     [[nodiscard]] const DesktopClassification& LastClassification() const noexcept {
         return lastClassification_;
@@ -57,6 +58,8 @@ private:
     void OnWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG idChild);
     void ArmCoalesceTimer();
     void UpdateDecayTimer(bool activeVelocity);
+    void ScheduleSettleTimer(UINT delayMs, int nextStage);
+    void CancelSettleTimer();
     double NowSeconds() const noexcept;
 
     HWND hostHwnd_ = nullptr;
@@ -64,14 +67,19 @@ private:
     DWORD ownPid_ = 0;
     UINT_PTR coalesceTimerId_ = 0;
     UINT_PTR decayTimerId_ = 0;
+    UINT_PTR settleTimerId_ = 0;
     bool coalesceTimerArmed_ = false;
     bool decayTimerArmed_ = false;
+    int settleStage_ = 0; // 0 = idle, 1 = short settle/confirm pending, 2 = long settle pending
+    UINT activeSettleDelayMs_ = 0;
 
     TaskbarGeometry geometry_{};
     HWND movingHwnd_ = nullptr;
     WindowVelocityTracker velocityTracker_;
+    ClassificationStabilizer stabilizer_;
     DesktopClassification lastClassification_{};
     bool hasPublishedOnce_ = false;
+    std::string pendingDropDiag_;
 
     std::chrono::steady_clock::time_point startTime_{};
     std::chrono::steady_clock::time_point lastScanTime_{};

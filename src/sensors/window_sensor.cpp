@@ -6,6 +6,7 @@
 #include <shellapi.h>
 
 #include <array>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -21,6 +22,8 @@ WindowSensor* gActiveWindowSensor = nullptr;
 constexpr double kMinDragScanIntervalMs = 8.0;
 constexpr UINT kCoalesceTimerMs = 16;
 constexpr UINT kVelocityDecayTimerMs = 33;
+constexpr UINT kShortSettleTimerMs = 45;
+constexpr UINT kLongSettleTimerMs = 200;
 
 bool IsIgnoredShellOrOverlayClass(std::wstring_view className) noexcept {
     static constexpr std::array<std::wstring_view, 16> kIgnoredClasses = {
@@ -71,9 +74,108 @@ struct EnumWindowsContext {
     HWND hostHwnd = nullptr;
     HWND foregroundHwnd = nullptr;
     HWND movingHwnd = nullptr;
+    HWND prevMaximizedHwnd = nullptr;
     DWORD ownPid = 0;
+    bool prevMaxSeenAboveDesktopShell = false;
+    bool hitDesktopShell = false;
     std::vector<ObservedWindow>* outWindows = nullptr;
 };
+
+bool RectHasMinSize(const RECT& r) noexcept {
+    return (r.right - r.left) >= 40 && (r.bottom - r.top) >= 40;
+}
+
+bool QueryReliableWindowBounds(HWND hwnd, bool isMaximized, RECT& outBounds) noexcept {
+    RECT winRect{};
+    const bool hasWinRect = (::GetWindowRect(hwnd, &winRect) != FALSE) && RectHasMinSize(winRect);
+
+    RECT dwmRect{};
+    const HRESULT hrDwm = ::DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        &dwmRect,
+        sizeof(dwmRect)
+    );
+    const bool hasDwmRect = SUCCEEDED(hrDwm) && RectHasMinSize(dwmRect);
+
+    if (hasDwmRect) {
+        if (isMaximized && hasWinRect) {
+            const LONG winW = winRect.right - winRect.left;
+            const LONG winH = winRect.bottom - winRect.top;
+            const LONG dwmW = dwmRect.right - dwmRect.left;
+            const LONG dwmH = dwmRect.bottom - dwmRect.top;
+            // During Win11 maximize/restore DWM transitions, DWMWA_EXTENDED_FRAME_BOUNDS can
+            // momentarily lag behind user32 GetWindowRect and still report the pre-maximize rect.
+            if (static_cast<double>(dwmW) < static_cast<double>(winW) * 0.85 ||
+                static_cast<double>(dwmH) < static_cast<double>(winH) * 0.85) {
+                outBounds = winRect;
+                return true;
+            }
+        }
+        outBounds = dwmRect;
+        return true;
+    }
+
+    if (hasWinRect) {
+        outBounds = winRect;
+        return true;
+    }
+    return false;
+}
+
+std::string FormatRect(const RECT& r) {
+    return "[" + std::to_string(r.left) + "," + std::to_string(r.top) + "," +
+           std::to_string(r.right) + "," + std::to_string(r.bottom) + "]";
+}
+
+std::string DiagnoseWindowSnapshot(HWND hwnd, bool seenAboveDesktopShell, bool hitDesktopShell) {
+    if (hwnd == nullptr) {
+        return "prevMaxHwnd=0x0";
+    }
+    std::ostringstream oss;
+    oss << "prevMaxHwnd=0x" << std::hex << reinterpret_cast<std::uintptr_t>(hwnd) << std::dec;
+    if (!::IsWindow(hwnd)) {
+        oss << " valid=0";
+        return oss.str();
+    }
+
+    DWORD cloaked = 0;
+    const HRESULT hrCloak = ::DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+    RECT dwmRect{};
+    const HRESULT hrDwm = ::DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &dwmRect, sizeof(dwmRect));
+    RECT winRect{};
+    const bool gotWinRect = (::GetWindowRect(hwnd, &winRect) != FALSE);
+
+    oss << " valid=1"
+        << " visible=" << (::IsWindowVisible(hwnd) ? 1 : 0)
+        << " iconic=" << (::IsIconic(hwnd) ? 1 : 0)
+        << " zoomed=" << (::IsZoomed(hwnd) ? 1 : 0)
+        << " cloaked=" << (SUCCEEDED(hrCloak) ? cloaked : 999u)
+        << " aboveDesktop=" << (seenAboveDesktopShell ? 1 : 0)
+        << " hitDesktop=" << (hitDesktopShell ? 1 : 0)
+        << " dwm=" << (SUCCEEDED(hrDwm) ? FormatRect(dwmRect) : std::string("ERR"))
+        << " win=" << (gotWinRect ? FormatRect(winRect) : std::string("ERR"));
+    return oss.str();
+}
+
+const char* WinEventName(DWORD event) noexcept {
+    switch (event) {
+        case EVENT_SYSTEM_FOREGROUND: return "FOREGROUND";
+        case EVENT_SYSTEM_MOVESIZESTART: return "MOVESIZESTART";
+        case EVENT_SYSTEM_MOVESIZEEND: return "MOVESIZEEND";
+        case EVENT_SYSTEM_MINIMIZESTART: return "MINIMIZESTART";
+        case EVENT_SYSTEM_MINIMIZEEND: return "MINIMIZEEND";
+        case EVENT_SYSTEM_DESKTOPSWITCH: return "DESKTOPSWITCH";
+        case EVENT_OBJECT_DESTROY: return "DESTROY";
+        case EVENT_OBJECT_SHOW: return "SHOW";
+        case EVENT_OBJECT_HIDE: return "HIDE";
+        case EVENT_OBJECT_REORDER: return "REORDER";
+        case EVENT_OBJECT_LOCATIONCHANGE: return "LOCATIONCHANGE";
+        case EVENT_OBJECT_CLOAKED: return "CLOAKED";
+        case EVENT_OBJECT_UNCLOAKED: return "UNCLOAKED";
+        default: return "WINEVENT";
+    }
+}
 
 BOOL CALLBACK EnumTopLevelWindowsProc(HWND hwnd, LPARAM lParam) {
     auto* ctx = reinterpret_cast<EnumWindowsContext*>(lParam);
@@ -82,6 +184,10 @@ BOOL CALLBACK EnumTopLevelWindowsProc(HWND hwnd, LPARAM lParam) {
     }
     if (hwnd == ctx->hostHwnd) {
         return TRUE;
+    }
+
+    if (hwnd == ctx->prevMaximizedHwnd) {
+        ctx->prevMaxSeenAboveDesktopShell = true;
     }
 
     DWORD pid = 0;
@@ -97,6 +203,7 @@ BOOL CALLBACK EnumTopLevelWindowsProc(HWND hwnd, LPARAM lParam) {
     // Stop Z-Order traversal upon reaching the desktop shell layer (Progman / WorkerW with SHELLDLL_DefView).
     // Windows behind this layer are hidden by Show Desktop (Win+D) or are live wallpaper renderers.
     if (IsDesktopShellHost(hwnd, className)) {
+        ctx->hitDesktopShell = true;
         ObservedWindow desktopMarker{};
         desktopMarker.id = reinterpret_cast<std::uint64_t>(hwnd);
         desktopMarker.isDesktopShell = true;
@@ -137,27 +244,16 @@ BOOL CALLBACK EnumTopLevelWindowsProc(HWND hwnd, LPARAM lParam) {
         }
     }
 
+    const bool isMaximized = (::IsZoomed(hwnd) != FALSE);
     RECT bounds{};
-    const HRESULT hrBounds = ::DwmGetWindowAttribute(
-        hwnd,
-        DWMWA_EXTENDED_FRAME_BOUNDS,
-        &bounds,
-        sizeof(bounds)
-    );
-    if (FAILED(hrBounds)) {
-        if (!::GetWindowRect(hwnd, &bounds)) {
-            return TRUE;
-        }
-    }
-
-    if ((bounds.right - bounds.left) < 40 || (bounds.bottom - bounds.top) < 40) {
+    if (!QueryReliableWindowBounds(hwnd, isMaximized, bounds)) {
         return TRUE;
     }
 
     ObservedWindow item{};
     item.id = reinterpret_cast<std::uint64_t>(hwnd);
     item.bounds = RectI{bounds.left, bounds.top, bounds.right, bounds.bottom};
-    item.isMaximized = (::IsZoomed(hwnd) != FALSE);
+    item.isMaximized = isMaximized;
     item.isForeground = (hwnd == ctx->foregroundHwnd);
     item.isBeingMovedOrSized = (hwnd == ctx->movingHwnd);
     ctx->outWindows->push_back(item);
@@ -185,6 +281,7 @@ bool WindowSensor::Start(
     HWND hostHwnd,
     UINT_PTR coalesceTimerId,
     UINT_PTR decayTimerId,
+    UINT_PTR settleTimerId,
     const TaskbarMetrics& initialMetrics,
     ClassificationCallback onClassification,
     TaskbarLocationCallback onTaskbarLocationChanged
@@ -196,14 +293,17 @@ bool WindowSensor::Start(
     ownPid_ = ::GetCurrentProcessId();
     coalesceTimerId_ = coalesceTimerId;
     decayTimerId_ = decayTimerId;
+    settleTimerId_ = settleTimerId;
     geometry_ = TaskbarTracker::ToGeometry(initialMetrics);
     onClassification_ = std::move(onClassification);
     onTaskbarLocationChanged_ = std::move(onTaskbarLocationChanged);
     startTime_ = std::chrono::steady_clock::now();
     lastScanTime_ = startTime_ - std::chrono::seconds(1);
     velocityTracker_.Clear();
+    stabilizer_.Reset();
     hasPublishedOnce_ = false;
     movingHwnd_ = nullptr;
+    pendingDropDiag_.clear();
 
     gActiveWindowSensor = this;
 
@@ -217,7 +317,7 @@ bool WindowSensor::Start(
         {EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, "MOVESIZE"},
         {EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, "MINIMIZE"},
         {EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH, "DESKTOPSWITCH"},
-        {EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, "DESTROY/SHOW/HIDE"},
+        {EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER, "DESTROY/SHOW/HIDE/REORDER"},
         {EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, "LOCATIONCHANGE"},
         {EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, "CLOAKED/UNCLOAKED"}
     }};
@@ -251,7 +351,7 @@ bool WindowSensor::Start(
             " WinEvent hooks on UI thread."
     );
 
-    ScanNow();
+    ScanNow("INITIAL");
     return installed > 0;
 }
 
@@ -265,6 +365,7 @@ void WindowSensor::Stop() {
             ::KillTimer(hostHwnd_, decayTimerId_);
             decayTimerArmed_ = false;
         }
+        CancelSettleTimer();
     }
 
     for (auto& hook : hooks_) {
@@ -275,7 +376,9 @@ void WindowSensor::Stop() {
     }
 
     velocityTracker_.Clear();
+    stabilizer_.Reset();
     movingHwnd_ = nullptr;
+    pendingDropDiag_.clear();
     hostHwnd_ = nullptr;
     taskbarHwnd_ = nullptr;
     onClassification_ = nullptr;
@@ -285,7 +388,7 @@ void WindowSensor::Stop() {
 void WindowSensor::UpdateTaskbarMetrics(const TaskbarMetrics& metrics) {
     taskbarHwnd_ = metrics.hwnd;
     geometry_ = TaskbarTracker::ToGeometry(metrics);
-    ScanNow();
+    ScanNow("TASKBAR_METRICS");
 }
 
 void WindowSensor::HandleTimer(UINT_PTR timerId) {
@@ -294,12 +397,26 @@ void WindowSensor::HandleTimer(UINT_PTR timerId) {
             ::KillTimer(hostHwnd_, coalesceTimerId_);
         }
         coalesceTimerArmed_ = false;
-        ScanNow();
+        ScanNow("COALESCE");
         return;
     }
 
     if (timerId == decayTimerId_) {
-        ScanNow();
+        ScanNow("VELOCITY_DECAY");
+        return;
+    }
+
+    if (timerId == settleTimerId_) {
+        const int firedStage = settleStage_;
+        CancelSettleTimer();
+        if (firedStage == 1) {
+            // Follow up with a single post-animation settle check (~200ms) so DWM maximize/restore
+            // animations that emit no completion WinEvent always converge cleanly, then stop ticking.
+            ScheduleSettleTimer(kLongSettleTimerMs, 2);
+            ScanNow("SETTLE_SHORT");
+        } else {
+            ScanNow("SETTLE_LONG");
+        }
     }
 }
 
@@ -334,14 +451,15 @@ void WindowSensor::OnWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG idChil
 
     if (event == EVENT_SYSTEM_MOVESIZESTART) {
         movingHwnd_ = hwnd;
-        ScanNow();
+        ScanNow("MOVESIZESTART");
         return;
     }
     if (event == EVENT_SYSTEM_MOVESIZEEND) {
         if (movingHwnd_ == hwnd) {
             movingHwnd_ = nullptr;
         }
-        ScanNow();
+        ScanNow("MOVESIZEEND");
+        ScheduleSettleTimer(kShortSettleTimerMs, 1);
         return;
     }
     if (event == EVENT_OBJECT_DESTROY && movingHwnd_ == hwnd) {
@@ -356,21 +474,45 @@ void WindowSensor::OnWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG idChil
         const auto now = std::chrono::steady_clock::now();
         const double elapsedMs = std::chrono::duration<double, std::milli>(now - lastScanTime_).count();
         if (elapsedMs >= kMinDragScanIntervalMs) {
-            ScanNow();
+            ScanNow("LOCATIONCHANGE");
         } else {
             ArmCoalesceTimer();
         }
         return;
     }
 
+    if (event == EVENT_OBJECT_REORDER) {
+        // Only respond to top-level / desktop Z-order reorders, ignoring internal child-control reorders.
+        if (hwnd != ::GetDesktopWindow() && ::GetAncestor(hwnd, GA_ROOT) != hwnd) {
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        const double elapsedMs = std::chrono::duration<double, std::milli>(now - lastScanTime_).count();
+        if (elapsedMs >= kMinDragScanIntervalMs) {
+            ScanNow("REORDER");
+        } else {
+            ArmCoalesceTimer();
+        }
+        return;
+    }
+
+    if (event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_HIDE) {
+        if (::GetAncestor(hwnd, GA_ROOT) != hwnd) {
+            return;
+        }
+    }
+
     // Discrete window lifecycle/focus transitions: coalesce slightly if a burst is already happening,
-    // otherwise scan immediately for instant visual responsiveness.
+    // otherwise scan immediately for instant visual responsiveness, and schedule post-transition settle.
     const auto now = std::chrono::steady_clock::now();
     const double elapsedMs = std::chrono::duration<double, std::milli>(now - lastScanTime_).count();
     if (elapsedMs >= 4.0) {
-        ScanNow();
+        ScanNow(WinEventName(event));
     } else {
         ArmCoalesceTimer();
+    }
+    if (movingHwnd_ == nullptr) {
+        ScheduleSettleTimer(kShortSettleTimerMs, 1);
     }
 }
 
@@ -396,12 +538,46 @@ void WindowSensor::UpdateDecayTimer(bool activeVelocity) {
     }
 }
 
+void WindowSensor::ScheduleSettleTimer(UINT delayMs, int nextStage) {
+    if (hostHwnd_ == nullptr || settleTimerId_ == 0) {
+        return;
+    }
+    // Never replace a sooner stage-1 confirm/short-settle timer with a slower timer.
+    if (settleStage_ == 1 && nextStage == 1 && activeSettleDelayMs_ > 0 && delayMs >= activeSettleDelayMs_) {
+        return;
+    }
+    if (::SetTimer(hostHwnd_, settleTimerId_, delayMs, nullptr) != 0) {
+        settleStage_ = nextStage;
+        activeSettleDelayMs_ = delayMs;
+    }
+}
+
+void WindowSensor::CancelSettleTimer() {
+    if (hostHwnd_ != nullptr && settleStage_ != 0 && settleTimerId_ != 0) {
+        ::KillTimer(hostHwnd_, settleTimerId_);
+    }
+    settleStage_ = 0;
+    activeSettleDelayMs_ = 0;
+}
+
 double WindowSensor::NowSeconds() const noexcept {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - startTime_).count();
 }
 
-void WindowSensor::ScanNow() {
+void WindowSensor::ScanNow(const char* trigger) {
+    const char* safeTrigger = (trigger != nullptr) ? trigger : "UNKNOWN";
     lastScanTime_ = std::chrono::steady_clock::now();
+
+    // Defensively clear movingHwnd_ if MOVESIZEEND was missed (e.g. window maximized/minimized/closed).
+    if (movingHwnd_ != nullptr &&
+        (!::IsWindow(movingHwnd_) || !::IsWindowVisible(movingHwnd_) ||
+         ::IsIconic(movingHwnd_) || ::IsZoomed(movingHwnd_))) {
+        movingHwnd_ = nullptr;
+    }
+
+    const HWND prevMaxHwnd = reinterpret_cast<HWND>(
+        static_cast<std::uintptr_t>(lastClassification_.primaryMaximizedWindowId)
+    );
 
     std::vector<ObservedWindow> observed;
     observed.reserve(24);
@@ -410,22 +586,46 @@ void WindowSensor::ScanNow() {
     enumCtx.hostHwnd = hostHwnd_;
     enumCtx.foregroundHwnd = ::GetForegroundWindow();
     enumCtx.movingHwnd = movingHwnd_;
+    enumCtx.prevMaximizedHwnd = prevMaxHwnd;
     enumCtx.ownPid = ownPid_;
     enumCtx.outWindows = &observed;
 
     ::EnumWindows(&EnumTopLevelWindowsProc, reinterpret_cast<LPARAM>(&enumCtx));
 
     const bool qunsFullscreen = IsFullscreenUserNotificationActive();
-    const DesktopClassification current = EvaluateDesktopWindows(
+    const double nowSec = NowSeconds();
+    const DesktopClassification raw = EvaluateDesktopWindows(
         observed,
         geometry_,
         velocityTracker_,
-        NowSeconds(),
+        nowSec,
         qunsFullscreen
     );
 
-    UpdateDecayTimer(current.hasActiveVelocity);
+    UpdateDecayTimer(raw.hasActiveVelocity);
 
+    const StabilizedClassification stab = stabilizer_.Update(raw, nowSec, movingHwnd_ != nullptr);
+    if (stab.pendingDropStarted) {
+        pendingDropDiag_ = std::string("trigger=") + safeTrigger + ", " +
+            DiagnoseWindowSnapshot(prevMaxHwnd, enumCtx.prevMaxSeenAboveDesktopShell, enumCtx.hitDesktopShell);
+    }
+    if (stab.glitchAbsorbed) {
+        LogInfo(
+            "WindowSensor",
+            "Absorbed transient Maximized -> Desktop glitch (" + pendingDropDiag_ +
+                "; recovered via " + safeTrigger + ")"
+        );
+        pendingDropDiag_.clear();
+    }
+    if (stab.needsConfirmTimer) {
+        ScheduleSettleTimer(static_cast<UINT>(stab.confirmDelayMs), 1);
+        return;
+    }
+    if (!stab.shouldPublish) {
+        return;
+    }
+
+    const DesktopClassification& current = stab.published;
     const bool stateChanged =
         !hasPublishedOnce_ ||
         current.isSuppressed != lastClassification_.isSuppressed ||
@@ -434,12 +634,25 @@ void WindowSensor::ScanNow() {
         current.dippedWindows.size() != lastClassification_.dippedWindows.size();
 
     if (stateChanged) {
-        LogInfo(
-            "WindowSensor",
-            "Desktop state: " +
-                (hasPublishedOnce_ ? (DescribeClassification(lastClassification_) + " -> ") : std::string("Initial -> ")) +
-                DescribeClassification(current)
-        );
+        std::string msg = "Desktop state: ";
+        msg += hasPublishedOnce_ ? (DescribeClassification(lastClassification_) + " -> ") : std::string("Initial -> ");
+        msg += DescribeClassification(current);
+        msg += " (trigger=";
+        msg += safeTrigger;
+        if (hasPublishedOnce_ && lastClassification_.hasMaximizedWindow && !current.hasMaximizedWindow &&
+            !current.isSuppressed && prevMaxHwnd != nullptr) {
+            msg += ", ";
+            msg += DiagnoseWindowSnapshot(prevMaxHwnd, enumCtx.prevMaxSeenAboveDesktopShell, enumCtx.hitDesktopShell);
+        }
+        msg += ")";
+        LogInfo("WindowSensor", msg);
+        pendingDropDiag_.clear();
+
+        // Any real discrete state transition schedules a short + long post-transition settle re-scan
+        // (only if not already triggered by SETTLE_LONG, preventing any perpetual loop).
+        if (std::string_view(safeTrigger) != "SETTLE_LONG" && movingHwnd_ == nullptr) {
+            ScheduleSettleTimer(kShortSettleTimerMs, 1);
+        }
     }
 
     lastClassification_ = current;

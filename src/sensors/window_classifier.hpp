@@ -45,7 +45,45 @@ struct DesktopClassification {
     bool isSuppressed = false;
     bool hasActiveVelocity = false;
     std::size_t snappedSpanCount = 0;
+    std::uint64_t primaryMaximizedWindowId = 0;
     std::vector<DippedWindow> dippedWindows;
+};
+
+struct StabilizedClassification {
+    bool shouldPublish = false;
+    bool needsConfirmTimer = false;
+    std::uint32_t confirmDelayMs = 0;
+    bool pendingDropStarted = false;
+    bool glitchAbsorbed = false;
+    DesktopClassification published{};
+};
+
+// Pure C++20 post-maximize transient glitch filter:
+// Right after entering Maximized (< 350ms), Win11 DWM / custom-chrome transitions can emit a
+// brief (< 25ms) false Desktop reading. Deferring such an immediate drop by ~35ms absorbs the
+// glitch cleanly while keeping steady-state Maximized -> Desktop exits at 0ms latency.
+class ClassificationStabilizer {
+public:
+    static constexpr double kPostMaximizeGlitchWindowSec = 0.35;
+    static constexpr double kPendingDropConfirmSec = 0.032;
+    static constexpr std::uint32_t kConfirmTimerMs = 35u;
+
+    void Reset() noexcept;
+
+    [[nodiscard]] StabilizedClassification Update(
+        const DesktopClassification& raw,
+        double nowSec,
+        bool isDragging
+    );
+
+    [[nodiscard]] bool HasPendingDrop() const noexcept { return pendingDrop_; }
+
+private:
+    bool hasPublished_ = false;
+    DesktopClassification published_{};
+    double lastMaximizedEnterSec_ = -1e9;
+    bool pendingDrop_ = false;
+    double pendingDropSinceSec_ = 0.0;
 };
 
 class WindowVelocityTracker {

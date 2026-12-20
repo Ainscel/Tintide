@@ -205,6 +205,9 @@ DesktopClassification EvaluateDesktopWindows(
             win.bounds.bottom >= geom.taskbarRect.top - 4;
         if ((win.isMaximized && spanNorm >= 0.85f) || coversFullWorkArea) {
             result.hasMaximizedWindow = true;
+            if (result.primaryMaximizedWindowId == 0) {
+                result.primaryMaximizedWindowId = win.id;
+            }
             continue;
         }
 
@@ -305,6 +308,84 @@ DesktopClassification EvaluateDesktopWindows(
     }
 
     return result;
+}
+
+void ClassificationStabilizer::Reset() noexcept {
+    hasPublished_ = false;
+    published_ = DesktopClassification{};
+    lastMaximizedEnterSec_ = -1e9;
+    pendingDrop_ = false;
+    pendingDropSinceSec_ = 0.0;
+}
+
+StabilizedClassification ClassificationStabilizer::Update(
+    const DesktopClassification& raw,
+    double nowSec,
+    bool isDragging
+) {
+    StabilizedClassification out{};
+
+    if (!hasPublished_) {
+        hasPublished_ = true;
+        published_ = raw;
+        if (raw.hasMaximizedWindow && !raw.isSuppressed) {
+            lastMaximizedEnterSec_ = nowSec;
+        }
+        out.shouldPublish = true;
+        out.published = published_;
+        return out;
+    }
+
+    const bool wasPublishedMaximized = published_.hasMaximizedWindow && !published_.isSuppressed;
+    const bool isRawMaximized = raw.hasMaximizedWindow && !raw.isSuppressed;
+    const bool isRawPureDesktop = !raw.hasMaximizedWindow && !raw.isSuppressed && raw.dippedWindows.empty();
+    const bool withinPostMaxWindow = (nowSec - lastMaximizedEnterSec_) < kPostMaximizeGlitchWindowSec;
+
+    if (wasPublishedMaximized && isRawPureDesktop && !isDragging && withinPostMaxWindow) {
+        if (!pendingDrop_) {
+            pendingDrop_ = true;
+            pendingDropSinceSec_ = nowSec;
+            out.shouldPublish = false;
+            out.needsConfirmTimer = true;
+            out.confirmDelayMs = kConfirmTimerMs;
+            out.pendingDropStarted = true;
+            out.published = published_;
+            return out;
+        }
+
+        const double pendingElapsed = nowSec - pendingDropSinceSec_;
+        if (pendingElapsed < kPendingDropConfirmSec) {
+            const double remainingMs = std::max(5.0, (kPendingDropConfirmSec - pendingElapsed) * 1000.0 + 3.0);
+            out.shouldPublish = false;
+            out.needsConfirmTimer = true;
+            out.confirmDelayMs = static_cast<std::uint32_t>(std::ceil(remainingMs));
+            out.published = published_;
+            return out;
+        }
+
+        // Confirmed real exit from Maximized -> Desktop after hold window.
+        pendingDrop_ = false;
+        published_ = raw;
+        out.shouldPublish = true;
+        out.published = published_;
+        return out;
+    }
+
+    if (pendingDrop_) {
+        if (isRawMaximized) {
+            out.glitchAbsorbed = true;
+        }
+        pendingDrop_ = false;
+    }
+
+    if (!wasPublishedMaximized && isRawMaximized) {
+        lastMaximizedEnterSec_ = nowSec;
+    }
+
+    published_ = raw;
+    out.shouldPublish = true;
+    out.published = published_;
+    return out;
 }
 
 } // namespace tintide::sensors
