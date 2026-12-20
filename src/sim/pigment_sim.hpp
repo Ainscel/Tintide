@@ -13,12 +13,15 @@ class PigmentSim {
 public:
     explicit PigmentSim(std::uint32_t seed = 0x5069676Du) noexcept;
 
-    void Reset(std::string_view initialPreset = "white");
+    void Reset(std::string_view initialPreset = "white", bool initiallyPresent = false);
     void SetTargetPreset(std::string_view presetName);
     void SetTargetPalette(const WindowPalette& target) noexcept;
     void Step(float dt, const AppConfig& config, RenderFrame& outFrame) noexcept;
 
-    [[nodiscard]] float SwapProgress() const noexcept { return swapT_; }
+    [[nodiscard]] float SwapProgress() const noexcept { return inProgress_; }
+    [[nodiscard]] float InProgress() const noexcept { return inProgress_; }
+    [[nodiscard]] float OutProgress() const noexcept { return outProgress_; }
+    [[nodiscard]] float OutStartStrength() const noexcept { return outStartStrength_; }
     [[nodiscard]] float PrevSeed() const noexcept { return prevSeed_; }
     [[nodiscard]] float CurrSeed() const noexcept { return currSeed_; }
     [[nodiscard]] const std::string& CurrentPreset() const noexcept { return currentPreset_; }
@@ -31,7 +34,11 @@ private:
     RgbColor prevMid_{0.80f, 0.89f, 0.98f};
     RgbColor nextWin_{0.99f, 0.995f, 1.0f};
     RgbColor nextMid_{0.80f, 0.89f, 0.98f};
-    float swapT_ = 1.0f;
+    float inProgress_ = 0.0f;
+    float outProgress_ = 1.0f;
+    float outStartStrength_ = 0.0f;
+    bool wasPresent_ = false;
+    bool outflowIsExit_ = true;
     float prevSeed_ = 0.0f;
     float currSeed_ = 0.0f;
     std::uint32_t rngState_ = 0x5069676Du;

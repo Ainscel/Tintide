@@ -84,7 +84,8 @@ struct DesktopSnapshot {
 };
 
 struct RenderFrame {
-    // 64 x 1 RGBA8 texture bytes: R = localTide, G = localFull, B = localAttach, A = 255
+    // 64 x 1 RGBA8 texture bytes:
+    // R = localTide, G = localWinIn (with slope diffusion), B = localAttach, A = localWinOutMask
     std::array<std::uint8_t, kTideSampleCount * 4> tideTexBytes{};
     float maxTide = 0.0f;
     float avgTide = 0.0f;
@@ -99,9 +100,16 @@ struct RenderFrame {
     RgbColor prevMid{0.80f, 0.89f, 0.98f};
     RgbColor nextWin{0.99f, 0.995f, 1.0f};
     RgbColor nextMid{0.80f, 0.89f, 0.98f};
-    float swapT = 1.0f;
+    float swapT = 0.0f;                 // Alias of pigmentInT for compatibility
+    float pigmentInT = 0.0f;            // [0, 1] active window-pigment global inflow progress
+    float pigmentOutT = 1.0f;           // [0, 1] outgoing/washed-out pigment progress (1.0 = cleared)
+    float pigmentOutPeak = 0.0f;        // [0, 1] captured inProgress at handoff (C0 mid-interrupt)
+    bool pigmentOutUseLiveMask = false; // false = exit wash-out (use A), true = in-window swap (use max(G, A))
     float prevSeed = 0.0f;
     float currSeed = 0.0f;
+
+    float windowPigmentPresence = 0.0f; // [0, 1] max active window-pigment strength written by TideSim
+    bool hasWindowPigmentSource = false;// true when maximized/snapped/submerged window is supplying pigment
 
     WallpaperPalette wallpaper{};
     bool systemUsesLightTheme = false;

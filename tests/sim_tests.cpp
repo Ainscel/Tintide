@@ -34,6 +34,10 @@ void AssertFrameFiniteAndBounded(const tintide::RenderFrame& frame) {
     TINTIDE_EXPECT(std::isfinite(frame.attached) && frame.attached >= 0.0f && frame.attached <= 1.0f);
     TINTIDE_EXPECT(std::isfinite(frame.shorelineSmooth) && frame.shorelineSmooth >= 0.0f && frame.shorelineSmooth <= 1.0f);
     TINTIDE_EXPECT(std::isfinite(frame.swapT) && frame.swapT >= 0.0f && frame.swapT <= 1.0f);
+    TINTIDE_EXPECT(std::isfinite(frame.pigmentInT) && frame.pigmentInT >= 0.0f && frame.pigmentInT <= 1.0f);
+    TINTIDE_EXPECT(std::isfinite(frame.pigmentOutT) && frame.pigmentOutT >= 0.0f && frame.pigmentOutT <= 1.0f);
+    TINTIDE_EXPECT(std::isfinite(frame.pigmentOutPeak) && frame.pigmentOutPeak >= 0.0f && frame.pigmentOutPeak <= 1.0f);
+    TINTIDE_EXPECT(std::isfinite(frame.windowPigmentPresence) && frame.windowPigmentPresence >= 0.0f && frame.windowPigmentPresence <= 1.0f);
 }
 
 void TestFullscreenRiseAndNonRewindingInterrupt() {
@@ -46,7 +50,7 @@ void TestFullscreenRiseAndNonRewindingInterrupt() {
     snap.hasMaximizedWindow = true;
     std::array<float, tintide::kTideSampleCount> midRiseProfile{};
     bool capturedMidRise = false;
-    for (int i = 0; i < 180; ++i) {
+    for (int i = 0; i < 240; ++i) {
         sim.Step(1.0f / 60.0f, snap, cfg, frame);
         if (!capturedMidRise && frame.avgTide >= 0.45f) {
             midRiseProfile = sim.HeightField();
@@ -59,7 +63,7 @@ void TestFullscreenRiseAndNonRewindingInterrupt() {
     TINTIDE_EXPECT(frame.maxTide > 0.96f);
     TINTIDE_EXPECT(frame.avgTide > 0.90f);
     TINTIDE_EXPECT(frame.attached > 0.95f);
-    TINTIDE_EXPECT(frame.tideTexBytes[32 * 4 + 1] > 200); // Channel G localFull populated
+    TINTIDE_EXPECT(frame.tideTexBytes[32 * 4 + 1] > 200); // Channel G localWinIn populated
     TINTIDE_EXPECT(frame.tideTexBytes[32 * 4 + 2] > 200); // Channel B localAttach populated for fullscreen
     AssertFrameFiniteAndBounded(frame);
 
@@ -146,7 +150,7 @@ void TestLocalizedWindowDipDepthMapping() {
     tintide::DesktopSnapshot snap{};
     tintide::RenderFrame frame{};
 
-    // Shallow dip (~22% of 46px taskbar) in the middle [0.35, 0.65]
+    // 1. Shallow dip (~22% of 46px taskbar): water stays below window bottom -> zero window pigment
     tintide::DippedWindow win{};
     win.left = 0.35f;
     win.right = 0.65f;
@@ -158,26 +162,37 @@ void TestLocalizedWindowDipDepthMapping() {
         sim.Step(1.0f / 60.0f, snap, cfg, frame);
     }
     const float shallowCenter = sim.SampleTideAt(0.50f);
-    const float farLeft = sim.SampleTideAt(0.05f);
-    const float farRight = sim.SampleTideAt(0.95f);
-    TINTIDE_EXPECT(shallowCenter > 0.15f && shallowCenter < 0.60f);
-    TINTIDE_EXPECT(farLeft < 0.04f);
-    TINTIDE_EXPECT(farRight < 0.04f);
-    TINTIDE_EXPECT(frame.tideTexBytes[32 * 4 + 1] < 10); // Not full height yet
+    TINTIDE_EXPECT(shallowCenter > 0.06f && shallowCenter < 0.35f);
+    TINTIDE_EXPECT(sim.SampleTideAt(0.05f) < 0.04f);
+    TINTIDE_EXPECT(sim.SampleTideAt(0.95f) < 0.04f);
+    TINTIDE_EXPECT(frame.tideTexBytes[32 * 4 + 1] == 0); // Strictly zero window pigment before touching water
+    TINTIDE_EXPECT(!frame.hasWindowPigmentSource);
     TINTIDE_EXPECT(frame.attached < 0.01f);
 
-    // Deep dip (>62% of taskbar): fills corresponding segment to ~100% and sets localFull (G channel)
+    // 2. Partial submerged dip (~74% of taskbar): tide rises strongly but NOT 100% full yet;
+    // water exceeds winBottomY (~0.26) -> partial window pigment flows in.
     snap.dippedWindows[0].penetrationPx = 34.0f;
     for (int i = 0; i < 240; ++i) {
         sim.Step(1.0f / 60.0f, snap, cfg, frame);
     }
-    const float deepCenter = sim.SampleTideAt(0.50f);
-    TINTIDE_EXPECT(deepCenter > 0.92f);
+    const float midDeepCenter = sim.SampleTideAt(0.50f);
+    const float midDeepPigment = sim.SampleWindowPigmentAt(0.50f);
+    TINTIDE_EXPECT(midDeepCenter > 0.65f && midDeepCenter < 0.90f);
+    TINTIDE_EXPECT(midDeepPigment > 0.25f && midDeepPigment < 0.85f);
+    TINTIDE_EXPECT(frame.hasWindowPigmentSource);
+
+    // 3. Full bottom dip (penPx == tbH, bottom edge reaches screen bottom): tide fills ~100% & pigment reaches max
+    snap.dippedWindows[0].penetrationPx = 46.0f;
+    for (int i = 0; i < 240; ++i) {
+        sim.Step(1.0f / 60.0f, snap, cfg, frame);
+    }
+    const float fullBottomCenter = sim.SampleTideAt(0.50f);
+    TINTIDE_EXPECT(fullBottomCenter > 0.92f);
     TINTIDE_EXPECT(sim.SampleTideAt(0.05f) < 0.05f);
     TINTIDE_EXPECT(sim.SampleTideAt(0.95f) < 0.05f);
-    TINTIDE_EXPECT(frame.tideTexBytes[32 * 4 + 1] > 200); // Channel G localFull blooms upper streams
-    TINTIDE_EXPECT(frame.tideTexBytes[32 * 4 + 2] == 0);  // Channel B localAttach stays 0 for floating dipped window (keeps soft top fade)
-    TINTIDE_EXPECT(frame.attached < 0.01f); // Localized full does not force global fullscreen attach
+    TINTIDE_EXPECT(frame.tideTexBytes[32 * 4 + 1] > 220); // Channel G localWinIn reaches full max
+    TINTIDE_EXPECT(frame.tideTexBytes[32 * 4 + 2] == 0);  // Channel B localAttach stays 0 for floating window
+    TINTIDE_EXPECT(frame.attached < 0.01f);
 }
 
 void TestShallowNotSubmergedDoesNotTriggerBowWave() {
@@ -204,7 +219,6 @@ void TestShallowNotSubmergedDoesNotTriggerBowWave() {
 }
 
 void TestSubmergedBowWavePilingAndLiftCancellation() {
-    // Prepare two identical simulators where a deeply dipped window is submerged in risen water
     tintide::sim::TideSim simWithBow(303u);
     tintide::sim::TideSim simWithoutBow(303u);
 
@@ -217,7 +231,7 @@ void TestSubmergedBowWavePilingAndLiftCancellation() {
     tintide::DippedWindow win{};
     win.left = 0.25f;
     win.right = 0.55f;
-    win.penetrationPx = 32.0f; // winBottomY ≈ 0.304
+    win.penetrationPx = 36.0f; // winBottomY ≈ 0.217, penTarget ≈ 0.877 -> deeply submerged
     win.taskbarHeightPx = 46.0f;
     snap.dippedWindows.push_back(win);
 
@@ -229,7 +243,6 @@ void TestSubmergedBowWavePilingAndLiftCancellation() {
     }
     TINTIDE_EXPECT(simWithBow.SampleTideAt(0.55f) > 0.50f);
 
-    // Move submerged window steadily to the right: bow wave should activate & pile water ahead of leading edge
     const float vx = 0.45f;
     const float dt = 1.0f / 60.0f;
     tintide::sim::TideStats lastWithBow{};
@@ -253,14 +266,12 @@ void TestSubmergedBowWavePilingAndLiftCancellation() {
     TINTIDE_EXPECT(simWithBow.SampleTideAt(leadEdgeX) > simWithoutBow.SampleTideAt(leadEdgeX) + 0.08f);
     TINTIDE_EXPECT(simWithBow.SampleTideAt(leadAheadX) > simWithoutBow.SampleTideAt(leadAheadX) + 0.03f);
 
-    // Leftward submerged movement should trigger negative bowDirection
     snap.dippedWindows[0].vxNormalized = -0.45f;
     snap.dippedWindows[0].vyPixels = 0.0f;
     const auto leftStats = simWithBow.Step(dt, snap, cfgWithBow, frameWithBow);
     TINTIDE_EXPECT(leftStats.bowWaveActive);
     TINTIDE_EXPECT(leftStats.bowDirection < -0.5f);
 
-    // Moderate upward lift attenuates bow strength; clear upward lift cancels bow wave completely
     snap.dippedWindows[0].vxNormalized = 0.45f;
     snap.dippedWindows[0].vyPixels = -30.0f;
     const auto mildLiftStats = simWithBow.Step(dt, snap, cfgWithBow, frameWithBow);
@@ -281,13 +292,13 @@ void TestMultiWindowDippedMerge() {
     tintide::DippedWindow leftWin{};
     leftWin.left = 0.08f;
     leftWin.right = 0.28f;
-    leftWin.penetrationPx = 32.0f;
+    leftWin.penetrationPx = 46.0f; // Full bottom depth
     leftWin.taskbarHeightPx = 46.0f;
 
     tintide::DippedWindow rightWin{};
     rightWin.left = 0.70f;
     rightWin.right = 0.90f;
-    rightWin.penetrationPx = 15.0f;
+    rightWin.penetrationPx = 23.0f; // Half depth (~0.50 target)
     rightWin.taskbarHeightPx = 46.0f;
 
     snap.dippedWindows.push_back(leftWin);
@@ -301,19 +312,19 @@ void TestMultiWindowDippedMerge() {
     const float midValley = sim.SampleTideAt(0.49f);
     const float rightPeak = sim.SampleTideAt(0.80f);
 
-    TINTIDE_EXPECT(leftPeak > 0.88f);
-    TINTIDE_EXPECT(rightPeak > 0.45f && rightPeak < leftPeak);
+    TINTIDE_EXPECT(leftPeak > 0.90f);
+    TINTIDE_EXPECT(rightPeak > 0.35f && rightPeak < leftPeak - 0.25f);
     TINTIDE_EXPECT(midValley < 0.12f);
 
-    // Add a third overlapping deeper window over rightWin: should raise smoothly without exceeding 1.0
+    // Add a third overlapping deeper window over rightWin: rises smoothly to full without exceeding 1.0
     tintide::DippedWindow overlapWin{};
     overlapWin.left = 0.65f;
     overlapWin.right = 0.85f;
-    overlapWin.penetrationPx = 40.0f;
+    overlapWin.penetrationPx = 50.0f;
     overlapWin.taskbarHeightPx = 46.0f;
     snap.dippedWindows.push_back(overlapWin);
 
-    for (int i = 0; i < 180; ++i) {
+    for (int i = 0; i < 240; ++i) {
         sim.Step(1.0f / 60.0f, snap, cfg, frame);
     }
     TINTIDE_EXPECT(sim.SampleTideAt(0.76f) > 0.90f);
@@ -321,7 +332,6 @@ void TestMultiWindowDippedMerge() {
 }
 
 void TestSubstepConsistencyAndExtremeStability() {
-    // 1. Compare 1.0 second of fullscreen rise at 60fps vs 30fps
     tintide::sim::TideSim sim60(505u);
     tintide::sim::TideSim sim30(505u);
     tintide::AppConfig cfg{};
@@ -338,7 +348,6 @@ void TestSubstepConsistencyAndExtremeStability() {
     }
     TINTIDE_EXPECT(std::abs(frame60.avgTide - frame30.avgTide) < 0.03f);
 
-    // 2. Extreme stiffness + huge hitch dt + NaN resilience
     tintide::sim::TideSim simExtreme(606u);
     tintide::AppConfig extremeCfg{};
     extremeCfg.laziness = 0.4f;
@@ -349,7 +358,7 @@ void TestSubstepConsistencyAndExtremeStability() {
     tintide::DippedWindow fastWin{};
     fastWin.left = 0.20f;
     fastWin.right = 0.50f;
-    fastWin.penetrationPx = 36.0f;
+    fastWin.penetrationPx = 48.0f;
     fastWin.taskbarHeightPx = 46.0f;
     fastWin.vxNormalized = 2.0f;
     fastWin.vyPixels = 0.0f;
@@ -361,7 +370,6 @@ void TestSubstepConsistencyAndExtremeStability() {
         AssertFrameFiniteAndBounded(frameExtreme);
     }
 
-    // Inject NaN / negative dt and invalid window values
     dipSnap.dippedWindows[0].vxNormalized = std::numeric_limits<float>::quiet_NaN();
     simExtreme.Step(std::numeric_limits<float>::quiet_NaN(), dipSnap, extremeCfg, frameExtreme);
     simExtreme.Step(-0.1f, dipSnap, extremeCfg, frameExtreme);
@@ -372,40 +380,61 @@ void TestPigmentStreamSheddingStateMachine() {
     tintide::sim::PigmentSim pigment(1337u);
     tintide::AppConfig cfg{};
     tintide::RenderFrame frame{};
-    frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
 
+    // On pure desktop (no window source), preset update is silent and never flashes streams.
+    pigment.SetTargetPreset("dark");
+    frame.hasWindowPigmentSource = false;
+    frame.windowPigmentPresence = 0.0f;
+    frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
     pigment.Step(1.0f / 60.0f, cfg, frame);
-    TINTIDE_EXPECT(frame.swapT >= 0.999f);
+    TINTIDE_EXPECT(frame.pigmentInT == 0.0f);
+    TINTIDE_EXPECT(frame.pigmentOutT >= 0.999f);
+    TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Calm30Fps);
+
+    // Steady active window: start settled and trigger A->B color swap
+    pigment.Reset("white", true);
+    frame.hasWindowPigmentSource = true;
+    frame.windowPigmentPresence = 1.0f;
+    frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
+    pigment.Step(1.0f / 60.0f, cfg, frame);
+    TINTIDE_EXPECT(frame.pigmentInT >= 0.999f);
+    TINTIDE_EXPECT(frame.pigmentOutT >= 0.999f);
     TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Calm30Fps);
 
     const float seed0 = pigment.CurrSeed();
     pigment.SetTargetPreset("dark");
-    TINTIDE_EXPECT(pigment.SwapProgress() == 0.0f);
+    TINTIDE_EXPECT(pigment.InProgress() == 0.0f);
+    TINTIDE_EXPECT(pigment.OutProgress() == 0.0f);
+    TINTIDE_EXPECT(pigment.OutStartStrength() >= 0.999f);
     TINTIDE_EXPECT(pigment.PrevSeed() == seed0);
     TINTIDE_EXPECT(std::abs(pigment.CurrSeed() - seed0) > 0.5f);
 
-    // Halfway through swap: targetFpsTier should be promoted to Active60Fps
+    // Halfway through swap: targetFpsTier must be promoted to Active60Fps & use live spatial mask
     for (int i = 0; i < 60; ++i) {
         frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
         pigment.Step(1.0f / 60.0f, cfg, frame);
     }
-    TINTIDE_EXPECT(frame.swapT > 0.25f && frame.swapT < 0.95f);
+    TINTIDE_EXPECT(frame.pigmentInT > 0.25f && frame.pigmentInT < 0.95f);
+    TINTIDE_EXPECT(frame.pigmentOutT > 0.25f && frame.pigmentOutT < 0.95f);
+    TINTIDE_EXPECT(frame.pigmentOutUseLiveMask);
     TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Active60Fps);
 
-    // Mid-swap re-trigger to warm: prevWin must smoothly capture intermediate blended color
-    const float expectedBlendedR = frame.prevWin.r + (frame.nextWin.r - frame.prevWin.r) * frame.swapT;
+    // Mid-swap re-trigger to warm: prevWin smoothly captures intermediate blended color
+    const float expectedBlendedR = frame.prevWin.r + (frame.nextWin.r - frame.prevWin.r) * frame.pigmentInT;
     const float seed1 = pigment.CurrSeed();
     pigment.SetTargetPreset("warm");
-    TINTIDE_EXPECT(pigment.SwapProgress() == 0.0f);
+    TINTIDE_EXPECT(pigment.InProgress() == 0.0f);
     TINTIDE_EXPECT(pigment.PrevSeed() == seed1);
     TINTIDE_EXPECT(std::abs(pigment.CurrSeed() - seed1) > 0.5f);
 
     pigment.Step(1.0f / 60.0f, cfg, frame);
     TINTIDE_EXPECT(std::abs(frame.prevWin.r - expectedBlendedR) < 0.01f);
 
-    // Higher flowSpeed should complete swap faster
+    // Higher flowSpeed completes A->B swap faster
     tintide::sim::PigmentSim slowPigment(99u);
     tintide::sim::PigmentSim fastPigment(99u);
+    slowPigment.Reset("white", true);
+    fastPigment.Reset("white", true);
     tintide::AppConfig slowCfg{};
     slowCfg.flowSpeed = 0.15f;
     tintide::AppConfig fastCfg{};
@@ -415,11 +444,15 @@ void TestPigmentStreamSheddingStateMachine() {
 
     tintide::RenderFrame slowFrame{};
     tintide::RenderFrame fastFrame{};
+    slowFrame.hasWindowPigmentSource = true;
+    slowFrame.windowPigmentPresence = 1.0f;
+    fastFrame.hasWindowPigmentSource = true;
+    fastFrame.windowPigmentPresence = 1.0f;
     for (int i = 0; i < 60; ++i) {
         slowPigment.Step(1.0f / 60.0f, slowCfg, slowFrame);
         fastPigment.Step(1.0f / 60.0f, fastCfg, fastFrame);
     }
-    TINTIDE_EXPECT(fastFrame.swapT > slowFrame.swapT + 0.15f);
+    TINTIDE_EXPECT(fastFrame.pigmentInT > slowFrame.pigmentInT + 0.15f);
 
     // Direct custom palette overload (Stage 2 WGC readiness) & duplicate suppression
     const tintide::WindowPalette customPal{
@@ -427,19 +460,19 @@ void TestPigmentStreamSheddingStateMachine() {
         tintide::RgbColor{0.35f, 0.65f, 0.55f}
     };
     fastPigment.SetTargetPalette(customPal);
-    TINTIDE_EXPECT(fastPigment.SwapProgress() == 0.0f);
+    TINTIDE_EXPECT(fastPigment.InProgress() == 0.0f);
     for (int i = 0; i < 180; ++i) {
         fastPigment.Step(1.0f / 60.0f, fastCfg, fastFrame);
     }
-    TINTIDE_EXPECT(fastFrame.swapT >= 0.999f);
+    TINTIDE_EXPECT(fastFrame.pigmentInT >= 0.999f);
     fastPigment.SetTargetPalette(customPal);
-    TINTIDE_EXPECT(fastPigment.SwapProgress() >= 0.999f); // Identical palette does not re-trigger swap
+    TINTIDE_EXPECT(fastPigment.InProgress() >= 0.999f);
 }
 
 void TestScreenEdgeFlushSnappedWindows() {
     tintide::AppConfig cfg{};
 
-    // Left-half snapped window [0.0, 0.5] must reach full height flush at x = 0.0 without edge dip.
+    // Left-half snapped window [0.0, 0.5] reaches full height flush at x = 0.0 without edge dip.
     {
         tintide::sim::TideSim sim(701u);
         tintide::DesktopSnapshot snap{};
@@ -458,13 +491,13 @@ void TestScreenEdgeFlushSnappedWindows() {
         TINTIDE_EXPECT(sim.SampleTideAt(0.0f) > 0.97f);
         TINTIDE_EXPECT(sim.SampleTideAt(0.25f) > 0.97f);
         TINTIDE_EXPECT(sim.SampleTideAt(0.85f) < 0.05f);
-        TINTIDE_EXPECT(frame.tideTexBytes[0 * 4 + 1] > 200); // G channel localFull at screen left edge
+        TINTIDE_EXPECT(frame.tideTexBytes[0 * 4 + 1] > 200); // G channel localWinIn at screen left edge
         TINTIDE_EXPECT(frame.tideTexBytes[0 * 4 + 2] > 200); // B channel localAttach populated for snapped window
         TINTIDE_EXPECT(frame.tideTexBytes[55 * 4 + 2] == 0); // B channel stays 0 outside snapped span
         AssertFrameFiniteAndBounded(frame);
     }
 
-    // Right-half snapped window [0.5, 1.0] must reach full height flush at x = 1.0 without edge dip.
+    // Right-half snapped window [0.5, 1.0] reaches full height flush at x = 1.0 without edge dip.
     {
         tintide::sim::TideSim sim(702u);
         tintide::DesktopSnapshot snap{};
@@ -484,11 +517,216 @@ void TestScreenEdgeFlushSnappedWindows() {
         TINTIDE_EXPECT(sim.SampleTideAt(0.75f) > 0.97f);
         TINTIDE_EXPECT(sim.SampleTideAt(0.15f) < 0.05f);
         const std::size_t lastIdx = (tintide::kTideSampleCount - 1) * 4;
-        TINTIDE_EXPECT(frame.tideTexBytes[lastIdx + 1] > 200); // G channel localFull at screen right edge
-        TINTIDE_EXPECT(frame.tideTexBytes[lastIdx + 2] > 200); // B channel localAttach populated at right edge
-        TINTIDE_EXPECT(frame.tideTexBytes[8 * 4 + 2] == 0);    // B channel stays 0 outside snapped span
+        TINTIDE_EXPECT(frame.tideTexBytes[lastIdx + 1] > 200);
+        TINTIDE_EXPECT(frame.tideTexBytes[lastIdx + 2] > 200);
+        TINTIDE_EXPECT(frame.tideTexBytes[8 * 4 + 2] == 0);
         AssertFrameFiniteAndBounded(frame);
     }
+}
+
+void TestFullscreenPureWallpaperRiseAndStaggeredPigmentInflow() {
+    tintide::sim::TideSim tide(801u);
+    tintide::sim::PigmentSim pigment(802u);
+    pigment.Reset("dark", false);
+
+    tintide::AppConfig cfg{};
+    tintide::DesktopSnapshot snap{};
+    snap.hasMaximizedWindow = true;
+    tintide::RenderFrame frame{};
+
+    bool sawPureWallpaperRise = false;
+    bool sawMidInflow = false;
+
+    for (int i = 0; i < 260; ++i) {
+        tide.Step(1.0f / 60.0f, snap, cfg, frame);
+        pigment.Step(1.0f / 60.0f, cfg, frame);
+        AssertFrameFiniteAndBounded(frame);
+
+        if (frame.maxTide > 0.10f && frame.maxTide < 0.44f) {
+            sawPureWallpaperRise = true;
+            TINTIDE_EXPECT(frame.windowPigmentPresence == 0.0f);
+            TINTIDE_EXPECT(frame.pigmentInT == 0.0f);
+            TINTIDE_EXPECT(frame.tideTexBytes[32 * 4 + 1] == 0);
+        }
+        if (frame.pigmentInT > 0.20f && frame.pigmentInT < 0.85f) {
+            sawMidInflow = true;
+        }
+    }
+
+    TINTIDE_EXPECT(sawPureWallpaperRise);
+    TINTIDE_EXPECT(sawMidInflow);
+    TINTIDE_EXPECT(frame.windowPigmentPresence > 0.95f);
+    TINTIDE_EXPECT(frame.pigmentInT >= 0.999f);
+    TINTIDE_EXPECT(frame.tideTexBytes[32 * 4 + 1] > 240);
+}
+
+void TestFullscreenExitFastOutflowAndLazinessScaling() {
+    auto runExitMeasurement = [](float laziness, int& outClearFrames, float& outAvgTideWhenCleared) {
+        tintide::sim::TideSim tide(901u);
+        tintide::sim::PigmentSim pigment(902u);
+        pigment.Reset("dark", false);
+
+        tintide::AppConfig cfg{};
+        cfg.laziness = laziness;
+        tintide::DesktopSnapshot snap{};
+        snap.hasMaximizedWindow = true;
+        tintide::RenderFrame frame{};
+
+        for (int i = 0; i < 360; ++i) {
+            tide.Step(1.0f / 60.0f, snap, cfg, frame);
+            pigment.Step(1.0f / 60.0f, cfg, frame);
+        }
+        TINTIDE_EXPECT(frame.pigmentInT >= 0.999f);
+
+        // Leave fullscreen
+        snap.hasMaximizedWindow = false;
+        tide.Step(1.0f / 60.0f, snap, cfg, frame);
+        pigment.Step(1.0f / 60.0f, cfg, frame);
+
+        // First frame after exit: G cleared, A snapshotted full, outgoing starts smoothly from peak 1.0
+        TINTIDE_EXPECT(frame.tideTexBytes[32 * 4 + 1] == 0);
+        TINTIDE_EXPECT(frame.tideTexBytes[32 * 4 + 3] > 220);
+        TINTIDE_EXPECT(frame.pigmentOutPeak >= 0.99f);
+        TINTIDE_EXPECT(!frame.pigmentOutUseLiveMask);
+        TINTIDE_EXPECT(frame.pigmentOutT < 0.25f);
+
+        outClearFrames = 0;
+        outAvgTideWhenCleared = 0.0f;
+        for (int f = 1; f < 300; ++f) {
+            tide.Step(1.0f / 60.0f, snap, cfg, frame);
+            pigment.Step(1.0f / 60.0f, cfg, frame);
+            if (frame.pigmentOutT >= 0.999f) {
+                outClearFrames = f;
+                outAvgTideWhenCleared = frame.avgTide;
+                break;
+            }
+        }
+    };
+
+    int fastFrames = 0;
+    float fastTideAtClear = 0.0f;
+    runExitMeasurement(0.4f, fastFrames, fastTideAtClear);
+
+    int defaultFrames = 0;
+    float defaultTideAtClear = 0.0f;
+    runExitMeasurement(1.0f, defaultFrames, defaultTideAtClear);
+
+    int slowFrames = 0;
+    float slowTideAtClear = 0.0f;
+    runExitMeasurement(1.6f, slowFrames, slowTideAtClear);
+
+    // Pigment clears well before tide finishes receding in all laziness presets,
+    // and outflow duration scales strictly with laziness (not hardcoded seconds).
+    TINTIDE_EXPECT(fastFrames > 5 && defaultFrames > fastFrames + 12 && slowFrames > defaultFrames + 12);
+    TINTIDE_EXPECT(fastTideAtClear > 0.35f);
+    TINTIDE_EXPECT(defaultTideAtClear > 0.35f);
+    TINTIDE_EXPECT(slowTideAtClear > 0.35f);
+}
+
+void TestMidInflowExitContinuity() {
+    tintide::sim::TideSim tide(1001u);
+    tintide::sim::PigmentSim pigment(1002u);
+    pigment.Reset("dark", false);
+
+    tintide::AppConfig cfg{};
+    tintide::DesktopSnapshot snap{};
+    snap.hasMaximizedWindow = true;
+    tintide::RenderFrame frame{};
+
+    float capturedInT = 0.0f;
+    for (int i = 0; i < 200; ++i) {
+        tide.Step(1.0f / 60.0f, snap, cfg, frame);
+        pigment.Step(1.0f / 60.0f, cfg, frame);
+        if (frame.pigmentInT >= 0.45f) {
+            capturedInT = frame.pigmentInT;
+            break;
+        }
+    }
+    TINTIDE_EXPECT(capturedInT >= 0.45f && capturedInT < 0.85f);
+
+    // Abort mid-inflow -> exit immediately: outgoing peak must match captured inflow with zero pop
+    snap.hasMaximizedWindow = false;
+    tide.Step(1.0f / 60.0f, snap, cfg, frame);
+    pigment.Step(1.0f / 60.0f, cfg, frame);
+
+    TINTIDE_EXPECT(std::abs(frame.pigmentOutPeak - capturedInT) < 0.05f);
+    TINTIDE_EXPECT(frame.pigmentInT == 0.0f);
+    TINTIDE_EXPECT(frame.pigmentOutT < 0.15f);
+    TINTIDE_EXPECT(frame.tideTexBytes[32 * 4 + 3] > 20); // Spatial out mask captured partial inflow field
+    AssertFrameFiniteAndBounded(frame);
+}
+
+void TestFloatingWindowSlopeAsymmetricSpread() {
+    tintide::sim::TideSim tide(1101u);
+    tintide::AppConfig cfg{};
+    tintide::DesktopSnapshot snap{};
+
+    tintide::DippedWindow win{};
+    win.left = 0.38f;
+    win.right = 0.62f;
+    win.penetrationPx = 46.0f;
+    win.taskbarHeightPx = 46.0f;
+    snap.dippedWindows.push_back(win);
+
+    tintide::RenderFrame frame{};
+    for (int i = 0; i < 240; ++i) {
+        tide.Step(1.0f / 60.0f, snap, cfg, frame);
+    }
+
+    const float centerPigment = tide.SampleWindowPigmentAt(0.50f);
+    const float leftSlopePigment = tide.SampleWindowPigmentAt(0.32f);
+    const float rightSlopePigment = tide.SampleWindowPigmentAt(0.68f);
+    const float farLeftPigment = tide.SampleWindowPigmentAt(0.05f);
+    const float farRightPigment = tide.SampleWindowPigmentAt(0.95f);
+
+    TINTIDE_EXPECT(centerPigment > 0.90f);
+    // Downstream (right) slope carries slightly more diffused pigment than equidistant upstream (left) slope
+    TINTIDE_EXPECT(rightSlopePigment > leftSlopePigment);
+    TINTIDE_EXPECT(rightSlopePigment > 0.03f);
+    // Far dry areas remain strictly pure wallpaper
+    TINTIDE_EXPECT(farLeftPigment < 0.005f);
+    TINTIDE_EXPECT(farRightPigment < 0.005f);
+}
+
+void TestSnappedHalfScreenExitSpatialIsolation() {
+    tintide::sim::TideSim tide(1201u);
+    tintide::sim::PigmentSim pigment(1202u);
+    pigment.Reset("dark", false);
+
+    tintide::AppConfig cfg{};
+    tintide::DesktopSnapshot snap{};
+    tintide::DippedWindow leftSnap{};
+    leftSnap.left = 0.0f;
+    leftSnap.right = 0.50f;
+    leftSnap.penetrationPx = 48.0f;
+    leftSnap.taskbarHeightPx = 48.0f;
+    leftSnap.isSnapped = true;
+    snap.dippedWindows.push_back(leftSnap);
+
+    tintide::RenderFrame frame{};
+    for (int i = 0; i < 240; ++i) {
+        tide.Step(1.0f / 60.0f, snap, cfg, frame);
+        pigment.Step(1.0f / 60.0f, cfg, frame);
+    }
+    TINTIDE_EXPECT(frame.pigmentInT >= 0.999f);
+
+    // Un-snap left window: outgoing spatial mask (A channel) must stay on left half, never leaking to far right
+    snap.dippedWindows.clear();
+    tide.Step(1.0f / 60.0f, snap, cfg, frame);
+    pigment.Step(1.0f / 60.0f, cfg, frame);
+
+    TINTIDE_EXPECT(tide.SampleOutMaskAt(0.25f) > 0.85f);
+    TINTIDE_EXPECT(tide.SampleOutMaskAt(0.88f) == 0.0f);
+    TINTIDE_EXPECT(!frame.pigmentOutUseLiveMask);
+
+    // After wash-out completes, out mask clears cleanly back to 0
+    for (int i = 0; i < 120; ++i) {
+        tide.Step(1.0f / 60.0f, snap, cfg, frame);
+        pigment.Step(1.0f / 60.0f, cfg, frame);
+    }
+    TINTIDE_EXPECT(frame.pigmentOutT >= 0.999f);
+    TINTIDE_EXPECT(tide.SampleOutMaskAt(0.25f) == 0.0f);
+    AssertFrameFiniteAndBounded(frame);
 }
 
 } // namespace
@@ -503,9 +741,14 @@ int main() {
     TestSubstepConsistencyAndExtremeStability();
     TestPigmentStreamSheddingStateMachine();
     TestScreenEdgeFlushSnappedWindows();
+    TestFullscreenPureWallpaperRiseAndStaggeredPigmentInflow();
+    TestFullscreenExitFastOutflowAndLazinessScaling();
+    TestMidInflowExitContinuity();
+    TestFloatingWindowSlopeAsymmetricSpread();
+    TestSnappedHalfScreenExitSpatialIsolation();
 
     if (gFailures == 0) {
-        std::cout << "[PASS] All tintide_sim unit tests passed (9 suites).\n";
+        std::cout << "[PASS] All tintide_sim unit tests passed (14 suites).\n";
         return 0;
     }
     std::cerr << "[FAIL] " << gFailures << " assertion(s) failed.\n";

@@ -30,7 +30,10 @@ public:
     ) noexcept;
 
     [[nodiscard]] float SampleTideAt(float normalizedX) const noexcept;
+    [[nodiscard]] float SampleWindowPigmentAt(float normalizedX) const noexcept;
+    [[nodiscard]] float SampleOutMaskAt(float normalizedX) const noexcept;
     [[nodiscard]] const std::array<float, kTideSampleCount>& HeightField() const noexcept { return tideH_; }
+    [[nodiscard]] const std::array<float, kTideSampleCount>& WindowPigmentField() const noexcept { return winInField_; }
     [[nodiscard]] float SwellCenter() const noexcept { return swellCenter_; }
     [[nodiscard]] float DrainCenter() const noexcept { return drainCenter_; }
     [[nodiscard]] float SimTime() const noexcept { return simTime_; }
@@ -45,6 +48,9 @@ private:
     std::array<float, kTideSampleCount> tideV_{};
     std::array<float, kTideSampleCount> tideNextH_{};
     std::array<float, kTideSampleCount> tideNextV_{};
+    std::array<float, kTideSampleCount> winInField_{};
+    std::array<float, kTideSampleCount> winOutMask_{};
+    std::array<float, kTideSampleCount> winOutNext_{};
 
     float simTime_ = 0.0f;
     float attached_ = 0.0f;
@@ -55,6 +61,7 @@ private:
     float drainPhase_ = 2.0f;
     float surgeAge_ = 10.0f;
     float calmElapsed_ = 0.0f;
+    float winOutLife_ = 0.0f;
     bool wasMaximized_ = false;
     bool hadActiveDip_ = false;
     std::uint32_t rngState_ = 0x54696E74u;

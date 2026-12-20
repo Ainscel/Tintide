@@ -28,7 +28,7 @@ struct alignas(16) RiverConstants {
 
     float mouseX;
     float mouseE;
-    float swapT;
+    float inProgress;
     float prevSeed;
 
     float currSeed;
@@ -40,13 +40,13 @@ struct alignas(16) RiverConstants {
     float taskbarHeightLogical;
 
     float prevMid[3];
-    float pad0;
+    float outProgress;
 
     float nextWin[3];
-    float pad1;
+    float outStartStrength;
 
     float nextMid[3];
-    float pad2;
+    float outUseLiveMask;
 
     float wpDeep[3];
     float pad3;
@@ -67,6 +67,9 @@ struct alignas(16) RiverConstants {
 static_assert(sizeof(RiverConstants) == 192, "RiverConstants must be exactly 192 bytes");
 static_assert(sizeof(RiverConstants) % 16 == 0, "RiverConstants must be 16-byte aligned");
 static_assert(offsetof(RiverConstants, prevWin) == 48, "RiverConstants::prevWin offset mismatch");
+static_assert(offsetof(RiverConstants, outProgress) == 76, "RiverConstants::outProgress offset mismatch");
+static_assert(offsetof(RiverConstants, outStartStrength) == 92, "RiverConstants::outStartStrength offset mismatch");
+static_assert(offsetof(RiverConstants, outUseLiveMask) == 108, "RiverConstants::outUseLiveMask offset mismatch");
 static_assert(offsetof(RiverConstants, wpDeep) == 112, "RiverConstants::wpDeep offset mismatch");
 static_assert(offsetof(RiverConstants, wpPeach) == 176, "RiverConstants::wpPeach offset mismatch");
 
@@ -638,7 +641,7 @@ bool D3DRenderer::RenderRiver(const RenderFrame& frame, const AppConfig& config)
 
     cb.mouseX = frame.mouseX;
     cb.mouseE = frame.mouseEnergy;
-    cb.swapT = frame.swapT;
+    cb.inProgress = frame.pigmentInT;
     cb.prevSeed = frame.prevSeed;
 
     cb.currSeed = frame.currSeed;
@@ -650,8 +653,11 @@ bool D3DRenderer::RenderRiver(const RenderFrame& frame, const AppConfig& config)
     cb.taskbarHeightLogical = logicalHeight_;
 
     CopyRgb(cb.prevMid, frame.prevMid);
+    cb.outProgress = frame.pigmentOutT;
     CopyRgb(cb.nextWin, frame.nextWin);
+    cb.outStartStrength = frame.pigmentOutPeak;
     CopyRgb(cb.nextMid, frame.nextMid);
+    cb.outUseLiveMask = frame.pigmentOutUseLiveMask ? 1.0f : 0.0f;
 
     CopyRgb(cb.wpDeep, frame.wallpaper.deep);
     CopyRgb(cb.wpBlue, frame.wallpaper.blue);
