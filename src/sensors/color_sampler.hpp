@@ -65,6 +65,7 @@ private:
     mutable std::mutex mutex_;
     ColorSamplerRequest request_{};
     bool forceImmediateWindow_ = false;
+    bool agileWindowCommit_ = false;
     bool forceImmediateWallpaper_ = false;
     bool staticWallpaperDirty_ = true;
     std::uint64_t requestGen_ = 0;

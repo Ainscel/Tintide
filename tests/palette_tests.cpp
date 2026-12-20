@@ -174,11 +174,15 @@ void TestDualThresholdOklabDebouncer() {
     auto r2 = debouncer.Observe(100, tinyScrollDrift);
     Check(!r1.shouldCommit && !r2.shouldCommit, "Debouncer: small same-HWND color drift must be ignored.");
 
-    // Large same-window color change (e.g., switching dark tab in browser): 1st sample waits, 2nd consecutive commits
+    // Large same-window color change (e.g., switching dark tab in browser): 1st sample waits (HasPending=true), 2nd commits
     auto r3 = debouncer.Observe(100, darkPal);
-    Check(!r3.shouldCommit, "Debouncer: first large same-HWND change must wait for stability confirmation.");
+    Check(!r3.shouldCommit && debouncer.HasPending(), "Debouncer: first large same-HWND change must mark HasPending.");
     auto r4 = debouncer.Observe(100, darkPal);
-    Check(r4.shouldCommit, "Debouncer: second consecutive consistent same-HWND change must commit.");
+    Check(r4.shouldCommit && !debouncer.HasPending(), "Debouncer: second consecutive consistent same-HWND change must commit.");
+
+    // Deliberate dipped-window drag on same HWND (agileCommit=true): commits IMMEDIATELY in 1 sample
+    auto rDrag = debouncer.Observe(100, whitePal, true);
+    Check(rDrag.shouldCommit && !debouncer.HasPending(), "Debouncer: agileCommit on same HWND must commit immediately.");
 
     // Cross-HWND switch (switching to different app window): commits IMMEDIATELY in 1 sample
     auto r5 = debouncer.Observe(200, warmPal);

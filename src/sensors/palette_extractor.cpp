@@ -319,7 +319,7 @@ OklabColor WeightedQuantileBand(
 float PaletteDeltaE(const WindowPalette& a, const WindowPalette& b) noexcept {
     const float dWin = OklabDistance(a.winRgb, b.winRgb);
     const float dMid = OklabDistance(a.midRgb, b.midRgb);
-    return std::max(dWin, 0.72f * dMid);
+    return std::max(dWin, 0.45f * dMid);
 }
 
 } // namespace
@@ -553,36 +553,34 @@ WindowPalette ExtractWindowPalette(
     // Only apply a gentle extreme-neon chroma ceiling; never artificially shift lightness.
     const OklabColor winLab = SoftClampChroma(clusters[0].center, 0.24f);
 
-    // 2. midRgb: secondary real tone if significant, otherwise a painterly wallpaper-harmonized bridge.
-    OklabColor midLab{};
-    bool usedSecondary = false;
+    // 2. midRgb: compute wallpaper-harmonized bridge baseline, and smoothly blend in secondary cluster
+    // across share [0.14, 0.26] so tiny 1% area jitter never causes binary midRgb snapping.
+    const OklabColor wpAnchor = (winLab.L >= 0.55f)
+        ? SrgbToOklab(currentWallpaper.skyMist)
+        : SrgbToOklab(currentWallpaper.blue);
+
+    OklabColor bridgeMid = LerpLab(winLab, wpAnchor, 0.28f);
+    if (winLab.L < 0.32f) {
+        bridgeMid.L = std::clamp(std::max(bridgeMid.L, winLab.L + 0.13f), 0.25f, 0.52f);
+    } else if (winLab.L > 0.86f) {
+        bridgeMid.L = std::clamp(std::min(bridgeMid.L, winLab.L - 0.07f), 0.72f, 0.91f);
+    } else {
+        bridgeMid.L = std::clamp(bridgeMid.L + (0.58f - bridgeMid.L) * 0.15f, 0.26f, 0.88f);
+    }
+    bridgeMid = SoftClampChroma(bridgeMid, 0.165f);
+
+    OklabColor midLab = bridgeMid;
     for (std::size_t i = 1; i < clusters.size(); ++i) {
         if (clusters[i].share >= kWindowSecondaryShareMin &&
             LabDist(winLab, clusters[i].center) >= 0.065f) {
-            midLab = LerpLab(clusters[i].center, winLab, 0.18f);
-            midLab = SoftClampChroma(midLab, 0.175f);
-            midLab.L = std::clamp(midLab.L, 0.22f, 0.90f);
-            usedSecondary = true;
+            OklabColor secMid = LerpLab(clusters[i].center, winLab, 0.18f);
+            secMid = SoftClampChroma(secMid, 0.175f);
+            secMid.L = std::clamp(secMid.L, 0.22f, 0.90f);
+
+            const float blend = Clamp01((clusters[i].share - kWindowSecondaryShareMin) / 0.12f);
+            midLab = LerpLab(bridgeMid, secMid, blend);
             break;
         }
-    }
-
-    if (!usedSecondary) {
-        const OklabColor wpAnchor = (winLab.L >= 0.55f)
-            ? SrgbToOklab(currentWallpaper.skyMist)
-            : SrgbToOklab(currentWallpaper.blue);
-
-        midLab = LerpLab(winLab, wpAnchor, 0.28f);
-        if (winLab.L < 0.32f) {
-            // Lift dark window mid-stream so lower braided filament stays luminous instead of black mud
-            midLab.L = std::clamp(std::max(midLab.L, winLab.L + 0.13f), 0.25f, 0.52f);
-        } else if (winLab.L > 0.86f) {
-            // Softly tint bright white windows downward for subtle silk separation
-            midLab.L = std::clamp(std::min(midLab.L, winLab.L - 0.07f), 0.72f, 0.91f);
-        } else {
-            midLab.L = std::clamp(midLab.L + (0.58f - midLab.L) * 0.15f, 0.26f, 0.88f);
-        }
-        midLab = SoftClampChroma(midLab, 0.165f);
     }
 
     return WindowPalette{
@@ -631,7 +629,8 @@ void WindowPaletteDebouncer::ForceCommit(std::uint64_t windowId, const WindowPal
 
 DebounceOutcome WindowPaletteDebouncer::Observe(
     std::uint64_t windowId,
-    const WindowPalette& candidate
+    const WindowPalette& candidate,
+    bool agileCommit
 ) noexcept {
     DebounceOutcome out{};
 
@@ -646,8 +645,8 @@ DebounceOutcome WindowPaletteDebouncer::Observe(
     const float delta = PaletteDeltaE(candidate, committedPalette_);
     out.deltaE = delta;
 
-    // Cross-HWND transition: agile commit on smaller perceptual threshold
-    if (windowId != committedWindowId_) {
+    // Cross-HWND transition or deliberate dipped-window drag: agile 1-sample commit
+    if (windowId != committedWindowId_ || agileCommit) {
         hasPending_ = false;
         pendingStableCount_ = 0;
         committedWindowId_ = windowId;

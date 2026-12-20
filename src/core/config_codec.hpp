@@ -10,6 +10,7 @@ namespace tintide {
 
 struct ConfigParseResult {
     bool ok = false;
+    bool hasMissingCanonicalFields = false;
     AppConfig config{};
     std::string error;
     std::vector<std::string> warnings;

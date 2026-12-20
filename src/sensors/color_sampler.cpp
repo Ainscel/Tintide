@@ -45,7 +45,8 @@ using Clock = std::chrono::steady_clock;
 
 constexpr auto kDynamicWallpaperInterval = std::chrono::milliseconds(1000);
 constexpr auto kWallpaperModeRedetectInterval = std::chrono::milliseconds(5000);
-constexpr auto kWindowRecheckInterval = std::chrono::milliseconds(900);
+constexpr auto kWindowRecheckInterval = std::chrono::milliseconds(350);
+constexpr auto kWindowPendingConfirmInterval = std::chrono::milliseconds(160);
 constexpr DWORD kWgcFrameTimeoutMs = 450;
 
 constexpr float kAboveTaskbarHeightRatio = 0.65f;
@@ -885,6 +886,9 @@ void ColorSampler::UpdateRequest(
         request_ = request;
         if (forceImmediateWindow || targetChanged || dipMoved || wokeFromOff) {
             forceImmediateWindow_ = true;
+            if (dipMoved || targetChanged) {
+                agileWindowCommit_ = true;
+            }
         }
         if (forceImmediateWallpaper || aboveChanged || wokeFromOff) {
             forceImmediateWallpaper_ = true;
@@ -963,15 +967,18 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
     while (!stopToken.stop_requested()) {
         ColorSamplerRequest req{};
         bool immediateWin = false;
+        bool agileWinCommit = false;
         bool immediateWp = false;
         bool staticDirty = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             req = request_;
             immediateWin = forceImmediateWindow_;
+            agileWinCommit = agileWindowCommit_;
             immediateWp = forceImmediateWallpaper_;
             staticDirty = staticWallpaperDirty_;
             forceImmediateWindow_ = false;
+            agileWindowCommit_ = false;
             forceImmediateWallpaper_ = false;
             staticWallpaperDirty_ = false;
         }
@@ -1018,15 +1025,16 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                 );
                 if (status == CaptureStatus::Ok) {
                     const WallpaperPalette extracted = ExtractWallpaperPalette(pixelScratch);
-                    if (!hasWallpaper || WallpaperPaletteMaxDelta(extracted, currentWallpaper) >= 0.008f) {
-                        const bool firstSample = !hasWallpaper;
+                    const float wpDelta = hasWallpaper ? WallpaperPaletteMaxDelta(extracted, currentWallpaper) : 1.0f;
+                    if (!hasWallpaper || wpDelta >= 0.008f) {
+                        const bool significantLog = !hasWallpaper || wpDelta >= 0.045f;
                         currentWallpaper = extracted;
                         hasWallpaper = true;
                         wallpaperChanged = true;
-                        if (firstSample) {
+                        if (significantLog) {
                             LogInfo(
                                 "ColorSampler",
-                                "Initial dynamic wallpaper palette: deep=" + FormatRgb(extracted.deep) +
+                                "Dynamic wallpaper palette updated: deep=" + FormatRgb(extracted.deep) +
                                     " blue=" + FormatRgb(extracted.blue) +
                                     " sky=" + FormatRgb(extracted.skyMist) +
                                     " lav=" + FormatRgb(extracted.lavender) +
@@ -1116,7 +1124,11 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                     candidate = MakeWallpaperFallbackWindowPalette(currentWallpaper);
                 }
 
-                const DebounceOutcome outcome = debouncer.Observe(req.primaryWindow.id, candidate);
+                const DebounceOutcome outcome = debouncer.Observe(
+                    req.primaryWindow.id,
+                    candidate,
+                    agileWinCommit
+                );
                 if (outcome.shouldCommit) {
                     currentWindow = outcome.committedPalette;
                     hasWindow = true;
@@ -1131,7 +1143,10 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                     );
                 }
 
-                nextWindowSampleAt = Clock::now() + kWindowRecheckInterval;
+                // When a same-HWND change is pending confirmation, re-verify quickly (~160ms)
+                // instead of waiting another full steady-state poll interval.
+                nextWindowSampleAt = Clock::now() +
+                    (debouncer.HasPending() ? kWindowPendingConfirmInterval : kWindowRecheckInterval);
             }
         } else {
             lastFailedWindowId = 0;

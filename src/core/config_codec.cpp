@@ -394,6 +394,15 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
         return result;
     }
 
+    bool seenFlowSpeed = false;
+    bool seenLaziness = false;
+    bool seenEnableShoreline = false;
+    bool seenEnableBowWave = false;
+    bool seenEnableTrayClamp = false;
+    bool seenColorMode = false;
+    bool seenWallpaperSampleAboveTaskbar = false;
+    bool seenColorPreset = false;
+
     reader.SkipWhitespace();
     if (!reader.AtEnd() && reader.Peek() == '}') {
         reader.Consume('}');
@@ -410,6 +419,7 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
             }
 
             if (key == "flowSpeed") {
+                seenFlowSpeed = true;
                 float val = 0.0f;
                 if (!reader.ParseNumber(val)) {
                     result.error = reader.Error();
@@ -417,6 +427,7 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
                 }
                 result.config.flowSpeed = ClampWithWarning(val, 0.10f, 1.00f, "flowSpeed", result.warnings);
             } else if (key == "laziness") {
+                seenLaziness = true;
                 float val = 0.0f;
                 if (!reader.ParseNumber(val)) {
                     result.error = reader.Error();
@@ -424,6 +435,7 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
                 }
                 result.config.laziness = ClampWithWarning(val, 0.40f, 1.60f, "laziness", result.warnings);
             } else if (key == "enableShoreline") {
+                seenEnableShoreline = true;
                 bool val = true;
                 if (!reader.ParseBool(val)) {
                     result.error = reader.Error();
@@ -431,6 +443,7 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
                 }
                 result.config.enableShoreline = val;
             } else if (key == "enableBowWave") {
+                seenEnableBowWave = true;
                 bool val = true;
                 if (!reader.ParseBool(val)) {
                     result.error = reader.Error();
@@ -438,6 +451,7 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
                 }
                 result.config.enableBowWave = val;
             } else if (key == "enableTrayClamp") {
+                seenEnableTrayClamp = true;
                 bool val = true;
                 if (!reader.ParseBool(val)) {
                     result.error = reader.Error();
@@ -445,6 +459,7 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
                 }
                 result.config.enableTrayClamp = val;
             } else if (key == "colorMode") {
+                seenColorMode = true;
                 std::string val;
                 if (!reader.ParseString(val)) {
                     result.error = reader.Error();
@@ -458,6 +473,7 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
                     );
                 }
             } else if (key == "wallpaperSampleAboveTaskbar") {
+                seenWallpaperSampleAboveTaskbar = true;
                 bool val = true;
                 if (!reader.ParseBool(val)) {
                     result.error = reader.Error();
@@ -465,6 +481,7 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
                 }
                 result.config.wallpaperSampleAboveTaskbar = val;
             } else if (key == "colorPreset") {
+                seenColorPreset = true;
                 std::string val;
                 if (!reader.ParseString(val)) {
                     result.error = reader.Error();
@@ -507,6 +524,16 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
         return result;
     }
 
+    result.hasMissingCanonicalFields = !(
+        seenFlowSpeed &&
+        seenLaziness &&
+        seenEnableShoreline &&
+        seenEnableBowWave &&
+        seenEnableTrayClamp &&
+        seenColorMode &&
+        seenWallpaperSampleAboveTaskbar &&
+        seenColorPreset
+    );
     result.ok = true;
     return result;
 }

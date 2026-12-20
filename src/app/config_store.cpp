@@ -19,6 +19,8 @@ std::string SummarizeConfig(const AppConfig& cfg) {
         << ", shoreline=" << (cfg.enableShoreline ? "on" : "off")
         << ", bowWave=" << (cfg.enableBowWave ? "on" : "off")
         << ", trayClamp=" << (cfg.enableTrayClamp ? "on" : "off")
+        << ", colorMode=" << cfg.colorMode
+        << ", wpAbove=" << (cfg.wallpaperSampleAboveTaskbar ? "on" : "off")
         << ", preset=" << cfg.colorPreset;
     return oss.str();
 }
@@ -123,6 +125,25 @@ bool ConfigStore::ApplyJsonText(std::string_view jsonText, bool isHotReload) {
         std::lock_guard<std::mutex> lock(mutex_);
         config_ = parsed.config;
     }
+
+    // On startup, seamlessly upgrade older config.json files by writing back newly added schema fields
+    // while preserving 100% of existing user preferences (runs before FileWatcher starts).
+    if (!isHotReload && parsed.hasMissingCanonicalFields) {
+        const std::string upgraded = SerializeConfigJson(parsed.config);
+        std::ofstream out(configPath_, std::ios::out | std::ios::binary | std::ios::trunc);
+        if (out.is_open()) {
+            out.write(upgraded.data(), static_cast<std::streamsize>(upgraded.size()));
+            out.flush();
+            if (out.good()) {
+                LogInfo("ConfigStore", "Upgraded existing config.json with newly added default fields.");
+            } else {
+                LogWarn("ConfigStore", "Write stream error while upgrading config.json schema.");
+            }
+        } else {
+            LogWarn("ConfigStore", "Could not open config.json for schema upgrade; in-memory defaults active.");
+        }
+    }
+
     generation_.fetch_add(1, std::memory_order_release);
     if (isHotReload) {
         NotifyConfigChanged();

@@ -53,14 +53,15 @@ struct DebounceOutcome {
 };
 
 // Dual-threshold OKLab debouncer:
-// - Cross-HWND change: commits immediately once perceptual delta >= kCrossWindowThreshold.
-// - Same-HWND change: requires higher perceptual delta >= kSameWindowThreshold AND >= 2 consecutive
-//   consistent samples so webpage scrolling or video subtitles never trigger pigment flicker.
+// - Cross-HWND or explicit agileCommit (e.g., user actively dragging a dipped small window):
+//   commits immediately once perceptual delta >= kCrossWindowThreshold.
+// - Same-HWND steady state: requires perceptual delta >= kSameWindowThreshold AND >= 2 consecutive
+//   consistent samples (confirmed quickly ~160ms later) so brief flashes/scroll blips never flicker.
 class WindowPaletteDebouncer {
 public:
     static constexpr float kCrossWindowThreshold = 0.035f;
-    static constexpr float kSameWindowThreshold = 0.075f;
-    static constexpr float kPendingConsistencyEps = 0.045f;
+    static constexpr float kSameWindowThreshold = 0.055f;
+    static constexpr float kPendingConsistencyEps = 0.050f;
     static constexpr int kSameWindowRequiredStableSamples = 2;
 
     void Reset() noexcept;
@@ -68,10 +69,12 @@ public:
 
     [[nodiscard]] DebounceOutcome Observe(
         std::uint64_t windowId,
-        const WindowPalette& candidate
+        const WindowPalette& candidate,
+        bool agileCommit = false
     ) noexcept;
 
     [[nodiscard]] bool HasCommitted() const noexcept { return hasCommitted_; }
+    [[nodiscard]] bool HasPending() const noexcept { return hasPending_; }
     [[nodiscard]] std::uint64_t CommittedWindowId() const noexcept { return committedWindowId_; }
     [[nodiscard]] const WindowPalette& CommittedPalette() const noexcept { return committedPalette_; }
 

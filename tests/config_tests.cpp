@@ -26,6 +26,7 @@ void TestDefaultRoundTrip() {
 
     const tintide::ConfigParseResult res = tintide::ParseConfigJson(json);
     Check(res.ok, "RoundTrip: default serialized JSON must parse cleanly: " + res.error);
+    Check(!res.hasMissingCanonicalFields, "RoundTrip: default serialized JSON must have zero missing canonical fields.");
     Check(res.warnings.empty(), "RoundTrip: default serialized JSON must produce zero warnings.");
     Check(Near(res.config.flowSpeed, defaults.flowSpeed), "RoundTrip: flowSpeed mismatch.");
     Check(Near(res.config.laziness, defaults.laziness), "RoundTrip: laziness mismatch.");
@@ -58,6 +59,7 @@ void TestBomPartialAndLegacyPreviewIgnored() {
 
     const tintide::ConfigParseResult res = tintide::ParseConfigJson(bomJson);
     Check(res.ok, "LegacyPreview: parse should succeed: " + res.error);
+    Check(res.hasMissingCanonicalFields, "LegacyPreview: partial/legacy config must flag hasMissingCanonicalFields.");
     Check(res.warnings.empty(), "LegacyPreview: legacy preview & unknown keys must be ignored silently with zero warnings.");
     Check(Near(res.config.flowSpeed, 0.28f), "LegacyPreview: omitted flowSpeed should keep default 0.28.");
     Check(res.config.colorPreset == "warm", "LegacyPreview: colorPreset should be 'warm'.");
