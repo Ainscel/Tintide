@@ -1114,6 +1114,9 @@ void ColorSampler::UpdateRequest(
             (request_.colorDebounceLevel != request.colorDebounceLevel);
         const bool targetChanged = (request_.primaryWindow.id != request.primaryWindow.id) ||
                                    (request_.primaryWindow.isDippedSmallWindow != request.primaryWindow.isDippedSmallWindow);
+        const bool secondaryChanged =
+            (request_.secondaryWindow.id != request.secondaryWindow.id) ||
+            (request_.secondaryWindow.isDippedSmallWindow != request.secondaryWindow.isDippedSmallWindow);
         const bool dipMoved = request.primaryWindow.isDippedSmallWindow &&
                               (std::abs(request_.primaryWindow.bounds.bottom - request.primaryWindow.bounds.bottom) >= 12 ||
                                std::abs(request_.primaryWindow.bounds.left - request.primaryWindow.bounds.left) >= 32);
@@ -1125,6 +1128,13 @@ void ColorSampler::UpdateRequest(
             forceImmediateWindow_ = true;
             if (dipMoved || targetChanged || winSamplingChanged) {
                 agileWindowCommit_ = true;
+            }
+        }
+        if (request.secondaryWindow.id != 0 &&
+            (forceImmediateWindow || secondaryChanged || winSamplingChanged || wokeFromOff)) {
+            forceImmediateSecondary_ = true;
+            if (secondaryChanged || winSamplingChanged) {
+                agileSecondaryCommit_ = true;
             }
         }
         if (forceImmediateWallpaper || aboveChanged || wokeFromOff) {
@@ -1179,11 +1189,18 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
     const bool wgcReady = wgc.Initialize();
     LogInfo("ColorSampler", std::string("ColorSampler MTA init complete: wgcReady=") + (wgcReady ? "YES" : "NO"));
 
+    struct WindowSlotRuntime {
+        bool hasPalette = false;
+        WindowPalette current{};
+        WindowPaletteDebouncer debouncer;
+        std::uint64_t lastFailedWindowId = 0;
+        Clock::time_point nextSampleAt = Clock::now();
+    };
+
     bool hasWallpaper = false;
     WallpaperPalette currentWallpaper{};
-    bool hasWindow = false;
-    WindowPalette currentWindow{};
-    WindowPaletteDebouncer debouncer;
+    WindowSlotRuntime primarySlot{};
+    WindowSlotRuntime secondarySlot{};
 
     bool lastDynamicWallpaperMode = false;
     bool initializedWallpaperMode = false;
@@ -1192,11 +1209,8 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
     DESKTOP_WALLPAPER_POSITION cachedStaticPos = DWPOS_FILL;
     bool cachedAboveSetting = true;
 
-    std::uint64_t lastFailedWindowId = 0;
-
     auto nextWallpaperSampleAt = Clock::now();
     auto nextModeDetectAt = Clock::now();
-    auto nextWindowSampleAt = Clock::now();
 
     std::vector<SamplePixel> pixelScratch;
     pixelScratch.reserve(1280);
@@ -1207,6 +1221,8 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
         ColorSamplerRequest req{};
         bool immediateWin = false;
         bool agileWinCommit = false;
+        bool immediateSec = false;
+        bool agileSecCommit = false;
         bool immediateWp = false;
         bool staticDirty = false;
         {
@@ -1214,10 +1230,14 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
             req = request_;
             immediateWin = forceImmediateWindow_;
             agileWinCommit = agileWindowCommit_;
+            immediateSec = forceImmediateSecondary_;
+            agileSecCommit = agileSecondaryCommit_;
             immediateWp = forceImmediateWallpaper_;
             staticDirty = staticWallpaperDirty_;
             forceImmediateWindow_ = false;
             agileWindowCommit_ = false;
+            forceImmediateSecondary_ = false;
+            agileSecondaryCommit_ = false;
             forceImmediateWallpaper_ = false;
             staticWallpaperDirty_ = false;
         }
@@ -1231,6 +1251,7 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
         const auto now = Clock::now();
         bool wallpaperChanged = false;
         bool windowChanged = false;
+        bool secondaryWindowChanged = false;
 
         // 1. Periodically detect dynamic wallpaper (Wallpaper Engine / Lively) vs static Windows wallpaper
         if (!initializedWallpaperMode || immediateWp || now >= nextModeDetectAt) {
@@ -1333,119 +1354,132 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
             }
         }
 
-        // 3. Active window sampling (only when a maximized/snapped/dipped target window is present)
-        debouncer.SetLevel(req.colorDebounceLevel);
-        const DebounceProfile debounceProfile = debouncer.Profile();
+        // 3. Active window sampling (primary slot + optional secondary right-split slot)
+        auto sampleWindowSlot = [&](
+            const PigmentTargetWindow& target,
+            WindowSlotRuntime& slot,
+            bool immediate,
+            bool agile,
+            const char* slotTag,
+            bool& outChanged
+        ) {
+            slot.debouncer.SetLevel(req.colorDebounceLevel);
+            const DebounceProfile debounceProfile = slot.debouncer.Profile();
 
-        if (req.primaryWindow.id != 0 && wgcReady) {
-            if (immediateWin || now >= nextWindowSampleAt) {
-                const HWND targetHwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(req.primaryWindow.id));
-                std::string err;
-                CaptureStatus status = CaptureStatus::Failed;
-                WindowPalette candidate{};
-                std::string modeTag;
-
-                if (req.primaryWindow.isDippedSmallWindow) {
-                    status = wgc.CaptureRegion(
-                        targetHwnd,
-                        [&req](UINT fw, UINT fh) {
-                            return BuildWindowRoi(fw, fh, req.primaryWindow, req.taskbarGeom);
-                        },
-                        pixelScratch,
-                        err
-                    );
-                    if (status == CaptureStatus::Ok) {
-                        candidate = ExtractWindowPalette(pixelScratch, currentWallpaper);
-                        modeTag = " [dipped-slice]";
-                    }
-                } else {
-                    const int maxBorderScanPx = std::clamp(
-                        static_cast<int>(std::lround(10.0f * std::max(1.0f, req.taskbarGeom.dpiScale))),
-                        10,
-                        20
-                    );
-                    const int denseRows = req.windowBorderStartPx + maxBorderScanPx + 2;
-                    status = wgc.CaptureWindowRows(
-                        targetHwnd,
-                        [&req](UINT fw, UINT fh) {
-                            return BuildWindowAdaptiveStripRoi(fw, fh, req.taskbarGeom);
-                        },
-                        denseRows,
-                        rowScratch,
-                        err
-                    );
-                    if (status == CaptureStatus::Ok) {
-                        const auto adaptive = ExtractWindowPaletteAdaptive(
-                            rowScratch,
-                            currentWallpaper,
-                            req.windowSampleMode,
-                            req.windowBorderStartPx,
-                            maxBorderScanPx
-                        );
-                        candidate = adaptive.palette;
-                        const char* modeName = (req.windowSampleMode == WindowSampleMode::EdgeOnly) ? "edge" : "hybrid";
-                        if (adaptive.detectedDistinctBorder) {
-                            modeTag = " [adaptive:" + std::string(modeName) +
-                                      " start=" + std::to_string(req.windowBorderStartPx) +
-                                      "px border=" + std::to_string(adaptive.detectedBorderHeightPx) + "px]";
-                        } else {
-                            modeTag = " [adaptive:" + std::string(modeName) +
-                                      " start=" + std::to_string(req.windowBorderStartPx) + "px uniform]";
-                        }
-                    }
-                }
-
-                if (status == CaptureStatus::Ok) {
-                    lastFailedWindowId = 0;
-                } else {
-                    if (lastFailedWindowId != req.primaryWindow.id) {
-                        lastFailedWindowId = req.primaryWindow.id;
-                        LogWarn(
-                            "ColorSampler",
-                            "Window " + FormatHwnd(targetHwnd) +
-                                " unreadable (" + err + "); degrading gracefully to wallpaper-harmonized neutral palette."
-                        );
-                    }
-                    candidate = MakeWallpaperFallbackWindowPalette(currentWallpaper);
-                    modeTag = " [fallback]";
-                }
-
-                const DebounceOutcome outcome = debouncer.Observe(
-                    req.primaryWindow.id,
-                    candidate,
-                    agileWinCommit
-                );
-                if (outcome.shouldCommit) {
-                    currentWindow = outcome.committedPalette;
-                    hasWindow = true;
-                    windowChanged = true;
-                    LogInfo(
-                        "ColorSampler",
-                        "Committed live window palette for " + FormatHwnd(targetHwnd) + modeTag +
-                            ": win=" + FormatRgb(currentWindow.winRgb) +
-                            " mid=" + FormatRgb(currentWindow.midRgb) +
-                            " (dE=" + std::to_string(outcome.deltaE).substr(0, 5) +
-                            " lvl=" + std::to_string(req.colorDebounceLevel) + ")"
-                    );
-                }
-
-                const int intervalMs = debouncer.HasPending()
-                    ? debounceProfile.pendingConfirmIntervalMs
-                    : debounceProfile.recheckIntervalMs;
-                nextWindowSampleAt = Clock::now() + std::chrono::milliseconds(intervalMs);
+            if (target.id == 0 || !wgcReady) {
+                slot.lastFailedWindowId = 0;
+                return;
             }
-        } else {
-            lastFailedWindowId = 0;
-        }
+            if (!immediate && now < slot.nextSampleAt) {
+                return;
+            }
 
-        if ((wallpaperChanged || windowChanged) && onUpdate_) {
+            const HWND targetHwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(target.id));
+            std::string err;
+            CaptureStatus status = CaptureStatus::Failed;
+            WindowPalette candidate{};
+            std::string modeTag;
+
+            if (target.isDippedSmallWindow) {
+                status = wgc.CaptureRegion(
+                    targetHwnd,
+                    [&req, &target](UINT fw, UINT fh) {
+                        return BuildWindowRoi(fw, fh, target, req.taskbarGeom);
+                    },
+                    pixelScratch,
+                    err
+                );
+                if (status == CaptureStatus::Ok) {
+                    candidate = ExtractWindowPalette(pixelScratch, currentWallpaper);
+                    modeTag = " [dipped-slice]";
+                }
+            } else {
+                const int maxBorderScanPx = std::clamp(
+                    static_cast<int>(std::lround(10.0f * std::max(1.0f, req.taskbarGeom.dpiScale))),
+                    10,
+                    20
+                );
+                const int denseRows = req.windowBorderStartPx + maxBorderScanPx + 2;
+                status = wgc.CaptureWindowRows(
+                    targetHwnd,
+                    [&req](UINT fw, UINT fh) {
+                        return BuildWindowAdaptiveStripRoi(fw, fh, req.taskbarGeom);
+                    },
+                    denseRows,
+                    rowScratch,
+                    err
+                );
+                if (status == CaptureStatus::Ok) {
+                    const auto adaptive = ExtractWindowPaletteAdaptive(
+                        rowScratch,
+                        currentWallpaper,
+                        req.windowSampleMode,
+                        req.windowBorderStartPx,
+                        maxBorderScanPx
+                    );
+                    candidate = adaptive.palette;
+                    const char* modeName = (req.windowSampleMode == WindowSampleMode::EdgeOnly) ? "edge" : "hybrid";
+                    if (adaptive.detectedDistinctBorder) {
+                        modeTag = " [adaptive:" + std::string(modeName) +
+                                  " start=" + std::to_string(req.windowBorderStartPx) +
+                                  "px border=" + std::to_string(adaptive.detectedBorderHeightPx) + "px]";
+                    } else {
+                        modeTag = " [adaptive:" + std::string(modeName) +
+                                  " start=" + std::to_string(req.windowBorderStartPx) + "px uniform]";
+                    }
+                }
+            }
+
+            if (status == CaptureStatus::Ok) {
+                slot.lastFailedWindowId = 0;
+            } else {
+                if (slot.lastFailedWindowId != target.id) {
+                    slot.lastFailedWindowId = target.id;
+                    LogWarn(
+                        "ColorSampler",
+                        std::string("Window [") + slotTag + "] " + FormatHwnd(targetHwnd) +
+                            " unreadable (" + err + "); degrading gracefully to wallpaper-harmonized neutral palette."
+                    );
+                }
+                candidate = MakeWallpaperFallbackWindowPalette(currentWallpaper);
+                modeTag = " [fallback]";
+            }
+
+            const DebounceOutcome outcome = slot.debouncer.Observe(target.id, candidate, agile);
+            if (outcome.shouldCommit) {
+                slot.current = outcome.committedPalette;
+                slot.hasPalette = true;
+                outChanged = true;
+                LogInfo(
+                    "ColorSampler",
+                    std::string("Committed live window palette [") + slotTag + "] for " + FormatHwnd(targetHwnd) + modeTag +
+                        ": win=" + FormatRgb(slot.current.winRgb) +
+                        " mid=" + FormatRgb(slot.current.midRgb) +
+                        " (dE=" + std::to_string(outcome.deltaE).substr(0, 5) +
+                        " lvl=" + std::to_string(req.colorDebounceLevel) + ")"
+                );
+            }
+
+            const int intervalMs = slot.debouncer.HasPending()
+                ? debounceProfile.pendingConfirmIntervalMs
+                : debounceProfile.recheckIntervalMs;
+            slot.nextSampleAt = Clock::now() + std::chrono::milliseconds(intervalMs);
+        };
+
+        sampleWindowSlot(req.primaryWindow, primarySlot, immediateWin, agileWinCommit, "primary", windowChanged);
+        sampleWindowSlot(req.secondaryWindow, secondarySlot, immediateSec, agileSecCommit, "secondary", secondaryWindowChanged);
+
+        if ((wallpaperChanged || windowChanged || secondaryWindowChanged) && onUpdate_) {
             LiveColorUpdate update{};
             update.hasWallpaperPalette = hasWallpaper;
             update.wallpaperPalette = currentWallpaper;
-            update.hasWindowPalette = hasWindow;
-            update.windowPalette = currentWindow;
+            update.hasWindowPalette = primarySlot.hasPalette;
+            update.windowPalette = primarySlot.current;
+            update.hasSecondaryWindowPalette = secondarySlot.hasPalette;
+            update.secondaryWindowPalette = secondarySlot.current;
             update.wallpaperChanged = wallpaperChanged;
             update.windowChanged = windowChanged;
+            update.secondaryWindowChanged = secondaryWindowChanged;
             onUpdate_(update);
         }
 
@@ -1456,7 +1490,10 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
             nextDue = std::min(nextDue, nextWallpaperSampleAt);
         }
         if (req.primaryWindow.id != 0) {
-            nextDue = std::min(nextDue, nextWindowSampleAt);
+            nextDue = std::min(nextDue, primarySlot.nextSampleAt);
+        }
+        if (req.secondaryWindow.id != 0) {
+            nextDue = std::min(nextDue, secondarySlot.nextSampleAt);
         }
 
         DWORD waitMs = 50;

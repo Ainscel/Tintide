@@ -30,6 +30,7 @@ void TestDefaultRoundTrip() {
     Check(res.warnings.empty(), "RoundTrip: default serialized JSON must produce zero warnings.");
     Check(Near(res.config.flowSpeed, defaults.flowSpeed), "RoundTrip: flowSpeed mismatch.");
     Check(Near(res.config.laziness, defaults.laziness), "RoundTrip: laziness mismatch.");
+    Check(Near(res.config.tideSlopeWidth, defaults.tideSlopeWidth), "RoundTrip: tideSlopeWidth mismatch.");
     Check(res.config.enableShoreline == defaults.enableShoreline, "RoundTrip: enableShoreline mismatch.");
     Check(res.config.enableBowWave == defaults.enableBowWave, "RoundTrip: enableBowWave mismatch.");
     Check(res.config.enableTrayClamp == defaults.enableTrayClamp, "RoundTrip: enableTrayClamp mismatch.");
@@ -65,6 +66,7 @@ void TestBomPartialAndLegacyPreviewIgnored() {
     Check(res.hasMissingCanonicalFields, "LegacyPreview: partial/legacy config must flag hasMissingCanonicalFields.");
     Check(res.warnings.empty(), "LegacyPreview: legacy preview & unknown keys must be ignored silently with zero warnings.");
     Check(Near(res.config.flowSpeed, 0.28f), "LegacyPreview: omitted flowSpeed should keep default 0.28.");
+    Check(Near(res.config.tideSlopeWidth, 1.00f), "LegacyPreview: omitted tideSlopeWidth should keep default 1.00.");
     Check(res.config.colorPreset == "warm", "LegacyPreview: colorPreset should be 'warm'.");
     Check(!res.config.enableTrayClamp, "LegacyPreview: enableTrayClamp should be false.");
 }
@@ -73,6 +75,7 @@ void TestRangeClampingAndWarnings() {
     const std::string outOfRangeJson = R"JSON({
         "flowSpeed": 9.5,
         "laziness": 0.05,
+        "tideSlopeWidth": 5.0,
         "colorMode": "rainbow",
         "wallpaperSampleAboveTaskbar": false,
         "windowSampleMode": "invalidMode",
@@ -83,9 +86,10 @@ void TestRangeClampingAndWarnings() {
 
     const tintide::ConfigParseResult res = tintide::ParseConfigJson(outOfRangeJson);
     Check(res.ok, "RangeClamp: structurally valid JSON should parse with warnings: " + res.error);
-    Check(res.warnings.size() == 7, "RangeClamp: expected exactly 7 warnings for clamped/unknown values.");
+    Check(res.warnings.size() == 8, "RangeClamp: expected exactly 8 warnings for clamped/unknown values.");
     Check(Near(res.config.flowSpeed, 1.00f), "RangeClamp: flowSpeed should clamp to 1.00.");
     Check(Near(res.config.laziness, 0.40f), "RangeClamp: laziness should clamp to 0.40.");
+    Check(Near(res.config.tideSlopeWidth, 2.50f), "RangeClamp: tideSlopeWidth should clamp to 2.50.");
     Check(res.config.colorMode == "live", "RangeClamp: unknown colorMode should fall back to default 'live'.");
     Check(!res.config.wallpaperSampleAboveTaskbar, "RangeClamp: wallpaperSampleAboveTaskbar should parse false.");
     Check(res.config.windowSampleMode == "hybrid", "RangeClamp: unknown windowSampleMode should fall back to 'hybrid'.");
@@ -104,6 +108,11 @@ void TestMalformedAndTypeErrorsRejected() {
     {
         const auto res = tintide::ParseConfigJson(R"JSON({"flowSpeed": "fast"})JSON");
         Check(!res.ok && !res.error.empty(), "TypeError: string for flowSpeed must fail.");
+    }
+    // Wrong field type for tideSlopeWidth
+    {
+        const auto res = tintide::ParseConfigJson(R"JSON({"tideSlopeWidth": "wide"})JSON");
+        Check(!res.ok && !res.error.empty(), "TypeError: string for tideSlopeWidth must fail.");
     }
     // Wrong field type (number instead of bool)
     {

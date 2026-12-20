@@ -7,6 +7,7 @@ namespace tintide {
 struct AppConfig {
     float flowSpeed = 0.28f;          // [0.10, 1.00]
     float laziness = 1.0f;            // [0.40, 1.60]
+    float tideSlopeWidth = 1.0f;      // [0.30, 2.50] symmetric slope scale (1.0 => 8.0% taskbar width per side)
     bool enableShoreline = true;            // 0~5px flowing micro-river at bottom edge
     bool enableBowWave = true;              // Subtle bow-wave piling when submerged window moves horizontally
     bool enableTrayClamp = true;            // Uniform luminance clamp/floor on right tray area

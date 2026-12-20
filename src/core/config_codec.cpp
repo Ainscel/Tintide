@@ -415,6 +415,7 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
 
     bool seenFlowSpeed = false;
     bool seenLaziness = false;
+    bool seenTideSlopeWidth = false;
     bool seenEnableShoreline = false;
     bool seenEnableBowWave = false;
     bool seenEnableTrayClamp = false;
@@ -456,6 +457,14 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
                     return result;
                 }
                 result.config.laziness = ClampWithWarning(val, 0.40f, 1.60f, "laziness", result.warnings);
+            } else if (key == "tideSlopeWidth") {
+                seenTideSlopeWidth = true;
+                float val = 1.0f;
+                if (!reader.ParseNumber(val)) {
+                    result.error = reader.Error();
+                    return result;
+                }
+                result.config.tideSlopeWidth = ClampWithWarning(val, 0.30f, 2.50f, "tideSlopeWidth", result.warnings);
             } else if (key == "enableShoreline") {
                 seenEnableShoreline = true;
                 bool val = true;
@@ -579,6 +588,7 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
     result.hasMissingCanonicalFields = !(
         seenFlowSpeed &&
         seenLaziness &&
+        seenTideSlopeWidth &&
         seenEnableShoreline &&
         seenEnableBowWave &&
         seenEnableTrayClamp &&
@@ -599,6 +609,7 @@ std::string SerializeConfigJson(const AppConfig& config) {
     oss << "{\n";
     oss << "  \"flowSpeed\": " << config.flowSpeed << ",\n";
     oss << "  \"laziness\": " << config.laziness << ",\n";
+    oss << "  \"tideSlopeWidth\": " << config.tideSlopeWidth << ",\n";
     oss << "  \"enableShoreline\": " << (config.enableShoreline ? "true" : "false") << ",\n";
     oss << "  \"enableBowWave\": " << (config.enableBowWave ? "true" : "false") << ",\n";
     oss << "  \"enableTrayClamp\": " << (config.enableTrayClamp ? "true" : "false") << ",\n";

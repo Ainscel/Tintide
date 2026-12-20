@@ -420,15 +420,12 @@ DesktopClassification EvaluateDesktopWindows(
         const PigmentTargetWindow& leftPane = leftRight.front();
         const PigmentTargetWindow& rightPane = leftRight.back();
         if (leftPane.id != rightPane.id && leftPane.rightNorm <= rightPane.leftNorm + 0.08f) {
+            // Fixed spatial slot binding (Step 2A-2): left pane always owns primary slot and right pane
+            // owns secondary slot so clicking focus between split windows never swaps slots or triggers false swaps.
             result.hasDualSplit = true;
-            result.splitBoundaryX = Clamp01(0.5f * (leftPane.rightNorm + rightPane.leftNorm));
-            if (rightPane.isForeground && !leftPane.isForeground) {
-                result.primaryPigmentTarget = rightPane;
-                result.secondaryPigmentTarget = leftPane;
-            } else {
-                result.primaryPigmentTarget = leftPane;
-                result.secondaryPigmentTarget = rightPane;
-            }
+            result.splitBoundaryX = std::clamp(0.5f * (leftPane.rightNorm + rightPane.leftNorm), 0.15f, 0.85f);
+            result.primaryPigmentTarget = leftPane;
+            result.secondaryPigmentTarget = rightPane;
         } else {
             result.primaryPigmentTarget = pickActiveOrTop(visibleSnapped);
         }

@@ -84,6 +84,10 @@ struct DesktopSnapshot {
     WallpaperPalette liveWallpaperPalette{};
     bool hasLiveWindowPalette = false;
     WindowPalette liveWindowPalette{};
+    bool hasDualSplit = false;
+    float splitBoundaryX = 0.5f;
+    bool hasLiveSecondaryWindowPalette = false;
+    WindowPalette liveSecondaryWindowPalette{};
     float mouseX = 0.5f;
     float mouseEnergy = 0.0f;          // Reserved; fixed to 0.0 in Stage 1
 };
@@ -112,6 +116,21 @@ struct RenderFrame {
     bool pigmentOutUseLiveMask = false; // false = exit wash-out (use A), true = in-window swap (use max(G, A))
     float prevSeed = 0.0f;
     float currSeed = 0.0f;
+
+    // Secondary window pigment slot (Step 2A-2: right pane in Win11 dual split-screen)
+    RgbColor secPrevWin{0.99f, 0.995f, 1.0f};
+    RgbColor secPrevMid{0.80f, 0.89f, 0.98f};
+    RgbColor secNextWin{0.99f, 0.995f, 1.0f};
+    RgbColor secNextMid{0.80f, 0.89f, 0.98f};
+    float secPigmentInT = 0.0f;
+    float secPigmentOutT = 1.0f;
+    float secPigmentOutPeak = 0.0f;
+    bool secPigmentOutUseLiveMask = false;
+    float secPrevSeed = 0.0f;
+    float secCurrSeed = 0.0f;
+
+    float dualSplitWeight = 0.0f;       // Smooth [0, 1] dual-split blend (avoids hard pop on enter/exit split)
+    float splitBoundaryX = 0.5f;        // Smoothed normalized [0, 1] divider position
 
     float windowPigmentPresence = 0.0f; // [0, 1] max active window-pigment strength written by TideSim
     bool hasWindowPigmentSource = false;// true when maximized/snapped/submerged window is supplying pigment

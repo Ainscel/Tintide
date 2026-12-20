@@ -16,6 +16,7 @@ std::string SummarizeConfig(const AppConfig& cfg) {
     oss << std::fixed << std::setprecision(2)
         << "flowSpeed=" << cfg.flowSpeed
         << ", laziness=" << cfg.laziness
+        << ", slopeWidth=" << cfg.tideSlopeWidth
         << ", shoreline=" << (cfg.enableShoreline ? "on" : "off")
         << ", bowWave=" << (cfg.enableBowWave ? "on" : "off")
         << ", trayClamp=" << (cfg.enableTrayClamp ? "on" : "off")

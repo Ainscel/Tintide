@@ -19,6 +19,13 @@ public:
     void ResetWallpaperPalette(const WallpaperPalette& palette) noexcept;
     void SetTargetWallpaperPalette(const WallpaperPalette& target) noexcept;
     void Step(float dt, const AppConfig& config, RenderFrame& outFrame) noexcept;
+    void StepSecondary(
+        float dt,
+        const AppConfig& config,
+        bool dualSplitActive,
+        float targetSplitX,
+        RenderFrame& outFrame
+    ) noexcept;
 
     [[nodiscard]] static float ComputeWallpaperSmoothingTau(const AppConfig& config) noexcept;
 
@@ -31,9 +38,12 @@ public:
     [[nodiscard]] const std::string& CurrentPreset() const noexcept { return currentPreset_; }
     [[nodiscard]] const WallpaperPalette& CurrentWallpaper() const noexcept { return currentWallpaper_; }
     [[nodiscard]] const WallpaperPalette& TargetWallpaper() const noexcept { return targetWallpaper_; }
+    [[nodiscard]] float DualSplitWeight() const noexcept { return dualSplitWeight_; }
+    [[nodiscard]] float SplitBoundaryX() const noexcept { return splitBoundaryX_; }
 
 private:
     float NextRandomUnit() noexcept;
+    void AdvanceWindowChannel(float safeDt, float flowSpeed, float laziness, bool presentNow) noexcept;
 
     std::string currentPreset_ = "white";
     RgbColor prevWin_{0.99f, 0.995f, 1.0f};
@@ -49,6 +59,8 @@ private:
     float currSeed_ = 0.0f;
     WallpaperPalette currentWallpaper_{};
     WallpaperPalette targetWallpaper_{};
+    float dualSplitWeight_ = 0.0f;
+    float splitBoundaryX_ = 0.5f;
     std::uint32_t rngState_ = 0x5069676Du;
 };
 

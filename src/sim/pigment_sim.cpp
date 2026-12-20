@@ -53,6 +53,8 @@ void PigmentSim::Reset(std::string_view initialPreset, bool initiallyPresent) {
     outflowIsExit_ = true;
     prevSeed_ = 0.0f;
     currSeed_ = 0.0f;
+    dualSplitWeight_ = 0.0f;
+    splitBoundaryX_ = 0.5f;
 }
 
 float PigmentSim::NextRandomUnit() noexcept {
@@ -128,18 +130,7 @@ float PigmentSim::ComputeWallpaperSmoothingTau(const AppConfig& config) noexcept
     return std::clamp(rawTau, 0.9f, 3.5f);
 }
 
-void PigmentSim::Step(float dt, const AppConfig& config, RenderFrame& outFrame) noexcept {
-    const float safeDt = std::isfinite(dt) ? std::clamp(dt, 0.0f, 0.05f) : 0.0f;
-    const float flowSpeed = std::isfinite(config.flowSpeed)
-        ? std::clamp(config.flowSpeed, 0.1f, 1.0f)
-        : 0.28f;
-    const float laziness = std::isfinite(config.laziness)
-        ? std::clamp(config.laziness, 0.4f, 1.6f)
-        : 1.0f;
-
-    const bool presentNow = outFrame.hasWindowPigmentSource &&
-                            (outFrame.windowPigmentPresence > kPresenceEps);
-
+void PigmentSim::AdvanceWindowChannel(float safeDt, float flowSpeed, float laziness, bool presentNow) noexcept {
     if (presentNow && !wasPresent_) {
         // Fresh window pigment arrival: pick a fresh wave phase so re-entering never looks static/rewound.
         if (inProgress_ <= 0.005f) {
@@ -180,6 +171,21 @@ void PigmentSim::Step(float dt, const AppConfig& config, RenderFrame& outFrame) 
     }
 
     wasPresent_ = presentNow;
+}
+
+void PigmentSim::Step(float dt, const AppConfig& config, RenderFrame& outFrame) noexcept {
+    const float safeDt = std::isfinite(dt) ? std::clamp(dt, 0.0f, 0.05f) : 0.0f;
+    const float flowSpeed = std::isfinite(config.flowSpeed)
+        ? std::clamp(config.flowSpeed, 0.1f, 1.0f)
+        : 0.28f;
+    const float laziness = std::isfinite(config.laziness)
+        ? std::clamp(config.laziness, 0.4f, 1.6f)
+        : 1.0f;
+
+    const bool presentNow = outFrame.hasWindowPigmentSource &&
+                            (outFrame.windowPigmentPresence > kPresenceEps);
+
+    AdvanceWindowChannel(safeDt, flowSpeed, laziness, presentNow);
 
     outFrame.prevWin = prevWin_;
     outFrame.prevMid = prevMid_;
@@ -206,6 +212,75 @@ void PigmentSim::Step(float dt, const AppConfig& config, RenderFrame& outFrame) 
     // Keep render tier active during pigment inflow, swap, or exit wash-out regardless of call order.
     const bool pigmentAnimating = (outProgress_ < 0.999f) || (presentNow && inProgress_ < 0.999f);
     if (pigmentAnimating && outFrame.targetFpsTier != FrameRateTier::Sleep0Fps) {
+        outFrame.targetFpsTier = FrameRateTier::Active60Fps;
+    }
+}
+
+void PigmentSim::StepSecondary(
+    float dt,
+    const AppConfig& config,
+    bool dualSplitActive,
+    float targetSplitX,
+    RenderFrame& outFrame
+) noexcept {
+    const float safeDt = std::isfinite(dt) ? std::clamp(dt, 0.0f, 0.05f) : 0.0f;
+    const float flowSpeed = std::isfinite(config.flowSpeed)
+        ? std::clamp(config.flowSpeed, 0.1f, 1.0f)
+        : 0.28f;
+    const float laziness = std::isfinite(config.laziness)
+        ? std::clamp(config.laziness, 0.4f, 1.6f)
+        : 1.0f;
+    const float clampedSplitX = std::isfinite(targetSplitX)
+        ? std::clamp(targetSplitX, 0.15f, 0.85f)
+        : 0.5f;
+
+    const bool presentNow = dualSplitActive &&
+                            outFrame.hasWindowPigmentSource &&
+                            (outFrame.windowPigmentPresence > kPresenceEps);
+
+    AdvanceWindowChannel(safeDt, flowSpeed, laziness, presentNow);
+
+    // Keep dual-split shader active while outgoing right-pane streams are still washing out cleanly.
+    const bool keepSplitVisible = dualSplitActive || (outProgress_ < 0.999f && outStartStrength_ > 0.002f);
+    if (dualSplitActive) {
+        if (dualSplitWeight_ <= 0.001f) {
+            splitBoundaryX_ = clampedSplitX;
+        } else if (safeDt > 0.0f) {
+            const float splitAlpha = 1.0f - std::exp(-safeDt / 0.08f);
+            splitBoundaryX_ += (clampedSplitX - splitBoundaryX_) * splitAlpha;
+            if (std::abs(clampedSplitX - splitBoundaryX_) < 5e-4f) {
+                splitBoundaryX_ = clampedSplitX;
+            }
+        }
+    }
+
+    const float targetWeight = keepSplitVisible ? 1.0f : 0.0f;
+    const float weightRate = keepSplitVisible ? (5.2f / laziness) : (4.8f / laziness);
+    if (targetWeight > dualSplitWeight_) {
+        dualSplitWeight_ = std::min(1.0f, dualSplitWeight_ + safeDt * weightRate);
+    } else if (targetWeight < dualSplitWeight_) {
+        dualSplitWeight_ = std::max(0.0f, dualSplitWeight_ - safeDt * weightRate);
+    }
+
+    outFrame.secPrevWin = prevWin_;
+    outFrame.secPrevMid = prevMid_;
+    outFrame.secNextWin = nextWin_;
+    outFrame.secNextMid = nextMid_;
+    outFrame.secPigmentInT = inProgress_;
+    outFrame.secPigmentOutT = outProgress_;
+    outFrame.secPigmentOutPeak = outStartStrength_;
+    outFrame.secPigmentOutUseLiveMask = !outflowIsExit_;
+    outFrame.secPrevSeed = prevSeed_;
+    outFrame.secCurrSeed = currSeed_;
+    outFrame.dualSplitWeight = dualSplitWeight_;
+    outFrame.splitBoundaryX = splitBoundaryX_;
+
+    const bool secAnimating =
+        (outProgress_ < 0.999f) ||
+        (presentNow && inProgress_ < 0.999f) ||
+        (std::abs(dualSplitWeight_ - targetWeight) > 0.002f) ||
+        (dualSplitActive && std::abs(splitBoundaryX_ - clampedSplitX) > 0.002f);
+    if (secAnimating && outFrame.targetFpsTier != FrameRateTier::Sleep0Fps) {
         outFrame.targetFpsTier = FrameRateTier::Active60Fps;
     }
 }

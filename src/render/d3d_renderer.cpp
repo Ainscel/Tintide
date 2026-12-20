@@ -19,7 +19,7 @@ namespace tintide::render {
 
 namespace {
 
-// Strict 16-byte-aligned cbuffer contract matching shaders/river.hlsl (12 x 16B = 192 bytes).
+// Strict 16-byte-aligned cbuffer contract matching shaders/river.hlsl (16 x 16B = 256 bytes).
 struct alignas(16) RiverConstants {
     float maxTide;
     float time;
@@ -49,29 +49,44 @@ struct alignas(16) RiverConstants {
     float outUseLiveMask;
 
     float wpDeep[3];
-    float pad3;
+    float dualSplitWeight;
 
     float wpBlue[3];
-    float pad4;
+    float splitBoundaryX;
 
     float wpSkyMist[3];
-    float pad5;
+    float secInProgress;
 
     float wpLavender[3];
-    float pad6;
+    float secOutProgress;
 
     float wpPeach[3];
-    float pad7;
+    float secOutStartStrength;
+
+    float secPrevWin[3];
+    float secOutUseLiveMask;
+
+    float secPrevMid[3];
+    float secPrevSeed;
+
+    float secNextWin[3];
+    float secCurrSeed;
+
+    float secNextMid[3];
+    float pad0;
 };
 
-static_assert(sizeof(RiverConstants) == 192, "RiverConstants must be exactly 192 bytes");
+static_assert(sizeof(RiverConstants) == 256, "RiverConstants must be exactly 256 bytes");
 static_assert(sizeof(RiverConstants) % 16 == 0, "RiverConstants must be 16-byte aligned");
 static_assert(offsetof(RiverConstants, prevWin) == 48, "RiverConstants::prevWin offset mismatch");
 static_assert(offsetof(RiverConstants, outProgress) == 76, "RiverConstants::outProgress offset mismatch");
 static_assert(offsetof(RiverConstants, outStartStrength) == 92, "RiverConstants::outStartStrength offset mismatch");
 static_assert(offsetof(RiverConstants, outUseLiveMask) == 108, "RiverConstants::outUseLiveMask offset mismatch");
 static_assert(offsetof(RiverConstants, wpDeep) == 112, "RiverConstants::wpDeep offset mismatch");
+static_assert(offsetof(RiverConstants, dualSplitWeight) == 124, "RiverConstants::dualSplitWeight offset mismatch");
 static_assert(offsetof(RiverConstants, wpPeach) == 176, "RiverConstants::wpPeach offset mismatch");
+static_assert(offsetof(RiverConstants, secPrevWin) == 192, "RiverConstants::secPrevWin offset mismatch");
+static_assert(offsetof(RiverConstants, secNextMid) == 240, "RiverConstants::secNextMid offset mismatch");
 
 void CopyRgb(float (&dst)[3], const RgbColor& src) noexcept {
     dst[0] = src.r;
@@ -625,7 +640,7 @@ bool D3DRenderer::RenderRiver(const RenderFrame& frame, const AppConfig& config)
     }
     context_->Unmap(tideTexture_.Get(), 0);
 
-    // 2. Upload 192B RiverConstants cbuffer
+    // 2. Upload 256B RiverConstants cbuffer
     D3D11_MAPPED_SUBRESOURCE mappedCb{};
     const HRESULT hrCb = context_->Map(riverConstantBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedCb);
     if (FAILED(hrCb)) {
@@ -660,10 +675,24 @@ bool D3DRenderer::RenderRiver(const RenderFrame& frame, const AppConfig& config)
     cb.outUseLiveMask = frame.pigmentOutUseLiveMask ? 1.0f : 0.0f;
 
     CopyRgb(cb.wpDeep, frame.wallpaper.deep);
+    cb.dualSplitWeight = frame.dualSplitWeight;
     CopyRgb(cb.wpBlue, frame.wallpaper.blue);
+    cb.splitBoundaryX = frame.splitBoundaryX;
     CopyRgb(cb.wpSkyMist, frame.wallpaper.skyMist);
+    cb.secInProgress = frame.secPigmentInT;
     CopyRgb(cb.wpLavender, frame.wallpaper.lavender);
+    cb.secOutProgress = frame.secPigmentOutT;
     CopyRgb(cb.wpPeach, frame.wallpaper.peach);
+    cb.secOutStartStrength = frame.secPigmentOutPeak;
+
+    CopyRgb(cb.secPrevWin, frame.secPrevWin);
+    cb.secOutUseLiveMask = frame.secPigmentOutUseLiveMask ? 1.0f : 0.0f;
+    CopyRgb(cb.secPrevMid, frame.secPrevMid);
+    cb.secPrevSeed = frame.secPrevSeed;
+    CopyRgb(cb.secNextWin, frame.secNextWin);
+    cb.secCurrSeed = frame.secCurrSeed;
+    CopyRgb(cb.secNextMid, frame.secNextMid);
+    cb.pad0 = 0.0f;
 
     std::memcpy(mappedCb.pData, &cb, sizeof(cb));
     context_->Unmap(riverConstantBuffer_.Get(), 0);

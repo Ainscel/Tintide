@@ -185,6 +185,8 @@ struct HostContext {
     tintide::WallpaperPalette liveWallpaperPalette{};
     bool hasLiveWindowPalette = false;
     tintide::WindowPalette liveWindowPalette{};
+    bool hasLiveSecondaryWindowPalette = false;
+    tintide::WindowPalette liveSecondaryWindowPalette{};
 
     // Thread-safe UI -> Render snapshot bridge & adaptive event-sleep pacer
     tintide::SnapshotChannel snapshotChannel;
@@ -242,6 +244,9 @@ void SyncColorSamplerRequest(HostContext& ctx, bool forceImmediateWindow = false
     req.colorDebounceLevel = cfg.colorDebounceLevel;
     req.taskbarGeom = tintide::TaskbarTracker::ToGeometry(ctx.taskbarTracker.CurrentMetrics());
     req.primaryWindow = ctx.latestClassification.primaryPigmentTarget;
+    req.secondaryWindow = ctx.latestClassification.hasDualSplit
+        ? ctx.latestClassification.secondaryPigmentTarget
+        : tintide::sensors::PigmentTargetWindow{};
     ctx.colorSampler.UpdateRequest(req, forceImmediateWindow, forceImmediateWallpaper);
 }
 
@@ -255,12 +260,16 @@ void PublishCurrentSnapshot(HostContext& ctx) {
     snap.taskbarWidthPx = m.widthPx;
     snap.taskbarHeightPx = m.heightPx;
     snap.dippedWindows = ctx.latestClassification.dippedWindows;
+    snap.hasDualSplit = ctx.latestClassification.hasDualSplit;
+    snap.splitBoundaryX = ctx.latestClassification.splitBoundaryX;
     {
         std::lock_guard<std::mutex> lock(ctx.liveColorMutex);
         snap.hasLiveWallpaperPalette = ctx.hasLiveWallpaperPalette;
         snap.liveWallpaperPalette = ctx.liveWallpaperPalette;
         snap.hasLiveWindowPalette = ctx.hasLiveWindowPalette;
         snap.liveWindowPalette = ctx.liveWindowPalette;
+        snap.hasLiveSecondaryWindowPalette = ctx.hasLiveSecondaryWindowPalette;
+        snap.liveSecondaryWindowPalette = ctx.liveSecondaryWindowPalette;
     }
     snap.mouseX = 0.5f;
     snap.mouseEnergy = 0.0f;
@@ -752,7 +761,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     // Seed initial simulation frame from live desktop snapshot before mounting.
     tintide::sim::TideSim tideSim;
     tintide::sim::PigmentSim pigmentSim;
+    tintide::sim::PigmentSim secondaryPigmentSim(0x53656350u);
     pigmentSim.Reset(initialConfig.colorPreset, false);
+    secondaryPigmentSim.Reset(initialConfig.colorPreset, false);
 
     tintide::DesktopSnapshot initialSnapshot = ctx.snapshotChannel.CurrentSnapshot();
     initialSnapshot.colorPreset = initialConfig.colorPreset;
@@ -760,6 +771,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         tintide::RenderFrame initialFrame{};
         tideSim.Step(1.0f / 60.0f, initialSnapshot, initialConfig, initialFrame);
         pigmentSim.Step(1.0f / 60.0f, initialConfig, initialFrame);
+        const bool initialDualActive =
+            (initialConfig.colorMode == "live") &&
+            initialSnapshot.hasDualSplit &&
+            initialSnapshot.hasLiveSecondaryWindowPalette;
+        secondaryPigmentSim.StepSecondary(
+            1.0f / 60.0f,
+            initialConfig,
+            initialDualActive,
+            initialSnapshot.splitBoundaryX,
+            initialFrame
+        );
         ctx.lastFrame = initialFrame;
         if (initialSnapshot.isSuppressed) {
             ctx.renderer.RenderClearTransparent();
@@ -792,6 +814,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
             if (update.hasWindowPalette) {
                 ctx.hasLiveWindowPalette = true;
                 ctx.liveWindowPalette = update.windowPalette;
+            }
+            if (update.hasSecondaryWindowPalette) {
+                ctx.hasLiveSecondaryWindowPalette = true;
+                ctx.liveSecondaryWindowPalette = update.secondaryWindowPalette;
             }
         }
         ::PostMessageW(hostHwnd, kMsgLiveColorsUpdated, 0, 0);
@@ -837,7 +863,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     );
 
     // Dedicated render thread driven by 3-tier adaptive FramePacer (60 / 30 / 0 fps event sleep).
-    std::jthread renderThread([&ctx, &configStore, &tideSim, &pigmentSim, initialConfig, initialSnapshot](
+    std::jthread renderThread([&ctx, &configStore, &tideSim, &pigmentSim, &secondaryPigmentSim, initialConfig, initialSnapshot](
                                   std::stop_token stopToken) {
         std::atomic<bool> stopFlag{false};
         std::stop_callback stopWake(stopToken, [&ctx, &stopFlag]() {
@@ -891,6 +917,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
                         pigmentSim.SetTargetPalette(activeSnapshot.liveWindowPalette);
                     } else {
                         pigmentSim.SetTargetPalette(tintide::ResolvePresetPalette(activeConfig.colorPreset));
+                    }
+                    if (activeSnapshot.hasDualSplit && activeSnapshot.hasLiveSecondaryWindowPalette) {
+                        secondaryPigmentSim.SetTargetPalette(activeSnapshot.liveSecondaryWindowPalette);
                     }
                 } else {
                     snappedFirstLiveWallpaper = false;
@@ -951,6 +980,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
             tintide::RenderFrame frame{};
             tideSim.Step(dt, activeSnapshot, activeConfig, frame);
             pigmentSim.Step(dt, activeConfig, frame);
+            const bool dualSplitActive =
+                (activeConfig.colorMode == "live") &&
+                activeSnapshot.hasDualSplit &&
+                activeSnapshot.hasLiveSecondaryWindowPalette;
+            secondaryPigmentSim.StepSecondary(
+                dt,
+                activeConfig,
+                dualSplitActive,
+                activeSnapshot.splitBoundaryX,
+                frame
+            );
 
             if (frame.targetFpsTier == tintide::FrameRateTier::Sleep0Fps) {
                 if (!clearedForSleep) {
@@ -1027,7 +1067,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     ::DestroyWindow(hostHwnd);
     ::UnregisterClassW(kHostWindowClass, hInstance);
 
-    tintide::LogInfo("Main", "Tintide Step 2A-1 exited cleanly.");
+    tintide::LogInfo("Main", "Tintide Step 2A-2 exited cleanly.");
     tintide::Logger::Instance().Shutdown();
     return 0;
 }

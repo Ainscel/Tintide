@@ -32,23 +32,35 @@ cbuffer RiverConstants : register(b0) {
     float u_outUseLiveMask;
 
     float3 u_wpDeep;
-    float u_pad3;
+    float u_dualSplitWeight;
 
     float3 u_wpBlue;
-    float u_pad4;
+    float u_splitBoundaryX;
 
     float3 u_wpSkyMist;
-    float u_pad5;
+    float u_secInProgress;
 
     float3 u_wpLavender;
-    float u_pad6;
+    float u_secOutProgress;
 
     float3 u_wpPeach;
-    float u_pad7;
+    float u_secOutStartStrength;
+
+    float3 u_secPrevWin;
+    float u_secOutUseLiveMask;
+
+    float3 u_secPrevMid;
+    float u_secPrevSeed;
+
+    float3 u_secNextWin;
+    float u_secCurrSeed;
+
+    float3 u_secNextMid;
+    float u_pad0;
 };
 
 // 64 x 1 RGBA8 height & pigment field:
-// R = localTide, G = localWinIn (with gentle downstream slope spread),
+// R = localTide, G = localWinIn (with symmetric slope spread),
 // B = localAttach (flush maximized/snapped only), A = localWinOutMask (exit spatial mask)
 Texture2D<float4> u_tideTex : register(t0);
 SamplerState u_tideSampler : register(s0);
@@ -122,10 +134,10 @@ float StreamOutWeight(
     return startW * fadeOut;
 }
 
-// Surface-coupled braided pigment filament:
-// Gently follows the local water surface contour (surfNorm, surfaceFollow) so streams bend smoothly
-// down localized window/snap slopes instead of being flat-clipped, while converging width & amplitude
-// gracefully in shallow water.
+// Water-column compressed braided pigment filament with dispersed thin-out behavior:
+// 1. Maps stream center (baseY) & undulation tightly inside the local water column [0, waterTop]
+//    so upper streams compress & bend along localized slopes rather than getting flat-clipped.
+// 2. When layerLift drops, narrows width down into a slender filament first before feathering out.
 float LongStream(
     float2 uv,
     float tFlow,
@@ -140,7 +152,7 @@ float LongStream(
     float flowRate,
     float layerLift,
     float widthScale,
-    float surfNorm,
+    float waterTop,
     float surfaceFollow
 ) {
     if (widthScale <= 0.004f || layerLift <= 0.004f) {
@@ -151,13 +163,13 @@ float LongStream(
     float A = startA + shift;
     float B = endB + shift;
 
-    float s = (uv.x - A) / max(0.2f, B - A);
+    float s = (uv.x - A) / max(0.18f, B - A);
     if (s <= 0.0f || s >= 1.0f) {
         return 0.0f;
     }
 
-    float taperIn  = SafeSmoothstep(0.0f, 0.26f, s);
-    float taperOut = 1.0f - SafeSmoothstep(0.74f, 1.0f, s);
+    float taperIn  = SafeSmoothstep(0.0f, 0.24f, s);
+    float taperOut = 1.0f - SafeSmoothstep(0.76f, 1.0f, s);
     float taper = taperIn * taperOut;
 
     float md = abs(uv.x - u_mouseX);
@@ -167,34 +179,36 @@ float LongStream(
     float undul = 0.66f * sin(xRad * waveFreq - tFlow * flowRate + wavePhase)
                 + 0.34f * sin(xRad * (waveFreq * 1.63f) - tFlow * flowRate * 0.65f + wavePhase * 2.1f);
 
-    float surfScale = lerp(1.0f, surfNorm, surfaceFollow);
-    float ampScale = lerp(0.54f, 1.0f, surfNorm);
-    float widthSurfScale = lerp(0.56f, 1.0f, surfNorm);
+    float surfScale = lerp(1.0f, waterTop, surfaceFollow);
+    float ampScale = lerp(0.18f, 1.0f, surfScale);
+    float widthSurfScale = lerp(0.30f, 1.0f, pow(saturate(surfScale), 0.72f));
 
     float cy = baseY * surfScale + ampY * ampScale * undul + stir;
 
     float innerFlow = 0.78f + 0.22f * ValueNoise(float2(uv.x * 5.6f - tFlow * flowRate * 0.65f, uv.y * 2.2f + wavePhase));
     float widthMod  = 0.72f + 0.28f * sin(xRad * (waveFreq * 0.85f) - tFlow * flowRate * 0.9f + wavePhase + 1.2f);
 
-    float halfW = maxHalfW * taper * widthMod * widthSurfScale * (0.28f + 0.72f * layerLift) * widthScale;
-    if (halfW <= 0.002f) {
+    // Narrow filament width super-linearly before fading opacity so thinning streams dissolve gracefully.
+    float thinFactor = pow(saturate(layerLift), 1.35f);
+    float halfW = maxHalfW * taper * widthMod * widthSurfScale * (0.08f + 0.92f * thinFactor) * widthScale;
+    if (halfW <= 0.0015f) {
         return 0.0f;
     }
 
     float dist = abs(uv.y - cy);
-    float feather = halfW * 0.92f + 0.024f;
+    float feather = halfW * 0.90f + 0.018f * surfScale * (0.35f + 0.65f * thinFactor);
     float bodyEdge0 = max(0.0f, halfW - feather * 0.52f);
     float bodyEdge1 = max(bodyEdge0 + 0.001f, halfW + feather);
     float body = 1.0f - SafeSmoothstep(bodyEdge0, bodyEdge1, dist);
 
-    float haloRadius = halfW + feather * 0.48f;
-    float halo = exp(-(dist * dist) / max(0.001f, haloRadius * haloRadius * 1.25f));
+    float haloRadius = halfW + feather * 0.46f;
+    float halo = exp(-(dist * dist) / max(0.0004f, haloRadius * haloRadius * 1.25f));
 
     return saturate(
-        lerp(body, halo, 0.58f) *
+        lerp(body, halo, 0.56f) *
         innerFlow *
         taper *
-        SafeSmoothstep(0.0f, 0.22f, layerLift) *
+        SafeSmoothstep(0.0f, 0.30f, layerLift) *
         SafeSmoothstep(0.0f, 0.20f, widthScale)
     );
 }
@@ -279,7 +293,14 @@ float4 PSMain(VSOut i) : SV_Target {
     float tideSurfDetached = shoreH + localTide * (1.06f - shoreH) + freeWave * SafeSmoothstep(0.02f, 0.22f, localTide);
     float tideSurfAttached = shoreH + localTide * (1.20f - shoreH);
     float surfaceY = lerp(tideSurfDetached, tideSurfAttached, attachHere);
-    float surfNorm = clamp(surfaceY, 0.14f, 1.0f);
+
+    // Effective visible water column top for stream compression:
+    // keeps upper streams comfortably tucked inside the visible water body on detached slopes.
+    float waterTop = clamp(
+        surfaceY - 0.06f * (1.0f - attachHere) * SafeSmoothstep(0.08f, 0.35f, localTide),
+        0.08f,
+        1.0f
+    );
 
     float motionFeather = lerp(0.28f, 0.18f, attachHere);
     float featherSpan = lerp(0.038f, motionFeather, SafeSmoothstep(0.01f, 0.20f, localTide));
@@ -292,18 +313,20 @@ float4 PSMain(VSOut i) : SV_Target {
     float detachTopFade = 1.0f - SafeSmoothstep(topFadeStart, 0.99f, y);
     surfaceMask *= lerp(detachTopFade, 1.0f, attachHere);
 
-    // Progressive multi-layer tide survival thresholds (9 -> 7 -> 5 -> 3 streams as local water shallows)
-    float liftWpBase1  = max(u_shoreline * 0.48f * SafeSmoothstep(0.015f, 0.09f, shoreH), SafeSmoothstep(0.00f, 0.24f, localTide));
-    float liftWpBase2  = max(u_shoreline * 0.36f * SafeSmoothstep(0.020f, 0.10f, shoreH), SafeSmoothstep(0.00f, 0.32f, localTide));
-    float liftWpWarm   = SafeSmoothstep(0.14f, 0.52f, localTide);
-    float liftWinLow   = SafeSmoothstep(0.18f, 0.56f, localTide); // Slender window vanguard survives down slopes
-    float liftWpWeaveL = SafeSmoothstep(0.24f, 0.68f, localTide);
-    float liftWpWeaveR = SafeSmoothstep(0.32f, 0.76f, localTide);
-    float liftWinMid   = SafeSmoothstep(0.34f, 0.78f, localTide);
-    float liftWpSky    = SafeSmoothstep(0.48f, 0.88f, localTide);
-    float liftWinMain  = SafeSmoothstep(0.46f, 0.88f, localTide);
+    // Dispersed vertical thinning thresholds (Step 2A-2):
+    // Instead of stripping streams monotonically from top to bottom, middle/off-center tiers thin out first
+    // while top & bottom guard streams stay compressed along the entire water contour.
+    float liftWinMain  = SafeSmoothstep(0.16f, 0.52f, localTide); // #1 (baseY=0.88) Tier 3: top window guard
+    float liftWpSky    = SafeSmoothstep(0.04f, 0.34f, localTide); // #2 (baseY=0.78) Tier 4: top wallpaper guard
+    float liftWinMid   = SafeSmoothstep(0.50f, 0.86f, localTide); // #3 (baseY=0.68) Tier 1: thins out first
+    float liftWpWeaveL = SafeSmoothstep(0.28f, 0.64f, localTide); // #4 (baseY=0.62) Tier 2: thins out second
+    float liftWpWeaveR = SafeSmoothstep(0.48f, 0.84f, localTide); // #5 (baseY=0.56) Tier 1: thins out first
+    float liftWinLow   = SafeSmoothstep(0.24f, 0.60f, localTide); // #6 (baseY=0.46) Tier 2: thins out second
+    float liftWpWarm   = SafeSmoothstep(0.44f, 0.80f, localTide); // #7 (baseY=0.36) Tier 1: thins out first
+    float liftWpBase1  = max(u_shoreline * 0.48f * SafeSmoothstep(0.015f, 0.09f, shoreH), SafeSmoothstep(0.00f, 0.24f, localTide)); // #8 (baseY=0.22) Tier 4: bottom core
+    float liftWpBase2  = max(u_shoreline * 0.36f * SafeSmoothstep(0.020f, 0.10f, shoreH), SafeSmoothstep(0.12f, 0.44f, localTide)); // #9 (baseY=0.13) Tier 3: lower accent
 
-    // Staggered window-pigment inflow (bottom-up: wLow -> wMid -> wMain -> seam)
+    // Staggered primary window-pigment inflow (bottom-up: wLow -> wMid -> wMain -> seam)
     // and top-down rightward outflow (seam -> wMain -> wMid -> wLow), C0-continuous on any handoff.
     float localIn = min(u_inProgress, localWinIn);
     float outBaseIn = min(u_outStartStrength, localWinOutMask);
@@ -319,9 +342,12 @@ float4 PSMain(VSOut i) : SV_Target {
     float outSeamW = StreamOutWeight(outBaseIn, u_outProgress, 0.68f, 1.00f, 0.00f, 0.22f);
 
     float outDriftX = u_outProgress * 0.54f;
-    // Smoothly decouple outgoing streams from falling surface so leaving-fullscreen pigment never sinks with the wave.
-    const float kActiveFollow = 0.56f;
-    float outFollow = lerp(kActiveFollow, 0.14f, SafeSmoothstep(0.0f, 0.25f, u_outProgress));
+    // Active streams compress tightly inside the local water column (0.96);
+    // exit wash-out decouples smoothly from falling surface so leaving pigment never sinks with the wave.
+    const float kActiveFollow = 0.96f;
+    float outFollow = (u_outUseLiveMask > 0.5f)
+        ? kActiveFollow
+        : lerp(kActiveFollow, 0.14f, SafeSmoothstep(0.0f, 0.25f, u_outProgress));
 
     // Global right-end sweep driven by u_inProgress (never clips right-side shallowly dipped windows).
     float inLowEndX  = lerp(0.55f, 1.38f, StreamInWeight(u_inProgress, 0.00f, 0.50f));
@@ -335,6 +361,62 @@ float4 PSMain(VSOut i) : SV_Target {
     float3 prevMidUpper = lerp(u_prevMid, u_prevWin, 0.52f);
     float3 nextMidUpper = lerp(u_nextMid, u_nextWin, 0.52f);
 
+    // Dual split-screen choreography (Step 2A-2, Scheme A: long downstream dive-carry across splitX)
+    float dw = saturate(u_dualSplitWeight);
+    float splitX = clamp(u_splitBoundaryX, 0.15f, 0.85f);
+    float crossDive = SafeSmoothstep(splitX - 0.07f, splitX + 0.11f, x) * dw;
+    float crossRise = SafeSmoothstep(splitX - 0.06f, splitX + 0.10f, x);
+
+    float leftLowBaseY  = lerp(0.46f, 0.26f, crossDive);
+    float leftMidBaseY  = lerp(0.68f, 0.36f, crossDive);
+    float leftMainBaseY = lerp(0.88f, 0.52f, crossDive);
+
+    float leftLowWidthMul  = lerp(1.0f, 0.66f, crossDive) * lerp(1.0f, 1.0f - 0.45f * SafeSmoothstep(splitX + 0.30f, 1.04f, x), dw);
+    float leftMidWidthMul  = lerp(1.0f, 0.64f, crossDive) * lerp(1.0f, 1.0f - 0.55f * SafeSmoothstep(splitX + 0.24f, 1.02f, x), dw);
+    float leftMainWidthMul = lerp(1.0f, 0.76f, crossDive) * lerp(1.0f, 1.0f - 0.42f * SafeSmoothstep(splitX + 0.28f, 1.04f, x), dw);
+
+    // Secondary (right pane) inflow/outflow weights (active only when dw > 0.002)
+    float secInLowW = 0.0f, secInMidW = 0.0f, secInMainW = 0.0f, secInSeamW = 0.0f;
+    float secOutLowW = 0.0f, secOutMidW = 0.0f, secOutMainW = 0.0f, secOutSeamW = 0.0f;
+    float secOutDriftX = 0.0f;
+    float secOutFollow = kActiveFollow;
+    float secInLowEndX = 1.38f, secInMidEndX = 1.38f, secInMainEndX = 1.38f;
+    float secOutLowEndX = 1.38f, secOutMidEndX = 1.38f, secOutMainEndX = 1.38f;
+    float3 secPrevMidUpper = lerp(u_secPrevMid, u_secPrevWin, 0.52f);
+    float3 secNextMidUpper = lerp(u_secNextMid, u_secNextWin, 0.52f);
+
+    if (dw > 0.002f) {
+        // Use max(localWinIn, tideSample.a) so right-pane wash-out remains visible both when
+        // exiting split into single-window/maximized (localWinIn > 0) and when draining to desktop (tideSample.a > 0).
+        float secWinOutMask = max(localWinIn, tideSample.a);
+        float secLocalIn = min(u_secInProgress, localWinIn);
+        float secOutBaseIn = min(u_secOutStartStrength, secWinOutMask);
+
+        secInLowW  = StreamInWeight(secLocalIn, 0.00f, 0.50f) * dw;
+        secInMidW  = StreamInWeight(secLocalIn, 0.22f, 0.76f) * dw;
+        secInMainW = StreamInWeight(secLocalIn, 0.44f, 0.94f) * dw;
+        secInSeamW = StreamInWeight(secLocalIn, 0.68f, 1.00f) * dw;
+
+        secOutLowW  = StreamOutWeight(secOutBaseIn, u_secOutProgress, 0.00f, 0.50f, 0.24f, 0.96f) * dw;
+        secOutMidW  = StreamOutWeight(secOutBaseIn, u_secOutProgress, 0.22f, 0.76f, 0.12f, 0.78f) * dw;
+        secOutMainW = StreamOutWeight(secOutBaseIn, u_secOutProgress, 0.44f, 0.94f, 0.00f, 0.58f) * dw;
+        secOutSeamW = StreamOutWeight(secOutBaseIn, u_secOutProgress, 0.68f, 1.00f, 0.00f, 0.22f) * dw;
+
+        secOutDriftX = u_secOutProgress * 0.54f;
+        secOutFollow = (u_secOutUseLiveMask > 0.5f)
+            ? kActiveFollow
+            : lerp(kActiveFollow, 0.14f, SafeSmoothstep(0.0f, 0.25f, u_secOutProgress));
+
+        float secSweepStart = min(0.95f, splitX + 0.28f);
+        secInLowEndX  = lerp(secSweepStart, 1.38f, StreamInWeight(u_secInProgress, 0.00f, 0.50f));
+        secInMidEndX  = lerp(secSweepStart, 1.38f, StreamInWeight(u_secInProgress, 0.22f, 0.76f));
+        secInMainEndX = lerp(secSweepStart, 1.38f, StreamInWeight(u_secInProgress, 0.44f, 0.94f));
+
+        secOutLowEndX  = lerp(secSweepStart, 1.38f, StreamInWeight(u_secOutStartStrength, 0.00f, 0.50f)) + secOutDriftX * 0.18f;
+        secOutMidEndX  = lerp(secSweepStart, 1.38f, StreamInWeight(u_secOutStartStrength, 0.22f, 0.76f)) + secOutDriftX * 0.18f;
+        secOutMainEndX = lerp(secSweepStart, 1.38f, StreamInWeight(u_secOutStartStrength, 0.44f, 0.94f)) + secOutDriftX * 0.18f;
+    }
+
     // Layer 0: Wallpaper bottom bed + bottom micro-river internal shimmer
     float bedCurrent = ValueNoise(float2(x * 3.8f - tFlow * 0.26f, y * 1.6f));
     float3 col = lerp(u_wpDeep, u_wpBlue, saturate(0.42f + 0.36f * bedCurrent + 0.22f * y));
@@ -346,62 +428,111 @@ float4 PSMain(VSOut i) : SV_Target {
     col = lerp(col, u_wpPeach, shoreFlowB * 0.34f * nearBottom);
 
     // Layers 1-3: Core lower wallpaper streams (persist down into shallow slopes & micro-river)
-    float wpBase1 = LongStream(uv, tFlow, tDrift, -0.38f, 1.38f, 0.22f, 0.13f, 0.62f, 0.5f, 0.17f, 0.56f, liftWpBase1, 1.0f, surfNorm, kActiveFollow);
+    float wpBase1 = LongStream(uv, tFlow, tDrift, -0.38f, 1.38f, 0.22f, 0.13f, 0.62f, 0.5f, 0.17f, 0.56f, liftWpBase1, 1.0f, waterTop, kActiveFollow);
     col = lerp(col, u_wpSkyMist, wpBase1 * 0.74f);
 
-    float wpBase2 = LongStream(uv, tFlow, tDrift, -0.42f, 1.42f, 0.14f, 0.11f, 0.50f, 2.8f, 0.15f, 0.46f, liftWpBase2, 1.0f, surfNorm, kActiveFollow);
+    float wpBase2 = LongStream(uv, tFlow, tDrift, -0.42f, 1.42f, 0.13f, 0.10f, 0.50f, 2.8f, 0.15f, 0.46f, liftWpBase2, 1.0f, waterTop, kActiveFollow);
     col = lerp(col, u_wpLavender, wpBase2 * 0.62f);
 
-    float wpWarm = LongStream(uv, tFlow, tDrift, -0.18f, 1.44f, 0.38f, 0.17f, 0.58f, 4.4f, 0.14f, 0.54f, liftWpWarm, 1.0f, surfNorm, kActiveFollow);
+    float wpWarm = LongStream(uv, tFlow, tDrift, -0.18f, 1.44f, 0.36f, 0.16f, 0.58f, 4.4f, 0.14f, 0.54f, liftWpWarm, 1.0f, waterTop, kActiveFollow);
     col = lerp(col, u_wpPeach, wpWarm * 0.56f);
 
-    // Layer 4: Window stream #1 (slender vanguard braided deep into lower-mid water; Old & New share exact Z-layer)
-    if (outLowW > 0.004f) {
-        float wLowOld = LongStream(uv, tFlow, tDrift, -0.34f + outDriftX * 0.78f, outLowEndX, 0.46f, 0.19f, 0.72f, 1.4f + u_prevSeed, 0.13f, 0.64f, liftWinLow, outLowW, surfNorm, outFollow);
-        col = lerp(col, u_prevMid, wLowOld * 0.68f * outLowW);
+    // Layer 4: Primary window stream #1 (vanguard braided deep into lower-mid water; dips slightly past splitX)
+    float outLowWLeft = outLowW * leftLowWidthMul;
+    float inLowWLeft  = inLowW * leftLowWidthMul;
+    if (outLowWLeft > 0.004f) {
+        float wLowOld = LongStream(uv, tFlow, tDrift, -0.34f + outDriftX * 0.78f, outLowEndX, leftLowBaseY, 0.18f, 0.72f, 1.4f + u_prevSeed, 0.13f, 0.64f, liftWinLow, outLowWLeft, waterTop, outFollow);
+        col = lerp(col, u_prevMid, wLowOld * 0.68f * saturate(outLowWLeft));
     }
-    if (inLowW > 0.004f) {
-        float wLowNew = LongStream(uv, tFlow, tDrift, -0.34f, inLowEndX, 0.46f, 0.19f, 0.72f, 1.4f + u_currSeed, 0.13f, 0.64f, liftWinLow, inLowW, surfNorm, kActiveFollow);
-        col = lerp(col, u_nextMid, wLowNew * 0.68f * inLowW);
+    if (inLowWLeft > 0.004f) {
+        float wLowNew = LongStream(uv, tFlow, tDrift, -0.34f, inLowEndX, leftLowBaseY, 0.18f, 0.72f, 1.4f + u_currSeed, 0.13f, 0.64f, liftWinLow, inLowWLeft, waterTop, kActiveFollow);
+        col = lerp(col, u_nextMid, wLowNew * 0.68f * saturate(inLowWLeft));
     }
 
     // Layers 5-6: Mid-upper wallpaper interlacing streams (drawn OVER wLow for true braiding across Left/Mid/Right)
-    float wpWeaveL = LongStream(uv, tFlow, tDrift, -0.36f, 1.02f, 0.66f, 0.18f, 0.68f, 3.5f, 0.13f, 0.60f, liftWpWeaveL, 1.0f, surfNorm, kActiveFollow);
+    float wpWeaveL = LongStream(uv, tFlow, tDrift, -0.36f, 1.02f, 0.62f, 0.17f, 0.68f, 3.5f, 0.13f, 0.60f, liftWpWeaveL, 1.0f, waterTop, kActiveFollow);
     col = lerp(col, u_wpSkyMist, wpWeaveL * 0.66f);
 
     float3 wpWeaveRCol = lerp(u_wpLavender, u_wpPeach, 0.35f);
-    float wpWeaveR = LongStream(uv, tFlow, tDrift, 0.22f, 1.42f, 0.60f, 0.17f, 0.64f, 0.9f, 0.12f, 0.58f, liftWpWeaveR, 1.0f, surfNorm, kActiveFollow);
+    float wpWeaveR = LongStream(uv, tFlow, tDrift, 0.22f, 1.42f, 0.56f, 0.16f, 0.64f, 0.9f, 0.12f, 0.58f, liftWpWeaveR, 1.0f, waterTop, kActiveFollow);
     col = lerp(col, wpWeaveRCol, wpWeaveR * 0.58f);
 
-    // Layer 7: Window stream #2 (mid-upper main ribbon; Old & New share exact Z-layer)
-    if (outMidW > 0.004f) {
-        float wMidOld = LongStream(uv, tFlow, tDrift, -0.32f + outDriftX * 0.92f, outMidEndX, 0.68f, 0.18f, 0.66f, 2.7f + u_prevSeed, 0.13f, 0.68f, liftWinMid, outMidW, surfNorm, outFollow);
-        col = lerp(col, prevMidUpper, wMidOld * 0.74f * outMidW);
+    // Layer 7: Primary window stream #2 (mid-upper ribbon; dives into lower-mid right half when dual-split)
+    float outMidWLeft = outMidW * leftMidWidthMul;
+    float inMidWLeft  = inMidW * leftMidWidthMul;
+    if (outMidWLeft > 0.004f) {
+        float wMidOld = LongStream(uv, tFlow, tDrift, -0.32f + outDriftX * 0.92f, outMidEndX, leftMidBaseY, 0.17f, 0.66f, 2.7f + u_prevSeed, 0.13f, 0.68f, liftWinMid, outMidWLeft, waterTop, outFollow);
+        col = lerp(col, prevMidUpper, wMidOld * 0.74f * saturate(outMidWLeft));
     }
-    if (inMidW > 0.004f) {
-        float wMidNew = LongStream(uv, tFlow, tDrift, -0.32f, inMidEndX, 0.68f, 0.18f, 0.66f, 2.7f + u_currSeed, 0.13f, 0.68f, liftWinMid, inMidW, surfNorm, kActiveFollow);
-        col = lerp(col, nextMidUpper, wMidNew * 0.74f * inMidW);
-    }
-
-    // Layer 8: Slender high-altitude wallpaper ribbon (OVER wMid, UNDER wMain — breaks up dark top slab evenly across center & right)
-    float wpSkyRibbon = LongStream(uv, tFlow, tDrift, -0.28f, 1.34f, 0.76f, 0.14f, 0.78f, 5.2f, 0.10f, 0.62f, liftWpSky, 1.0f, surfNorm, kActiveFollow);
-    col = lerp(col, u_wpSkyMist, wpSkyRibbon * 0.54f);
-
-    // Layer 9: Window stream #3 (top anchor ribbon; Old & New share exact Z-layer)
-    if (outMainW > 0.004f) {
-        float wMainOld = LongStream(uv, tFlow, tDrift, -0.35f + outDriftX, outMainEndX, 0.88f, 0.12f, 0.58f, 4.1f + u_prevSeed, 0.15f, 0.64f, liftWinMain, outMainW, surfNorm, outFollow);
-        col = lerp(col, u_prevWin, wMainOld * 0.86f * outMainW);
-    }
-    if (inMainW > 0.004f) {
-        float wMainNew = LongStream(uv, tFlow, tDrift, -0.35f, inMainEndX, 0.88f, 0.12f, 0.58f, 4.1f + u_currSeed, 0.15f, 0.64f, liftWinMain, inMainW, surfNorm, kActiveFollow);
-        col = lerp(col, u_nextWin, wMainNew * 0.86f * inMainW);
+    if (inMidWLeft > 0.004f) {
+        float wMidNew = LongStream(uv, tFlow, tDrift, -0.32f, inMidEndX, leftMidBaseY, 0.17f, 0.66f, 2.7f + u_currSeed, 0.13f, 0.68f, liftWinMid, inMidWLeft, waterTop, kActiveFollow);
+        col = lerp(col, nextMidUpper, wMidNew * 0.74f * saturate(inMidWLeft));
     }
 
-    // Layer 10: Top seam melt with active window bottom edge (seals last on enter, releases first on exit)
-    float seamWeightSum = outSeamW + inSeamW;
-    if (seamWeightSum > 0.004f && attachHere > 0.004f) {
-        float3 seamWinCol = (u_prevWin * outSeamW + u_nextWin * inSeamW) / max(seamWeightSum, 1e-4f);
-        float seamMelt = SafeSmoothstep(0.87f, 1.0f, y) * liftWinMain * attachHere * saturate(seamWeightSum);
+    // Layer 8: Slender high-altitude wallpaper guard ribbon (stays compressed right under crest on pure-wallpaper waves)
+    float wpSkyRibbon = LongStream(uv, tFlow, tDrift, -0.28f, 1.34f, 0.78f, 0.13f, 0.78f, 5.2f, 0.10f, 0.62f, liftWpSky, 1.0f, waterTop, kActiveFollow);
+    col = lerp(col, u_wpSkyMist, wpSkyRibbon * 0.56f);
+
+    // Layer 9A: Primary window stream #3 (top anchor on left/single; dives smoothly to y=0.52 past splitX and carries long)
+    float outMainWLeft = outMainW * leftMainWidthMul;
+    float inMainWLeft  = inMainW * leftMainWidthMul;
+    if (outMainWLeft > 0.004f) {
+        float wMainOld = LongStream(uv, tFlow, tDrift, -0.35f + outDriftX, outMainEndX, leftMainBaseY, 0.11f, 0.58f, 4.1f + u_prevSeed, 0.15f, 0.64f, liftWinMain, outMainWLeft, waterTop, outFollow);
+        col = lerp(col, u_prevWin, wMainOld * 0.86f * saturate(outMainWLeft));
+    }
+    if (inMainWLeft > 0.004f) {
+        float wMainNew = LongStream(uv, tFlow, tDrift, -0.35f, inMainEndX, leftMainBaseY, 0.11f, 0.58f, 4.1f + u_currSeed, 0.15f, 0.64f, liftWinMain, inMainWLeft, waterTop, kActiveFollow);
+        col = lerp(col, u_nextWin, wMainNew * 0.86f * saturate(inMainWLeft));
+    }
+
+    // Layer 9B: Secondary (right split pane) ascending streams crossing OVER diving left streams at splitX
+    if (dw > 0.002f) {
+        float rightMidBaseY  = lerp(0.42f, 0.68f, crossRise);
+        float rightMainBaseY = lerp(0.54f, 0.88f, crossRise);
+
+        if (secOutLowW > 0.004f) {
+            float rLowOld = LongStream(uv, tFlow, tDrift, splitX + 0.00f + secOutDriftX * 0.78f, secOutLowEndX, 0.46f, 0.17f, 0.74f, 1.9f + u_secPrevSeed, 0.12f, 0.64f, liftWinLow, secOutLowW, waterTop, secOutFollow);
+            col = lerp(col, u_secPrevMid, rLowOld * 0.68f * saturate(secOutLowW));
+        }
+        if (secInLowW > 0.004f) {
+            float rLowNew = LongStream(uv, tFlow, tDrift, splitX + 0.00f, secInLowEndX, 0.46f, 0.17f, 0.74f, 1.9f + u_secCurrSeed, 0.12f, 0.64f, liftWinLow, secInLowW, waterTop, kActiveFollow);
+            col = lerp(col, u_secNextMid, rLowNew * 0.68f * saturate(secInLowW));
+        }
+
+        if (secOutMidW > 0.004f) {
+            float rMidOld = LongStream(uv, tFlow, tDrift, splitX - 0.05f + secOutDriftX * 0.92f, secOutMidEndX, rightMidBaseY, 0.16f, 0.68f, 3.2f + u_secPrevSeed, 0.13f, 0.68f, liftWinMid, secOutMidW, waterTop, secOutFollow);
+            col = lerp(col, secPrevMidUpper, rMidOld * 0.74f * saturate(secOutMidW));
+        }
+        if (secInMidW > 0.004f) {
+            float rMidNew = LongStream(uv, tFlow, tDrift, splitX - 0.05f, secInMidEndX, rightMidBaseY, 0.16f, 0.68f, 3.2f + u_secCurrSeed, 0.13f, 0.68f, liftWinMid, secInMidW, waterTop, kActiveFollow);
+            col = lerp(col, secNextMidUpper, rMidNew * 0.74f * saturate(secInMidW));
+        }
+
+        if (secOutMainW > 0.004f) {
+            float rMainOld = LongStream(uv, tFlow, tDrift, splitX - 0.08f + secOutDriftX, secOutMainEndX, rightMainBaseY, 0.11f, 0.60f, 4.7f + u_secPrevSeed, 0.15f, 0.64f, liftWinMain, secOutMainW, waterTop, secOutFollow);
+            col = lerp(col, u_secPrevWin, rMainOld * 0.86f * saturate(secOutMainW));
+        }
+        if (secInMainW > 0.004f) {
+            float rMainNew = LongStream(uv, tFlow, tDrift, splitX - 0.08f, secInMainEndX, rightMainBaseY, 0.11f, 0.60f, 4.7f + u_secCurrSeed, 0.15f, 0.64f, liftWinMain, secInMainW, waterTop, kActiveFollow);
+            col = lerp(col, u_secNextWin, rMainNew * 0.86f * saturate(secInMainW));
+        }
+    }
+
+    // Layer 10: Independent top seam melt with active window bottom edge(s)
+    float leftSeamWeightSum = outSeamW + inSeamW;
+    float rightSeamWeightSum = secOutSeamW + secInSeamW;
+    if ((leftSeamWeightSum > 0.004f || rightSeamWeightSum > 0.004f) && attachHere > 0.004f) {
+        float3 leftSeamCol = (u_prevWin * outSeamW + u_nextWin * inSeamW) / max(leftSeamWeightSum, 1e-4f);
+        float3 rightSeamCol = (u_secPrevWin * secOutSeamW + u_secNextWin * secInSeamW) / max(rightSeamWeightSum, 1e-4f);
+        float sideR = SafeSmoothstep(splitX - 0.022f, splitX + 0.022f, x) * dw;
+        float rightShare = sideR * SafeSmoothstep(0.0f, 0.25f, rightSeamWeightSum);
+        float3 seamWinCol = lerp(leftSeamCol, rightSeamCol, rightShare);
+        float seamStrength = lerp(
+            saturate(leftSeamWeightSum),
+            max(saturate(rightSeamWeightSum), saturate(leftSeamWeightSum) * (1.0f - sideR)),
+            sideR
+        );
+        float seamMelt = SafeSmoothstep(0.87f, 1.0f, y) * liftWinMain * attachHere * saturate(seamStrength);
         col = lerp(col, seamWinCol, seamMelt * 0.62f);
     }
 

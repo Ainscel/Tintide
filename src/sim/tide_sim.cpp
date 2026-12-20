@@ -134,6 +134,10 @@ TideStats TideSim::Step(
     const float clampedDt = std::clamp(SanitizeFinite(dt, 0.0f), 0.0f, kMaxDt);
     const float laziness = std::clamp(SanitizeFinite(config.laziness, 1.0f), 0.4f, 1.6f);
     const float flowSpeed = std::clamp(SanitizeFinite(config.flowSpeed, 0.28f), 0.1f, 1.0f);
+    const float slopeScale = std::clamp(SanitizeFinite(config.tideSlopeWidth, 1.0f), 0.30f, 2.50f);
+    const float outerSlope = 0.08f * slopeScale;
+    constexpr float kInnerShoulder = 0.012f;
+    constexpr float kAnchorMargin = 0.08f;
     const float defaultTbH = (snapshot.taskbarHeightPx > 1u)
         ? static_cast<float>(snapshot.taskbarHeightPx)
         : 46.0f;
@@ -266,8 +270,13 @@ TideStats TideSim::Step(
             if (!effectiveMaximized) {
                 for (std::size_t d = 0; d < dipCount; ++d) {
                     const PreparedDip& w = dips[d];
-                    const float l = (w.left <= 0.005f) ? 1.0f : Smoothstep(w.left - 0.12f, w.left, x);
-                    const float r = (w.right >= 0.995f) ? 1.0f : (1.0f - Smoothstep(w.right, w.right + 0.14f, x));
+                    // Anchor full window + both symmetric slopes so rightward base advection does not skew resting flanks.
+                    const float l = (w.left <= 0.005f)
+                        ? 1.0f
+                        : Smoothstep(w.left - outerSlope - kAnchorMargin, w.left - outerSlope, x);
+                    const float r = (w.right >= 0.995f)
+                        ? 1.0f
+                        : (1.0f - Smoothstep(w.right + outerSlope, w.right + outerSlope + kAnchorMargin, x));
                     dipAnchor = std::max(dipAnchor, l * r);
                 }
             }
@@ -333,10 +342,10 @@ TideStats TideSim::Step(
                     const PreparedDip& w = dips[d];
                     const float leftSlope = (w.left <= 0.005f)
                         ? 1.0f
-                        : Smoothstep(w.left - 0.045f, w.left + 0.015f, x);
+                        : Smoothstep(w.left - outerSlope, w.left + kInnerShoulder, x);
                     const float rightSlope = (w.right >= 0.995f)
                         ? 1.0f
-                        : (1.0f - Smoothstep(w.right - 0.015f, w.right + 0.045f, x));
+                        : (1.0f - Smoothstep(w.right - kInnerShoulder, w.right + outerSlope, x));
                     const float footprint = leftSlope * rightSlope;
                     if (w.isSnapped) {
                         snappedFootprint = std::max(snappedFootprint, footprint);
@@ -422,7 +431,7 @@ TideStats TideSim::Step(
             sumAbsV += std::abs(nv);
         }
 
-        // 3. Per-cell window-pigment source, asymmetric slope diffusion, and spatial outflow mask.
+        // 3. Per-cell window-pigment source, symmetric slope diffusion, and spatial outflow mask.
         float maxRawSource = 0.0f;
         for (std::size_t i = 0; i < kTideSampleCount; ++i) {
             const float x = static_cast<float>(i) / static_cast<float>(kTideSampleCount - 1);
@@ -437,10 +446,10 @@ TideStats TideSim::Step(
                     const PreparedDip& w = dips[d];
                     const float leftSlope = (w.left <= 0.005f)
                         ? 1.0f
-                        : Smoothstep(w.left - 0.045f, w.left + 0.015f, x);
+                        : Smoothstep(w.left - outerSlope, w.left + kInnerShoulder, x);
                     const float rightSlope = (w.right >= 0.995f)
                         ? 1.0f
-                        : (1.0f - Smoothstep(w.right - 0.015f, w.right + 0.045f, x));
+                        : (1.0f - Smoothstep(w.right - kInnerShoulder, w.right + outerSlope, x));
                     const float footprint = leftSlope * rightSlope;
                     if (footprint <= 0.001f) {
                         continue;
@@ -476,8 +485,8 @@ TideStats TideSim::Step(
                     const float vL = spreadBufA[i > 0 ? i - 1 : 0];
                     const float vC = spreadBufA[i];
                     const float vR = spreadBufA[i + 1 < kTideSampleCount ? i + 1 : kTideSampleCount - 1];
-                    // Gentle downstream (rightward) bias matching the slow left-to-right river current.
-                    spreadBufB[i] = 0.32f * vL + 0.48f * vC + 0.20f * vR;
+                    // Symmetric smooth pigment diffusion along both slopes.
+                    spreadBufB[i] = 0.26f * vL + 0.48f * vC + 0.26f * vR;
                 }
                 spreadBufA = spreadBufB;
             }

@@ -397,7 +397,8 @@ void TestPigmentTargetPriorityAndDualSplitTracking() {
         SENSOR_EXPECT(res.primaryPigmentTarget.isDippedSmallWindow);
     }
 
-    // 2. Side-by-side Win11 dual split screen: merges into full bar while recording both panes & splitBoundaryX
+    // 2. Side-by-side Win11 dual split screen: merges into full bar and binds left->primary, right->secondary
+    //    strictly by spatial position (independent of which pane currently holds foreground focus).
     {
         std::vector<tintide::sensors::ObservedWindow> windows = {
             {201, {0, 0, 960, 1020}, false, false, false, false},     // Left snapped
@@ -408,10 +409,18 @@ void TestPigmentTargetPriorityAndDualSplitTracking() {
         SENSOR_EXPECT(res.hasMaximizedWindow);
         SENSOR_EXPECT(res.hasDualSplit);
         SENSOR_EXPECT(std::abs(res.splitBoundaryX - 0.5f) < 0.02f);
-        SENSOR_EXPECT(res.primaryPigmentTarget.id == 202);
-        SENSOR_EXPECT(res.secondaryPigmentTarget.id == 201);
+        SENSOR_EXPECT(res.primaryPigmentTarget.id == 201);
+        SENSOR_EXPECT(res.secondaryPigmentTarget.id == 202);
         SENSOR_EXPECT(res.primaryPigmentTarget.isSnapped);
         SENSOR_EXPECT(res.secondaryPigmentTarget.isSnapped);
+
+        // Switching foreground focus back to left pane must keep identical slot assignment
+        windows[0].isForeground = true;
+        windows[1].isForeground = false;
+        const auto resFocusLeft = tintide::sensors::EvaluateDesktopWindows(windows, geom, vel, 2.2, false);
+        SENSOR_EXPECT(resFocusLeft.hasDualSplit);
+        SENSOR_EXPECT(resFocusLeft.primaryPigmentTarget.id == 201);
+        SENSOR_EXPECT(resFocusLeft.secondaryPigmentTarget.id == 202);
     }
 }
 

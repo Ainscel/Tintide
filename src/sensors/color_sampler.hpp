@@ -23,6 +23,7 @@ struct ColorSamplerRequest {
     int colorDebounceLevel = 4;
     TaskbarGeometry taskbarGeom{};
     PigmentTargetWindow primaryWindow{};
+    PigmentTargetWindow secondaryWindow{}; // Non-zero only in Win11 side-by-side dual split-screen
 };
 
 struct LiveColorUpdate {
@@ -30,8 +31,11 @@ struct LiveColorUpdate {
     WallpaperPalette wallpaperPalette{};
     bool hasWindowPalette = false;
     WindowPalette windowPalette{};
+    bool hasSecondaryWindowPalette = false;
+    WindowPalette secondaryWindowPalette{};
     bool wallpaperChanged = false;
     bool windowChanged = false;
+    bool secondaryWindowChanged = false;
 };
 
 // Dedicated MTA background color sampler:
@@ -69,6 +73,8 @@ private:
     ColorSamplerRequest request_{};
     bool forceImmediateWindow_ = false;
     bool agileWindowCommit_ = false;
+    bool forceImmediateSecondary_ = false;
+    bool agileSecondaryCommit_ = false;
     bool forceImmediateWallpaper_ = false;
     bool staticWallpaperDirty_ = true;
     std::uint64_t requestGen_ = 0;

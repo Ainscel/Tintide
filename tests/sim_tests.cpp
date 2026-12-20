@@ -37,6 +37,11 @@ void AssertFrameFiniteAndBounded(const tintide::RenderFrame& frame) {
     TINTIDE_EXPECT(std::isfinite(frame.pigmentInT) && frame.pigmentInT >= 0.0f && frame.pigmentInT <= 1.0f);
     TINTIDE_EXPECT(std::isfinite(frame.pigmentOutT) && frame.pigmentOutT >= 0.0f && frame.pigmentOutT <= 1.0f);
     TINTIDE_EXPECT(std::isfinite(frame.pigmentOutPeak) && frame.pigmentOutPeak >= 0.0f && frame.pigmentOutPeak <= 1.0f);
+    TINTIDE_EXPECT(std::isfinite(frame.secPigmentInT) && frame.secPigmentInT >= 0.0f && frame.secPigmentInT <= 1.0f);
+    TINTIDE_EXPECT(std::isfinite(frame.secPigmentOutT) && frame.secPigmentOutT >= 0.0f && frame.secPigmentOutT <= 1.0f);
+    TINTIDE_EXPECT(std::isfinite(frame.secPigmentOutPeak) && frame.secPigmentOutPeak >= 0.0f && frame.secPigmentOutPeak <= 1.0f);
+    TINTIDE_EXPECT(std::isfinite(frame.dualSplitWeight) && frame.dualSplitWeight >= 0.0f && frame.dualSplitWeight <= 1.0f);
+    TINTIDE_EXPECT(std::isfinite(frame.splitBoundaryX) && frame.splitBoundaryX >= 0.0f && frame.splitBoundaryX <= 1.0f);
     TINTIDE_EXPECT(std::isfinite(frame.windowPigmentPresence) && frame.windowPigmentPresence >= 0.0f && frame.windowPigmentPresence <= 1.0f);
 }
 
@@ -656,36 +661,65 @@ void TestMidInflowExitContinuity() {
     AssertFrameFiniteAndBounded(frame);
 }
 
-void TestFloatingWindowSlopeAsymmetricSpread() {
-    tintide::sim::TideSim tide(1101u);
-    tintide::AppConfig cfg{};
-    tintide::DesktopSnapshot snap{};
+void TestFloatingWindowSymmetricSlopeAndWidthScaling() {
+    auto runWithSlope = [](float slopeWidth, float& outCenterTide, float& outLeftTide, float& outRightTide,
+                           float& outCenterPigment, float& outLeftPigment, float& outRightPigment,
+                           float& outFarLeftPigment, float& outFarRightPigment) {
+        tintide::sim::TideSim tide(1101u);
+        tintide::AppConfig cfg{};
+        cfg.tideSlopeWidth = slopeWidth;
+        tintide::DesktopSnapshot snap{};
 
-    tintide::DippedWindow win{};
-    win.left = 0.38f;
-    win.right = 0.62f;
-    win.penetrationPx = 46.0f;
-    win.taskbarHeightPx = 46.0f;
-    snap.dippedWindows.push_back(win);
+        tintide::DippedWindow win{};
+        win.left = 0.40f;
+        win.right = 0.60f;
+        win.penetrationPx = 46.0f;
+        win.taskbarHeightPx = 46.0f;
+        snap.dippedWindows.push_back(win);
 
-    tintide::RenderFrame frame{};
-    for (int i = 0; i < 240; ++i) {
-        tide.Step(1.0f / 60.0f, snap, cfg, frame);
-    }
+        tintide::RenderFrame frame{};
+        for (int i = 0; i < 240; ++i) {
+            tide.Step(1.0f / 60.0f, snap, cfg, frame);
+        }
 
-    const float centerPigment = tide.SampleWindowPigmentAt(0.50f);
-    const float leftSlopePigment = tide.SampleWindowPigmentAt(0.32f);
-    const float rightSlopePigment = tide.SampleWindowPigmentAt(0.68f);
-    const float farLeftPigment = tide.SampleWindowPigmentAt(0.05f);
-    const float farRightPigment = tide.SampleWindowPigmentAt(0.95f);
+        outCenterTide = tide.SampleTideAt(0.50f);
+        outLeftTide = tide.SampleTideAt(0.36f);
+        outRightTide = tide.SampleTideAt(0.64f);
+        outCenterPigment = tide.SampleWindowPigmentAt(0.50f);
+        outLeftPigment = tide.SampleWindowPigmentAt(0.36f);
+        outRightPigment = tide.SampleWindowPigmentAt(0.64f);
+        outFarLeftPigment = tide.SampleWindowPigmentAt(0.03f);
+        outFarRightPigment = tide.SampleWindowPigmentAt(0.97f);
+    };
 
-    TINTIDE_EXPECT(centerPigment > 0.90f);
-    // Downstream (right) slope carries slightly more diffused pigment than equidistant upstream (left) slope
-    TINTIDE_EXPECT(rightSlopePigment > leftSlopePigment);
-    TINTIDE_EXPECT(rightSlopePigment > 0.03f);
-    // Far dry areas remain strictly pure wallpaper
-    TINTIDE_EXPECT(farLeftPigment < 0.005f);
-    TINTIDE_EXPECT(farRightPigment < 0.005f);
+    float defCenterT = 0.0f, defLeftT = 0.0f, defRightT = 0.0f;
+    float defCenterP = 0.0f, defLeftP = 0.0f, defRightP = 0.0f, defFarLP = 0.0f, defFarRP = 0.0f;
+    runWithSlope(1.0f, defCenterT, defLeftT, defRightT, defCenterP, defLeftP, defRightP, defFarLP, defFarRP);
+
+    TINTIDE_EXPECT(defCenterT > 0.94f);
+    TINTIDE_EXPECT(defCenterP > 0.90f);
+    // Symmetric tide & pigment slopes on both left and right flanks
+    TINTIDE_EXPECT(std::abs(defLeftT - defRightT) < 0.03f);
+    TINTIDE_EXPECT(std::abs(defLeftP - defRightP) < 0.03f);
+    TINTIDE_EXPECT(defLeftT > 0.25f && defRightT > 0.25f);
+    TINTIDE_EXPECT(defLeftP > 0.15f && defRightP > 0.15f);
+    TINTIDE_EXPECT(defFarLP < 0.005f && defFarRP < 0.005f);
+
+    // Narrow slope (0.4) vs wide slope (2.0): wider slope produces significantly broader flanks
+    // while keeping the window center full height.
+    float narrowCenterT = 0.0f, narrowLeftT = 0.0f, narrowRightT = 0.0f;
+    float narrowCenterP = 0.0f, narrowLeftP = 0.0f, narrowRightP = 0.0f, nFarL = 0.0f, nFarR = 0.0f;
+    runWithSlope(0.4f, narrowCenterT, narrowLeftT, narrowRightT, narrowCenterP, narrowLeftP, narrowRightP, nFarL, nFarR);
+
+    float wideCenterT = 0.0f, wideLeftT = 0.0f, wideRightT = 0.0f;
+    float wideCenterP = 0.0f, wideLeftP = 0.0f, wideRightP = 0.0f, wFarL = 0.0f, wFarR = 0.0f;
+    runWithSlope(2.0f, wideCenterT, wideLeftT, wideRightT, wideCenterP, wideLeftP, wideRightP, wFarL, wFarR);
+
+    TINTIDE_EXPECT(narrowCenterT > 0.94f);
+    TINTIDE_EXPECT(wideCenterT > 0.94f);
+    TINTIDE_EXPECT(wideLeftT > narrowLeftT + 0.35f);
+    TINTIDE_EXPECT(wideRightT > narrowRightT + 0.35f);
+    TINTIDE_EXPECT(std::abs(wideLeftT - wideRightT) < 0.03f);
 }
 
 void TestSnappedHalfScreenExitSpatialIsolation() {
@@ -886,6 +920,87 @@ void TestWallpaperPaletteLowPassSmoothingAndTauClamping() {
     TINTIDE_EXPECT(std::abs(frame.wallpaper.skyMist.r - warmTarget.skyMist.r) < 0.002f);
 }
 
+void TestDualSplitSecondaryPigmentSlotIndependenceAndTransitions() {
+    tintide::sim::PigmentSim primary(1501u);
+    tintide::sim::PigmentSim secondary(1502u);
+    primary.Reset("dark", true);
+    secondary.Reset("white", false);
+
+    tintide::AppConfig cfg{};
+    tintide::RenderFrame frame{};
+    frame.hasWindowPigmentSource = true;
+    frame.windowPigmentPresence = 1.0f;
+    frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
+
+    const tintide::WindowPalette darkPal{{0.10f, 0.14f, 0.22f}, {0.24f, 0.32f, 0.48f}};
+    const tintide::WindowPalette lightPal{{0.96f, 0.97f, 0.99f}, {0.78f, 0.86f, 0.96f}};
+    const tintide::WindowPalette warmPal{{0.98f, 0.88f, 0.72f}, {0.90f, 0.68f, 0.50f}};
+
+    primary.SetTargetPalette(darkPal);
+    for (int i = 0; i < 180; ++i) {
+        primary.Step(1.0f / 60.0f, cfg, frame);
+    }
+    TINTIDE_EXPECT(frame.pigmentInT >= 0.999f);
+
+    // 1. Enter dual split at splitX = 0.60: splitBoundaryX snaps immediately from idle, dualSplitWeight ramps smoothly
+    secondary.SetTargetPalette(lightPal);
+    frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
+    secondary.StepSecondary(1.0f / 60.0f, cfg, true, 0.60f, frame);
+    TINTIDE_EXPECT(std::abs(frame.splitBoundaryX - 0.60f) < 0.001f);
+    TINTIDE_EXPECT(frame.dualSplitWeight > 0.01f && frame.dualSplitWeight < 0.50f);
+    TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Active60Fps);
+    AssertFrameFiniteAndBounded(frame);
+
+    for (int i = 0; i < 180; ++i) {
+        frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
+        primary.Step(1.0f / 60.0f, cfg, frame);
+        secondary.StepSecondary(1.0f / 60.0f, cfg, true, 0.60f, frame);
+    }
+    TINTIDE_EXPECT(frame.dualSplitWeight >= 0.999f);
+    TINTIDE_EXPECT(frame.secPigmentInT >= 0.999f);
+    TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Calm30Fps);
+
+    // 2. Right pane switches color (light -> warm): secondary animates while primary stays 100% undisturbed
+    secondary.SetTargetPalette(warmPal);
+    for (int i = 0; i < 20; ++i) {
+        frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
+        primary.Step(1.0f / 60.0f, cfg, frame);
+        secondary.StepSecondary(1.0f / 60.0f, cfg, true, 0.60f, frame);
+    }
+    TINTIDE_EXPECT(frame.pigmentInT >= 0.999f);
+    TINTIDE_EXPECT(frame.pigmentOutT >= 0.999f);
+    TINTIDE_EXPECT(frame.secPigmentInT > 0.05f && frame.secPigmentInT < 0.90f);
+    TINTIDE_EXPECT(frame.secPigmentOutUseLiveMask);
+    TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Active60Fps);
+
+    for (int i = 0; i < 180; ++i) {
+        primary.Step(1.0f / 60.0f, cfg, frame);
+        secondary.StepSecondary(1.0f / 60.0f, cfg, true, 0.60f, frame);
+    }
+    TINTIDE_EXPECT(frame.secPigmentInT >= 0.999f);
+
+    // 3. Resizing Win11 split divider (0.60 -> 0.40) moves splitBoundaryX smoothly without snapping
+    secondary.StepSecondary(1.0f / 60.0f, cfg, true, 0.40f, frame);
+    TINTIDE_EXPECT(frame.splitBoundaryX < 0.60f && frame.splitBoundaryX > 0.45f);
+
+    // 4. Exit dual split while primary remains maximized: secondary washes out cleanly while holding dualSplitWeight > 0
+    secondary.StepSecondary(1.0f / 60.0f, cfg, false, 0.40f, frame);
+    TINTIDE_EXPECT(frame.secPigmentInT == 0.0f);
+    TINTIDE_EXPECT(frame.secPigmentOutPeak >= 0.99f);
+    TINTIDE_EXPECT(!frame.secPigmentOutUseLiveMask);
+    TINTIDE_EXPECT(frame.dualSplitWeight > 0.90f);
+
+    for (int i = 0; i < 180; ++i) {
+        frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
+        primary.Step(1.0f / 60.0f, cfg, frame);
+        secondary.StepSecondary(1.0f / 60.0f, cfg, false, 0.40f, frame);
+    }
+    TINTIDE_EXPECT(frame.secPigmentOutT >= 0.999f);
+    TINTIDE_EXPECT(frame.dualSplitWeight <= 0.001f);
+    TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Calm30Fps);
+    AssertFrameFiniteAndBounded(frame);
+}
+
 } // namespace
 
 int main() {
@@ -901,14 +1016,15 @@ int main() {
     TestFullscreenPureWallpaperRiseAndStaggeredPigmentInflow();
     TestFullscreenExitFastOutflowAndLazinessScaling();
     TestMidInflowExitContinuity();
-    TestFloatingWindowSlopeAsymmetricSpread();
+    TestFloatingWindowSymmetricSlopeAndWidthScaling();
     TestSnappedHalfScreenExitSpatialIsolation();
     TestLeftEdgeRisesWithoutBoundaryStall();
     TestUserPauseGracefulDrainAndResume();
     TestWallpaperPaletteLowPassSmoothingAndTauClamping();
+    TestDualSplitSecondaryPigmentSlotIndependenceAndTransitions();
 
     if (gFailures == 0) {
-        std::cout << "[PASS] All tintide_sim unit tests passed (17 suites).\n";
+        std::cout << "[PASS] All tintide_sim unit tests passed (18 suites).\n";
         return 0;
     }
     std::cerr << "[FAIL] " << gFailures << " assertion(s) failed.\n";
