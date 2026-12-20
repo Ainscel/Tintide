@@ -44,7 +44,7 @@ constexpr UINT_PTR kTimerVelocityDecay = 3;
 constexpr UINT_PTR kTimerQunsRecheck = 4;
 
 constexpr int kMaxRemountAttempts = 25;
-constexpr UINT kQunsRecheckIntervalMs = 1000;
+constexpr UINT kQunsRecheckIntervalMs = 400;
 
 // Official Windows SDK GUID_CONSOLE_DISPLAY_STATE {6fe69556-704a-47a0-8f24-c28d936fda47}
 constexpr GUID kGuidConsoleDisplayState = {
@@ -217,7 +217,8 @@ void PublishCurrentSnapshot(HostContext& ctx) {
     const tintide::TaskbarMetrics& m = ctx.taskbarTracker.CurrentMetrics();
     tintide::DesktopSnapshot snap{};
     snap.hasMaximizedWindow = ctx.latestClassification.hasMaximizedWindow;
-    snap.isSuppressed = ctx.suppression.Any();
+    snap.isSuppressed = ctx.suppression.IsDisplayFrozen();
+    snap.isUserPaused = ctx.suppression.IsUserPaused();
     snap.systemUsesLightTheme = ctx.themeSensor.IsLightTheme();
     snap.taskbarWidthPx = m.widthPx;
     snap.taskbarHeightPx = m.heightPx;
@@ -238,21 +239,25 @@ void ApplySuppressionUpdate(
         return;
     }
 
-    const bool wasSuppressed = prevFlags.Any();
-    const bool nowSuppressed = nextFlags.Any();
+    const bool wasFrozen = prevFlags.IsDisplayFrozen();
+    const bool nowFrozen = nextFlags.IsDisplayFrozen();
+    const bool wasPaused = prevFlags.IsUserPaused();
+    const bool nowPaused = nextFlags.IsUserPaused();
     ctx.suppression = nextFlags;
-    ctx.SetSleepReason("suppressed: " + ctx.suppression.DescribeReasons());
+    ctx.SetSleepReason("frozen: " + ctx.suppression.DescribeFrozenReasons());
 
     tintide::LogInfo(
         "Main",
         "Suppression state: [" + prevFlags.DescribeReasons() + "] -> [" +
-            ctx.suppression.DescribeReasons() + "] (active=" + (nowSuppressed ? "true" : "false") + ")"
+            ctx.suppression.DescribeReasons() + "] (frozen=" + (nowFrozen ? "true" : "false") +
+            ", userPaused=" + (nowPaused ? "true" : "false") + ")"
     );
 
     UpdateQunsRecheckTimer(hwnd, ctx);
     PublishCurrentSnapshot(ctx);
 
-    if (wasSuppressed && !nowSuppressed && triggerSensorScanOnWake) {
+    const bool wokeFromFreezeOrPause = (wasFrozen && !nowFrozen) || (wasPaused && !nowPaused);
+    if (wokeFromFreezeOrPause && triggerSensorScanOnWake) {
         ctx.windowSensor.ScanNow();
     }
 }
@@ -433,7 +438,12 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                         metrics.heightPx,
                         metrics.logicalWidth,
                         metrics.logicalHeight)) {
-                    if (ctx->suppression.Any()) {
+                    const bool shouldShowClear =
+                        (ctx->suppression.IsUserPaused() || !ctx->lastConfig.enableShoreline) &&
+                        ctx->lastFrame.targetFpsTier == tintide::FrameRateTier::Sleep0Fps &&
+                        ctx->lastFrame.maxTide < 0.001f &&
+                        ctx->lastFrame.shorelineSmooth < 0.001f;
+                    if (shouldShowClear) {
                         ctx->renderer.RenderClearTransparent();
                     } else {
                         ctx->renderer.RenderRiver(ctx->lastFrame, ctx->lastConfig);
@@ -751,8 +761,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
 
         std::uint64_t seenShaderGen = ctx.shaderReloadGen.load(std::memory_order_acquire);
 
-        bool wasSuppressed = activeSnapshot.isSuppressed;
-        bool clearedForSleep = activeSnapshot.isSuppressed;
+        bool clearedForSleep = initialSnapshot.isSuppressed;
         bool wokeFromSleep = false;
         auto lastFrameTime = std::chrono::steady_clock::now();
 
@@ -783,28 +792,31 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
                         activeSurface.logicalWidth,
                         activeSurface.logicalHeight
                     );
-                    clearedForSleep = false;
+                    if (activeSnapshot.isSuppressed) {
+                        // ResizeBuffers clears SwapChain pixels; repaint frozen frame once so exiting
+                        // fullscreen after a resolution change never flashes a blank taskbar.
+                        if (clearedForSleep) {
+                            ctx.renderer.RenderClearTransparent();
+                        } else {
+                            ctx.renderer.RenderRiver(ctx.lastFrame, ctx.lastConfig);
+                        }
+                    } else {
+                        clearedForSleep = false;
+                    }
                 }
             }
 
             const std::uint64_t curShaderGen = ctx.shaderReloadGen.load(std::memory_order_acquire);
             if (curShaderGen != seenShaderGen) {
                 seenShaderGen = curShaderGen;
-                if (!activeSnapshot.isSuppressed) {
+                if (!activeSnapshot.isSuppressed && !activeSnapshot.isUserPaused) {
                     clearedForSleep = false;
                 }
             }
 
+            // Passive display avoidance (fullscreen video/game, lock screen, display off, suspend):
+            // Freeze the SwapChain image and TideSim/PigmentSim state in place at 0 fps.
             if (activeSnapshot.isSuppressed) {
-                if (!clearedForSleep) {
-                    std::lock_guard<std::mutex> lock(ctx.renderMutex);
-                    if (ctx.renderer.IsReady()) {
-                        ctx.renderer.RenderClearTransparent();
-                    }
-                    clearedForSleep = true;
-                }
-                wasSuppressed = true;
-
                 const auto paceRes = ctx.framePacer.WaitForNextFrame(
                     tintide::FrameRateTier::Sleep0Fps,
                     frameStart,
@@ -816,14 +828,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
                     lastFrameTime = std::chrono::steady_clock::now();
                 }
                 continue;
-            }
-
-            if (wasSuppressed) {
-                tideSim.Reset();
-                pigmentSim.Reset(activeConfig.colorPreset, false);
-                wasSuppressed = false;
-                clearedForSleep = false;
-                dt = 1.0f / 60.0f;
             }
 
             tintide::RenderFrame frame{};
@@ -845,7 +849,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
                     tintide::FrameRateTier::Sleep0Fps,
                     frameStart,
                     stopFlag,
-                    "idle-no-shoreline"
+                    activeSnapshot.isUserPaused ? "user-paused" : "idle-no-shoreline"
                 );
                 if (paceRes == tintide::render::PaceResult::WokenFromSleep) {
                     wokeFromSleep = true;

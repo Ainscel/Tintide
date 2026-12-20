@@ -729,6 +729,111 @@ void TestSnappedHalfScreenExitSpatialIsolation() {
     AssertFrameFiniteAndBounded(frame);
 }
 
+void TestLeftEdgeRisesWithoutBoundaryStall() {
+    tintide::AppConfig cfg{};
+    tintide::DesktopSnapshot snap{};
+    snap.hasMaximizedWindow = true;
+
+    // Across multiple random seeds, left edge (x = 0) must rise smoothly alongside the interior
+    // rather than stalling far behind due to artificial boundary velocity damping.
+    const std::array<std::uint32_t, 4> seeds = {11u, 42u, 137u, 999u};
+    float worstLagAtMidRise = 0.0f;
+    for (std::uint32_t seed : seeds) {
+        tintide::sim::TideSim tide(seed);
+        tintide::RenderFrame frame{};
+        bool checkedMid = false;
+        for (int i = 0; i < 240; ++i) {
+            tide.Step(1.0f / 60.0f, snap, cfg, frame);
+            if (!checkedMid && frame.avgTide >= 0.55f) {
+                const float leftH = tide.SampleTideAt(0.0f);
+                worstLagAtMidRise = std::max(worstLagAtMidRise, frame.avgTide - leftH);
+                checkedMid = true;
+            }
+        }
+        TINTIDE_EXPECT(checkedMid);
+        TINTIDE_EXPECT(tide.SampleTideAt(0.0f) > 0.96f);
+        TINTIDE_EXPECT(frame.tideTexBytes[0 * 4 + 2] > 200); // Left edge attaches cleanly once full
+        AssertFrameFiniteAndBounded(frame);
+    }
+    // Previously lagged by >0.35 at mid-rise; with free boundary it stays well within natural wave variation.
+    TINTIDE_EXPECT(worstLagAtMidRise < 0.25f);
+}
+
+void TestUserPauseGracefulDrainAndResume() {
+    tintide::sim::TideSim tide(1301u);
+    tintide::sim::PigmentSim pigment(1302u);
+    pigment.Reset("dark", false);
+
+    tintide::AppConfig cfg{};
+    cfg.enableShoreline = true;
+    tintide::DesktopSnapshot snap{};
+    snap.hasMaximizedWindow = true;
+    tintide::RenderFrame frame{};
+
+    // Reach steady maximized state first
+    for (int i = 0; i < 240; ++i) {
+        tide.Step(1.0f / 60.0f, snap, cfg, frame);
+        pigment.Step(1.0f / 60.0f, cfg, frame);
+    }
+    TINTIDE_EXPECT(frame.avgTide > 0.95f);
+    TINTIDE_EXPECT(frame.shorelineSmooth > 0.99f);
+    TINTIDE_EXPECT(frame.pigmentInT >= 0.999f);
+
+    // User clicks Pause: must NOT snap straight to Sleep0Fps; must gently drain river, pigment & shoreline first
+    snap.isUserPaused = true;
+    tide.Step(1.0f / 60.0f, snap, cfg, frame);
+    pigment.Step(1.0f / 60.0f, cfg, frame);
+    TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Active60Fps);
+    TINTIDE_EXPECT(frame.avgTide > 0.85f);
+    TINTIDE_EXPECT(frame.pigmentOutPeak >= 0.99f);
+
+    bool enteredSleep = false;
+    int framesToSleep = 0;
+    for (int f = 1; f < 420; ++f) {
+        tide.Step(1.0f / 60.0f, snap, cfg, frame);
+        pigment.Step(1.0f / 60.0f, cfg, frame);
+        AssertFrameFiniteAndBounded(frame);
+        if (frame.targetFpsTier == tintide::FrameRateTier::Sleep0Fps) {
+            enteredSleep = true;
+            framesToSleep = f;
+            break;
+        }
+    }
+    TINTIDE_EXPECT(enteredSleep);
+    TINTIDE_EXPECT(framesToSleep > 45); // Takes a real smooth drain, not an instant blank
+    TINTIDE_EXPECT(frame.maxTide < 0.001f);
+    TINTIDE_EXPECT(frame.shorelineSmooth < 0.001f);
+    TINTIDE_EXPECT(frame.pigmentOutT >= 0.999f);
+
+    // User clicks Resume while maximized window is still present: wakes immediately to Active60Fps and rises smoothly
+    snap.isUserPaused = false;
+    tide.Step(1.0f / 60.0f, snap, cfg, frame);
+    pigment.Step(1.0f / 60.0f, cfg, frame);
+    TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Active60Fps);
+
+    for (int i = 0; i < 240; ++i) {
+        tide.Step(1.0f / 60.0f, snap, cfg, frame);
+        pigment.Step(1.0f / 60.0f, cfg, frame);
+    }
+    TINTIDE_EXPECT(frame.avgTide > 0.95f);
+    TINTIDE_EXPECT(frame.shorelineSmooth > 0.99f);
+
+    // Mid-drain cancel: pausing briefly then resuming keeps height continuous without snapping to 0
+    snap.isUserPaused = true;
+    for (int i = 0; i < 45; ++i) {
+        tide.Step(1.0f / 60.0f, snap, cfg, frame);
+        pigment.Step(1.0f / 60.0f, cfg, frame);
+    }
+    const float midDrainTide = frame.avgTide;
+    TINTIDE_EXPECT(midDrainTide > 0.25f && midDrainTide < 0.90f);
+
+    snap.isUserPaused = false;
+    tide.Step(1.0f / 60.0f, snap, cfg, frame);
+    pigment.Step(1.0f / 60.0f, cfg, frame);
+    TINTIDE_EXPECT(std::abs(frame.avgTide - midDrainTide) < 0.08f);
+    AssertFrameFiniteAndBounded(frame);
+}
+
 } // namespace
 
 int main() {
@@ -746,9 +851,11 @@ int main() {
     TestMidInflowExitContinuity();
     TestFloatingWindowSlopeAsymmetricSpread();
     TestSnappedHalfScreenExitSpatialIsolation();
+    TestLeftEdgeRisesWithoutBoundaryStall();
+    TestUserPauseGracefulDrainAndResume();
 
     if (gFailures == 0) {
-        std::cout << "[PASS] All tintide_sim unit tests passed (14 suites).\n";
+        std::cout << "[PASS] All tintide_sim unit tests passed (16 suites).\n";
         return 0;
     }
     std::cerr << "[FAIL] " << gFailures << " assertion(s) failed.\n";

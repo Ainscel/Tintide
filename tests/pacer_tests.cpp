@@ -182,33 +182,55 @@ void TestDwmFailureAndSpinGuard() {
 void TestSuppressionFlagsAggregation() {
     tintide::SuppressionFlags flags{};
     EXPECT_TRUE(!flags.Any());
+    EXPECT_TRUE(!flags.IsDisplayFrozen());
+    EXPECT_TRUE(!flags.IsUserPaused());
     EXPECT_TRUE(!flags.NeedsQunsRecheck());
     EXPECT_TRUE(flags.DescribeReasons() == "none");
+    EXPECT_TRUE(flags.DescribeFrozenReasons() == "none");
 
     flags.fullscreenOrQuns = true;
     EXPECT_TRUE(flags.Any());
+    EXPECT_TRUE(flags.IsDisplayFrozen());
+    EXPECT_TRUE(!flags.IsUserPaused());
     EXPECT_TRUE(flags.NeedsQunsRecheck());
     EXPECT_TRUE(flags.DescribeReasons() == "fullscreenOrQuns");
+    EXPECT_TRUE(flags.DescribeFrozenReasons() == "fullscreenOrQuns");
 
     flags.userPaused = true;
     EXPECT_TRUE(flags.Any());
+    EXPECT_TRUE(flags.IsDisplayFrozen());
+    EXPECT_TRUE(flags.IsUserPaused());
     EXPECT_TRUE(!flags.NeedsQunsRecheck());
     EXPECT_TRUE(flags.DescribeReasons().find("userPaused") != std::string::npos);
     EXPECT_TRUE(flags.DescribeReasons().find("fullscreenOrQuns") != std::string::npos);
+    EXPECT_TRUE(flags.DescribeFrozenReasons() == "fullscreenOrQuns");
 
+    // Pure user pause must NOT trigger passive display-freeze (it drains smoothly to transparent instead)
     flags.fullscreenOrQuns = false;
+    EXPECT_TRUE(flags.Any());
+    EXPECT_TRUE(!flags.IsDisplayFrozen());
+    EXPECT_TRUE(flags.IsUserPaused());
+    EXPECT_TRUE(!flags.NeedsQunsRecheck());
+    EXPECT_TRUE(flags.DescribeReasons() == "userPaused");
+    EXPECT_TRUE(flags.DescribeFrozenReasons() == "none");
+
     flags.userPaused = false;
     flags.sessionLocked = true;
     flags.displayOff = true;
     EXPECT_TRUE(flags.Any());
+    EXPECT_TRUE(flags.IsDisplayFrozen());
+    EXPECT_TRUE(!flags.IsUserPaused());
     EXPECT_TRUE(!flags.NeedsQunsRecheck());
     EXPECT_TRUE(flags.DescribeReasons() == "sessionLocked, displayOff");
+    EXPECT_TRUE(flags.DescribeFrozenReasons() == "sessionLocked, displayOff");
 
     flags.sessionLocked = false;
     flags.displayOff = false;
     flags.systemSuspended = true;
     EXPECT_TRUE(flags.Any());
+    EXPECT_TRUE(flags.IsDisplayFrozen());
     EXPECT_TRUE(flags.DescribeReasons() == "systemSuspended");
+    EXPECT_TRUE(flags.DescribeFrozenReasons() == "systemSuspended");
 }
 
 } // namespace

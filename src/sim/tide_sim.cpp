@@ -138,13 +138,16 @@ TideStats TideSim::Step(
         ? static_cast<float>(snapshot.taskbarHeightPx)
         : 46.0f;
 
-    // Prepare sanitized multi-window dipped list (only used when not maximized).
+    const bool effectiveMaximized = !snapshot.isUserPaused && snapshot.hasMaximizedWindow;
+    const bool effectiveShoreline = !snapshot.isUserPaused && config.enableShoreline;
+
+    // Prepare sanitized multi-window dipped list (only used when not maximized and not user-paused).
     std::array<PreparedDip, kMaxPreparedDips> dips{};
     std::size_t dipCount = 0;
     float maxBowStrength = 0.0f;
     float dominantBowDir = 0.0f;
 
-    if (!snapshot.hasMaximizedWindow) {
+    if (!snapshot.isUserPaused && !effectiveMaximized) {
         for (const DippedWindow& win : snapshot.dippedWindows) {
             if (dipCount >= kMaxPreparedDips) {
                 break;
@@ -216,11 +219,11 @@ TideStats TideSim::Step(
     }
 
     const bool hasActiveDip = (dipCount > 0);
-    if (snapshot.hasMaximizedWindow != wasMaximized_) {
-        TriggerDirectionShift(snapshot.hasMaximizedWindow);
-        wasMaximized_ = snapshot.hasMaximizedWindow;
+    if (effectiveMaximized != wasMaximized_) {
+        TriggerDirectionShift(effectiveMaximized);
+        wasMaximized_ = effectiveMaximized;
         hadActiveDip_ = hasActiveDip;
-    } else if (!snapshot.hasMaximizedWindow && hasActiveDip != hadActiveDip_) {
+    } else if (!effectiveMaximized && hasActiveDip != hadActiveDip_) {
         TriggerDirectionShift(hasActiveDip);
         hadActiveDip_ = hasActiveDip;
     } else {
@@ -238,21 +241,6 @@ TideStats TideSim::Step(
     float sumAbsV = 0.0f;
     float maxWinTargetLast = 0.0f;
     float maxWinDeltaLast = 0.0f;
-
-    // Precompute left-boundary target for inflow condition when src < 0.
-    float leftInletTarget = snapshot.hasMaximizedWindow ? 1.0f : 0.0f;
-    if (!snapshot.hasMaximizedWindow) {
-        for (std::size_t d = 0; d < dipCount; ++d) {
-            const PreparedDip& w = dips[d];
-            const float leftSlope = (w.left <= 0.005f)
-                ? 1.0f
-                : Smoothstep(w.left - 0.045f, w.left + 0.015f, 0.0f);
-            const float rightSlope = (w.right >= 0.995f)
-                ? 1.0f
-                : (1.0f - Smoothstep(w.right - 0.015f, w.right + 0.045f, 0.0f));
-            leftInletTarget = std::max(leftInletTarget, w.penTarget * leftSlope * rightSlope);
-        }
-    }
 
     std::array<float, kTideSampleCount> snappedFootprintArr{};
     std::array<float, kTideSampleCount> rawWinSource{};
@@ -275,7 +263,7 @@ TideStats TideSim::Step(
         for (std::size_t i = 0; i < kTideSampleCount; ++i) {
             const float x = static_cast<float>(i) / static_cast<float>(kTideSampleCount - 1);
             float dipAnchor = 0.0f;
-            if (!snapshot.hasMaximizedWindow) {
+            if (!effectiveMaximized) {
                 for (std::size_t d = 0; d < dipCount; ++d) {
                     const PreparedDip& w = dips[d];
                     const float l = (w.left <= 0.005f) ? 1.0f : Smoothstep(w.left - 0.12f, w.left, x);
@@ -301,14 +289,12 @@ TideStats TideSim::Step(
 
             const float src = static_cast<float>(i) - localAdvect;
             if (src < 0.0f) {
-                const float inletTarget = (leftInletTarget > 0.5f)
-                    ? std::min(leftInletTarget, tideH_[0] + subDt * 0.85f / laziness)
-                    : std::max(leftInletTarget, tideH_[0] - subDt * 1.15f / laziness);
-                tideNextH_[i] = tideH_[0] + (inletTarget - tideH_[0]) * std::min(1.0f, std::abs(localAdvect));
-                tideNextV_[i] = tideV_[0] * 0.92f;
+                // Zero-gradient free boundary: avoid artificial velocity damping / stalling at left edge.
+                tideNextH_[i] = tideH_[0];
+                tideNextV_[i] = tideV_[0];
             } else if (src > static_cast<float>(kTideSampleCount - 1)) {
                 tideNextH_[i] = tideH_[kTideSampleCount - 1];
-                tideNextV_[i] = tideV_[kTideSampleCount - 1] * 0.92f;
+                tideNextV_[i] = tideV_[kTideSampleCount - 1];
             } else {
                 const std::size_t i0 = std::min(
                     kTideSampleCount - 1,
@@ -339,7 +325,7 @@ TideStats TideSim::Step(
             float snappedFootprint = 0.0f;
             float timelyBoost = 1.0f;
 
-            if (snapshot.hasMaximizedWindow) {
+            if (effectiveMaximized) {
                 cellTarget = 1.0f;
                 snappedFootprint = 1.0f;
             } else {
@@ -415,9 +401,9 @@ TideStats TideSim::Step(
             if (!std::isfinite(nv)) {
                 nv = 0.0f;
             }
-            if (nh <= 0.0f) {
+            if (nh <= 0.0f || (cellTarget <= 0.0f && nh < 0.002f && std::abs(nv) < 0.008f)) {
                 nh = 0.0f;
-                if (nv < 0.0f) {
+                if (nv < 0.0f || cellTarget <= 0.0f) {
                     nv = 0.0f;
                 }
             }
@@ -443,7 +429,7 @@ TideStats TideSim::Step(
             const float nh = tideH_[i];
             float rawWin = 0.0f;
 
-            if (snapshot.hasMaximizedWindow) {
+            if (effectiveMaximized) {
                 // Fullscreen: pure wallpaper up to 45% tide, then height-coupled gradual inflow up to 96%.
                 rawWin = Smoothstep(0.45f, 0.96f, nh);
             } else {
@@ -565,7 +551,7 @@ TideStats TideSim::Step(
                 const float nh = tideH_[i];
                 const float fullRise = Smoothstep(0.82f, 0.98f, nh);
                 const float attachFactor = fullRise *
-                    (snapshot.hasMaximizedWindow ? 1.0f : snappedFootprintArr[i]);
+                    (effectiveMaximized ? 1.0f : snappedFootprintArr[i]);
                 const auto byteR = static_cast<std::uint8_t>(std::lround(Clamp01(nh) * 255.0f));
                 const auto byteG = static_cast<std::uint8_t>(std::lround(Clamp01(winInField_[i]) * 255.0f));
                 const auto byteB = static_cast<std::uint8_t>(std::lround(Clamp01(attachFactor) * 255.0f));
@@ -590,12 +576,15 @@ TideStats TideSim::Step(
     const float motionBoost = 1.0f + avgV * 1.45f;
     simTime_ += clampedDt * (flowSpeed * 1.45f) * motionBoost;
 
-    const float targetAttach = snapshot.hasMaximizedWindow ? 1.0f : 0.0f;
-    const float attachRate = snapshot.hasMaximizedWindow ? 4.5f : 9.0f;
+    const float targetAttach = effectiveMaximized ? 1.0f : 0.0f;
+    const float attachRate = effectiveMaximized ? 4.5f : 9.0f;
     attached_ += (targetAttach - attached_) * std::min(1.0f, clampedDt * attachRate);
 
-    const float targetShore = config.enableShoreline ? 1.0f : 0.0f;
+    const float targetShore = effectiveShoreline ? 1.0f : 0.0f;
     shorelineSmooth_ += (targetShore - shorelineSmooth_) * std::min(1.0f, clampedDt * 6.0f);
+    if (!effectiveShoreline && shorelineSmooth_ < 0.0008f) {
+        shorelineSmooth_ = 0.0f;
+    }
 
     outFrame.maxTide = maxH;
     outFrame.avgTide = avgH;
@@ -609,18 +598,20 @@ TideStats TideSim::Step(
     outFrame.windowPigmentPresence = maxWinIn;
     outFrame.hasWindowPigmentSource = (maxWinTargetLast > 0.002f) || (maxWinIn > 0.002f);
 
-    const bool hasActiveTarget = snapshot.hasMaximizedWindow || hasActiveDip;
+    const bool hasActiveTarget = effectiveMaximized || hasActiveDip;
     const bool bowWaveActive = (maxBowStrength > 0.01f);
     const bool pigmentFieldMoving = (winOutLife_ > 0.001f) || (maxWinDeltaLast > 0.001f);
+    const bool drainingToSleep = !effectiveShoreline && !hasActiveTarget &&
+                                 (maxH >= 0.001f || shorelineSmooth_ >= 0.001f || avgV >= 0.001f || pigmentFieldMoving);
 
     if (snapshot.isSuppressed) {
         outFrame.targetFpsTier = FrameRateTier::Sleep0Fps;
         calmElapsed_ = 0.0f;
-    } else if (!config.enableShoreline && !hasActiveTarget &&
+    } else if (!effectiveShoreline && !hasActiveTarget &&
                maxH < 0.001f && shorelineSmooth_ < 0.001f && avgV < 0.001f && !pigmentFieldMoving) {
         outFrame.targetFpsTier = FrameRateTier::Sleep0Fps;
         calmElapsed_ = 0.0f;
-    } else if (avgV > 0.015f || bowWaveActive || pigmentFieldMoving ||
+    } else if (drainingToSleep || avgV > 0.015f || bowWaveActive || pigmentFieldMoving ||
                outFrame.pigmentOutT < 0.999f ||
                std::abs(attached_ - targetAttach) > 0.01f ||
                std::abs(shorelineSmooth_ - targetShore) > 0.01f ||

@@ -73,7 +73,8 @@ struct DippedWindow {
 
 struct DesktopSnapshot {
     bool hasMaximizedWindow = false;
-    bool isSuppressed = false;         // Lock screen, monitor off, fullscreen game/video, or paused
+    bool isSuppressed = false;         // Passive avoidance (fullscreen/QUNS, lock screen, display off, suspend): freeze at 0 fps
+    bool isUserPaused = false;         // Active user pause: smoothly drain river & shoreline to transparent, then 0 fps sleep
     bool systemUsesLightTheme = false; // true => dark taskbar text, false => white taskbar text
     std::uint32_t taskbarWidthPx = 1920;
     std::uint32_t taskbarHeightPx = 48;
