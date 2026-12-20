@@ -470,10 +470,12 @@ void TestPigmentStreamSheddingStateMachine() {
     TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Active60Fps);
 
     // Mid-swap re-trigger to warm: prevWin smoothly captures intermediate blended color
+    // and outStartStrength preserves full envelope so rapid window switches never expose a top-layer gap.
     const float expectedBlendedR = frame.prevWin.r + (frame.nextWin.r - frame.prevWin.r) * frame.pigmentInT;
     const float seed1 = pigment.CurrSeed();
     pigment.SetTargetPreset("warm");
     TINTIDE_EXPECT(pigment.InProgress() == 0.0f);
+    TINTIDE_EXPECT(pigment.OutStartStrength() >= 0.999f);
     TINTIDE_EXPECT(pigment.PrevSeed() == seed1);
     TINTIDE_EXPECT(std::abs(pigment.CurrSeed() - seed1) > 0.5f);
 

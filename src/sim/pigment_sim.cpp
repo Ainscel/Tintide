@@ -81,6 +81,7 @@ void PigmentSim::SetTargetPalette(const WindowPalette& target) noexcept {
     }
 
     const float w = std::clamp(inProgress_, 0.0f, 1.0f);
+    const bool midActiveSwap = (!outflowIsExit_ && outProgress_ < 0.999f);
     if (outProgress_ < 0.999f) {
         prevWin_ = LerpColor(prevWin_, nextWin_, w);
         prevMid_ = LerpColor(prevMid_, nextMid_, w);
@@ -89,7 +90,10 @@ void PigmentSim::SetTargetPalette(const WindowPalette& target) noexcept {
         prevMid_ = nextMid_;
     }
 
-    outStartStrength_ = std::clamp(inProgress_, 0.0f, 1.0f);
+    // Preserve full outgoing envelope during rapid mid-swap re-triggers so upper layers never drop out.
+    outStartStrength_ = midActiveSwap
+        ? std::clamp(std::max(outStartStrength_, inProgress_), 0.0f, 1.0f)
+        : std::clamp(inProgress_, 0.0f, 1.0f);
     nextWin_ = target.winRgb;
     nextMid_ = target.midRgb;
 
@@ -138,11 +142,21 @@ void PigmentSim::AdvanceWindowChannel(float safeDt, float flowSpeed, float lazin
         }
     } else if (!presentNow && wasPresent_) {
         // Window left fullscreen/snap/dip: hand off active streams to rapid top-down rightward wash-out.
-        if (inProgress_ > 0.005f) {
-            prevWin_ = nextWin_;
-            prevMid_ = nextMid_;
+        const bool midActiveSwap = (!outflowIsExit_ && outProgress_ < 0.999f);
+        const float exitPeak = midActiveSwap
+            ? std::clamp(std::max(outStartStrength_, inProgress_), 0.0f, 1.0f)
+            : std::clamp(inProgress_, 0.0f, 1.0f);
+        if (exitPeak > 0.005f) {
+            if (midActiveSwap) {
+                const float w = std::clamp(inProgress_, 0.0f, 1.0f);
+                prevWin_ = LerpColor(prevWin_, nextWin_, w);
+                prevMid_ = LerpColor(prevMid_, nextMid_, w);
+            } else {
+                prevWin_ = nextWin_;
+                prevMid_ = nextMid_;
+            }
             prevSeed_ = currSeed_;
-            outStartStrength_ = std::clamp(inProgress_, 0.0f, 1.0f);
+            outStartStrength_ = exitPeak;
             outProgress_ = 0.0f;
             inProgress_ = 0.0f;
             outflowIsExit_ = true;

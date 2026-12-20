@@ -326,37 +326,82 @@ float4 PSMain(VSOut i) : SV_Target {
     float liftWpBase1  = max(u_shoreline * 0.48f * SafeSmoothstep(0.015f, 0.09f, shoreH), SafeSmoothstep(0.00f, 0.24f, localTide)); // #8 (baseY=0.22) Tier 4: bottom core
     float liftWpBase2  = max(u_shoreline * 0.36f * SafeSmoothstep(0.020f, 0.10f, shoreH), SafeSmoothstep(0.12f, 0.44f, localTide)); // #9 (baseY=0.13) Tier 3: lower accent
 
-    // Staggered primary window-pigment inflow (bottom-up: wLow -> wMid -> wMain -> seam)
-    // and top-down rightward outflow (seam -> wMain -> wMid -> wLow), C0-continuous on any handoff.
+    // Staggered primary window-pigment inflow (bottom-up on desktop->window entry),
+    // top-down rightward outflow (on window->desktop exit), and overlapping same-layer relay
+    // on live A->B window swaps (u_outUseLiveMask > 0.5) so upper layers never expose a wallpaper gap.
+    bool isSwap = (u_outUseLiveMask > 0.5f) && (u_outProgress < 0.999f) && (u_outStartStrength > 0.002f);
     float localIn = min(u_inProgress, localWinIn);
     float outBaseIn = min(u_outStartStrength, localWinOutMask);
 
-    float inLowW  = StreamInWeight(localIn, 0.00f, 0.50f);
-    float inMidW  = StreamInWeight(localIn, 0.22f, 0.76f);
-    float inMainW = StreamInWeight(localIn, 0.44f, 0.94f);
-    float inSeamW = StreamInWeight(localIn, 0.68f, 1.00f);
+    float inLowW, inMidW, inMainW, inSeamW;
+    float outLowW, outMidW, outMainW, outSeamW;
+    float outDriftX;
+    float inLowEndX, inMidEndX, inMainEndX;
+    float outLowEndX, outMidEndX, outMainEndX;
 
-    float outLowW  = StreamOutWeight(outBaseIn, u_outProgress, 0.00f, 0.50f, 0.24f, 0.96f);
-    float outMidW  = StreamOutWeight(outBaseIn, u_outProgress, 0.22f, 0.76f, 0.12f, 0.78f);
-    float outMainW = StreamOutWeight(outBaseIn, u_outProgress, 0.44f, 0.94f, 0.00f, 0.58f);
-    float outSeamW = StreamOutWeight(outBaseIn, u_outProgress, 0.68f, 1.00f, 0.00f, 0.22f);
+    if (isSwap) {
+        // Overlapping same-direction relay: new streams arrive from the left before old streams fade right.
+        float inLowF  = SafeSmoothstep(0.00f, 0.56f, u_inProgress);
+        float inMidF  = SafeSmoothstep(0.06f, 0.64f, u_inProgress);
+        float inMainF = SafeSmoothstep(0.10f, 0.70f, u_inProgress);
 
-    float outDriftX = u_outProgress * 0.54f;
+        float outLowF  = 1.0f - SafeSmoothstep(0.28f, 0.90f, u_outProgress);
+        float outMidF  = 1.0f - SafeSmoothstep(0.34f, 0.95f, u_outProgress);
+        float outMainF = 1.0f - SafeSmoothstep(0.38f, 1.00f, u_outProgress);
+
+        inLowW  = StreamInWeight(localWinIn, 0.00f, 0.50f) * inLowF;
+        inMidW  = StreamInWeight(localWinIn, 0.22f, 0.76f) * inMidF;
+        inMainW = StreamInWeight(localWinIn, 0.44f, 0.94f) * inMainF;
+
+        outLowW  = StreamInWeight(outBaseIn, 0.00f, 0.50f) * outLowF;
+        outMidW  = StreamInWeight(outBaseIn, 0.22f, 0.76f) * outMidF;
+        outMainW = StreamInWeight(outBaseIn, 0.44f, 0.94f) * outMainF;
+
+        // Top seam melts continuously left-to-right (outSeamW + inSeamW == 1.0 when settled), zero wallpaper gap.
+        float seamFront = lerp(-0.22f, 1.22f, SafeSmoothstep(0.08f, 0.92f, u_inProgress));
+        float seamBlend = 1.0f - SafeSmoothstep(seamFront - 0.22f, seamFront + 0.22f, x);
+        inSeamW  = StreamInWeight(localWinIn, 0.68f, 1.00f) * seamBlend;
+        outSeamW = StreamInWeight(outBaseIn,  0.68f, 1.00f) * (1.0f - seamBlend);
+
+        // Hold old left anchor briefly while new ribbons enter from the left, then glide right.
+        outDriftX = SafeSmoothstep(0.18f, 1.00f, u_outProgress) * 0.52f;
+
+        inLowEndX  = lerp(0.32f, 1.38f, inLowF);
+        inMidEndX  = lerp(0.32f, 1.38f, inMidF);
+        inMainEndX = lerp(0.32f, 1.38f, inMainF);
+
+        outLowEndX  = lerp(0.55f, 1.38f, StreamInWeight(u_outStartStrength, 0.00f, 0.50f)) + outDriftX * 0.18f;
+        outMidEndX  = lerp(0.55f, 1.38f, StreamInWeight(u_outStartStrength, 0.22f, 0.76f)) + outDriftX * 0.18f;
+        outMainEndX = lerp(0.55f, 1.38f, StreamInWeight(u_outStartStrength, 0.44f, 0.94f)) + outDriftX * 0.18f;
+    } else {
+        inLowW  = StreamInWeight(localIn, 0.00f, 0.50f);
+        inMidW  = StreamInWeight(localIn, 0.22f, 0.76f);
+        inMainW = StreamInWeight(localIn, 0.44f, 0.94f);
+        inSeamW = StreamInWeight(localIn, 0.68f, 1.00f);
+
+        outLowW  = StreamOutWeight(outBaseIn, u_outProgress, 0.00f, 0.50f, 0.24f, 0.96f);
+        outMidW  = StreamOutWeight(outBaseIn, u_outProgress, 0.22f, 0.76f, 0.12f, 0.78f);
+        outMainW = StreamOutWeight(outBaseIn, u_outProgress, 0.44f, 0.94f, 0.00f, 0.58f);
+        outSeamW = StreamOutWeight(outBaseIn, u_outProgress, 0.68f, 1.00f, 0.00f, 0.22f);
+
+        outDriftX = u_outProgress * 0.54f;
+
+        // Global right-end sweep driven by u_inProgress (never clips right-side shallowly dipped windows).
+        inLowEndX  = lerp(0.55f, 1.38f, StreamInWeight(u_inProgress, 0.00f, 0.50f));
+        inMidEndX  = lerp(0.55f, 1.38f, StreamInWeight(u_inProgress, 0.22f, 0.76f));
+        inMainEndX = lerp(0.55f, 1.38f, StreamInWeight(u_inProgress, 0.44f, 0.94f));
+
+        outLowEndX  = lerp(0.55f, 1.38f, StreamInWeight(u_outStartStrength, 0.00f, 0.50f)) + outDriftX * 0.18f;
+        outMidEndX  = lerp(0.55f, 1.38f, StreamInWeight(u_outStartStrength, 0.22f, 0.76f)) + outDriftX * 0.18f;
+        outMainEndX = lerp(0.55f, 1.38f, StreamInWeight(u_outStartStrength, 0.44f, 0.94f)) + outDriftX * 0.18f;
+    }
+
     // Active streams compress tightly inside the local water column (0.96);
     // exit wash-out decouples smoothly from falling surface so leaving pigment never sinks with the wave.
     const float kActiveFollow = 0.96f;
     float outFollow = (u_outUseLiveMask > 0.5f)
         ? kActiveFollow
         : lerp(kActiveFollow, 0.14f, SafeSmoothstep(0.0f, 0.25f, u_outProgress));
-
-    // Global right-end sweep driven by u_inProgress (never clips right-side shallowly dipped windows).
-    float inLowEndX  = lerp(0.55f, 1.38f, StreamInWeight(u_inProgress, 0.00f, 0.50f));
-    float inMidEndX  = lerp(0.55f, 1.38f, StreamInWeight(u_inProgress, 0.22f, 0.76f));
-    float inMainEndX = lerp(0.55f, 1.38f, StreamInWeight(u_inProgress, 0.44f, 0.94f));
-
-    float outLowEndX  = lerp(0.55f, 1.38f, StreamInWeight(u_outStartStrength, 0.00f, 0.50f)) + outDriftX * 0.18f;
-    float outMidEndX  = lerp(0.55f, 1.38f, StreamInWeight(u_outStartStrength, 0.22f, 0.76f)) + outDriftX * 0.18f;
-    float outMainEndX = lerp(0.55f, 1.38f, StreamInWeight(u_outStartStrength, 0.44f, 0.94f)) + outDriftX * 0.18f;
 
     float3 prevMidUpper = lerp(u_prevMid, u_prevWin, 0.52f);
     float3 nextMidUpper = lerp(u_nextMid, u_nextWin, 0.52f);
@@ -388,33 +433,69 @@ float4 PSMain(VSOut i) : SV_Target {
     if (dw > 0.002f) {
         // Use max(localWinIn, tideSample.a) so right-pane wash-out remains visible both when
         // exiting split into single-window/maximized (localWinIn > 0) and when draining to desktop (tideSample.a > 0).
+        bool secIsSwap = (u_secOutUseLiveMask > 0.5f) && (u_secOutProgress < 0.999f) && (u_secOutStartStrength > 0.002f);
         float secWinOutMask = max(localWinIn, tideSample.a);
         float secLocalIn = min(u_secInProgress, localWinIn);
         float secOutBaseIn = min(u_secOutStartStrength, secWinOutMask);
+        float secSweepStart = min(0.95f, splitX + 0.28f);
 
-        secInLowW  = StreamInWeight(secLocalIn, 0.00f, 0.50f) * dw;
-        secInMidW  = StreamInWeight(secLocalIn, 0.22f, 0.76f) * dw;
-        secInMainW = StreamInWeight(secLocalIn, 0.44f, 0.94f) * dw;
-        secInSeamW = StreamInWeight(secLocalIn, 0.68f, 1.00f) * dw;
+        if (secIsSwap) {
+            float sInLowF  = SafeSmoothstep(0.00f, 0.56f, u_secInProgress);
+            float sInMidF  = SafeSmoothstep(0.06f, 0.64f, u_secInProgress);
+            float sInMainF = SafeSmoothstep(0.10f, 0.70f, u_secInProgress);
 
-        secOutLowW  = StreamOutWeight(secOutBaseIn, u_secOutProgress, 0.00f, 0.50f, 0.24f, 0.96f) * dw;
-        secOutMidW  = StreamOutWeight(secOutBaseIn, u_secOutProgress, 0.22f, 0.76f, 0.12f, 0.78f) * dw;
-        secOutMainW = StreamOutWeight(secOutBaseIn, u_secOutProgress, 0.44f, 0.94f, 0.00f, 0.58f) * dw;
-        secOutSeamW = StreamOutWeight(secOutBaseIn, u_secOutProgress, 0.68f, 1.00f, 0.00f, 0.22f) * dw;
+            float sOutLowF  = 1.0f - SafeSmoothstep(0.28f, 0.90f, u_secOutProgress);
+            float sOutMidF  = 1.0f - SafeSmoothstep(0.34f, 0.95f, u_secOutProgress);
+            float sOutMainF = 1.0f - SafeSmoothstep(0.38f, 1.00f, u_secOutProgress);
 
-        secOutDriftX = u_secOutProgress * 0.54f;
+            secInLowW  = StreamInWeight(localWinIn, 0.00f, 0.50f) * sInLowF * dw;
+            secInMidW  = StreamInWeight(localWinIn, 0.22f, 0.76f) * sInMidF * dw;
+            secInMainW = StreamInWeight(localWinIn, 0.44f, 0.94f) * sInMainF * dw;
+
+            secOutLowW  = StreamInWeight(secOutBaseIn, 0.00f, 0.50f) * sOutLowF * dw;
+            secOutMidW  = StreamInWeight(secOutBaseIn, 0.22f, 0.76f) * sOutMidF * dw;
+            secOutMainW = StreamInWeight(secOutBaseIn, 0.44f, 0.94f) * sOutMainF * dw;
+
+            float secSeamFront = lerp(splitX - 0.18f, 1.22f, SafeSmoothstep(0.08f, 0.92f, u_secInProgress));
+            float secSeamBlend = 1.0f - SafeSmoothstep(secSeamFront - 0.18f, secSeamFront + 0.18f, x);
+            secInSeamW  = StreamInWeight(localWinIn, 0.68f, 1.00f) * secSeamBlend * dw;
+            secOutSeamW = StreamInWeight(secOutBaseIn, 0.68f, 1.00f) * (1.0f - secSeamBlend) * dw;
+
+            secOutDriftX = SafeSmoothstep(0.18f, 1.00f, u_secOutProgress) * 0.52f;
+
+            float secSwapStart = min(0.92f, splitX + 0.22f);
+            secInLowEndX  = lerp(secSwapStart, 1.38f, sInLowF);
+            secInMidEndX  = lerp(secSwapStart, 1.38f, sInMidF);
+            secInMainEndX = lerp(secSwapStart, 1.38f, sInMainF);
+
+            secOutLowEndX  = lerp(secSweepStart, 1.38f, StreamInWeight(u_secOutStartStrength, 0.00f, 0.50f)) + secOutDriftX * 0.18f;
+            secOutMidEndX  = lerp(secSweepStart, 1.38f, StreamInWeight(u_secOutStartStrength, 0.22f, 0.76f)) + secOutDriftX * 0.18f;
+            secOutMainEndX = lerp(secSweepStart, 1.38f, StreamInWeight(u_secOutStartStrength, 0.44f, 0.94f)) + secOutDriftX * 0.18f;
+        } else {
+            secInLowW  = StreamInWeight(secLocalIn, 0.00f, 0.50f) * dw;
+            secInMidW  = StreamInWeight(secLocalIn, 0.22f, 0.76f) * dw;
+            secInMainW = StreamInWeight(secLocalIn, 0.44f, 0.94f) * dw;
+            secInSeamW = StreamInWeight(secLocalIn, 0.68f, 1.00f) * dw;
+
+            secOutLowW  = StreamOutWeight(secOutBaseIn, u_secOutProgress, 0.00f, 0.50f, 0.24f, 0.96f) * dw;
+            secOutMidW  = StreamOutWeight(secOutBaseIn, u_secOutProgress, 0.22f, 0.76f, 0.12f, 0.78f) * dw;
+            secOutMainW = StreamOutWeight(secOutBaseIn, u_secOutProgress, 0.44f, 0.94f, 0.00f, 0.58f) * dw;
+            secOutSeamW = StreamOutWeight(secOutBaseIn, u_secOutProgress, 0.68f, 1.00f, 0.00f, 0.22f) * dw;
+
+            secOutDriftX = u_secOutProgress * 0.54f;
+
+            secInLowEndX  = lerp(secSweepStart, 1.38f, StreamInWeight(u_secInProgress, 0.00f, 0.50f));
+            secInMidEndX  = lerp(secSweepStart, 1.38f, StreamInWeight(u_secInProgress, 0.22f, 0.76f));
+            secInMainEndX = lerp(secSweepStart, 1.38f, StreamInWeight(u_secInProgress, 0.44f, 0.94f));
+
+            secOutLowEndX  = lerp(secSweepStart, 1.38f, StreamInWeight(u_secOutStartStrength, 0.00f, 0.50f)) + secOutDriftX * 0.18f;
+            secOutMidEndX  = lerp(secSweepStart, 1.38f, StreamInWeight(u_secOutStartStrength, 0.22f, 0.76f)) + secOutDriftX * 0.18f;
+            secOutMainEndX = lerp(secSweepStart, 1.38f, StreamInWeight(u_secOutStartStrength, 0.44f, 0.94f)) + secOutDriftX * 0.18f;
+        }
+
         secOutFollow = (u_secOutUseLiveMask > 0.5f)
             ? kActiveFollow
             : lerp(kActiveFollow, 0.14f, SafeSmoothstep(0.0f, 0.25f, u_secOutProgress));
-
-        float secSweepStart = min(0.95f, splitX + 0.28f);
-        secInLowEndX  = lerp(secSweepStart, 1.38f, StreamInWeight(u_secInProgress, 0.00f, 0.50f));
-        secInMidEndX  = lerp(secSweepStart, 1.38f, StreamInWeight(u_secInProgress, 0.22f, 0.76f));
-        secInMainEndX = lerp(secSweepStart, 1.38f, StreamInWeight(u_secInProgress, 0.44f, 0.94f));
-
-        secOutLowEndX  = lerp(secSweepStart, 1.38f, StreamInWeight(u_secOutStartStrength, 0.00f, 0.50f)) + secOutDriftX * 0.18f;
-        secOutMidEndX  = lerp(secSweepStart, 1.38f, StreamInWeight(u_secOutStartStrength, 0.22f, 0.76f)) + secOutDriftX * 0.18f;
-        secOutMainEndX = lerp(secSweepStart, 1.38f, StreamInWeight(u_secOutStartStrength, 0.44f, 0.94f)) + secOutDriftX * 0.18f;
     }
 
     // Layer 0: Wallpaper bottom bed + bottom micro-river internal shimmer
