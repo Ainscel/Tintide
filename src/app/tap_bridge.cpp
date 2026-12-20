@@ -301,36 +301,7 @@ std::filesystem::path TapBridge::GetTapLogPath() {
 }
 
 bool TapBridge::QueryPrimaryTaskbar(TaskbarMetrics& outMetrics) {
-    HWND shellTrayWnd = ::FindWindowW(L"Shell_TrayWnd", nullptr);
-    if (shellTrayWnd == nullptr) {
-        return false;
-    }
-
-    DWORD explorerPid = 0;
-    ::GetWindowThreadProcessId(shellTrayWnd, &explorerPid);
-    if (explorerPid == 0) {
-        return false;
-    }
-
-    RECT rect{};
-    if (!::GetWindowRect(shellTrayWnd, &rect)) {
-        return false;
-    }
-
-    const UINT dpi = ::GetDpiForWindow(shellTrayWnd);
-    const std::uint32_t safeDpi = (dpi > 0) ? dpi : 96u;
-    const std::uint32_t widthPx = static_cast<std::uint32_t>(std::max<LONG>(1, rect.right - rect.left));
-    const std::uint32_t heightPx = static_cast<std::uint32_t>(std::max<LONG>(1, rect.bottom - rect.top));
-    const float scale = static_cast<float>(safeDpi) / 96.0f;
-
-    outMetrics.hwnd = shellTrayWnd;
-    outMetrics.explorerPid = explorerPid;
-    outMetrics.widthPx = widthPx;
-    outMetrics.heightPx = heightPx;
-    outMetrics.dpi = safeDpi;
-    outMetrics.logicalWidth = static_cast<float>(widthPx) / scale;
-    outMetrics.logicalHeight = static_cast<float>(heightPx) / scale;
-    return true;
+    return TaskbarTracker::QueryPrimaryTaskbar(outMetrics);
 }
 
 bool TapBridge::CheckAllApplicationPackagesRxAcl(const std::filesystem::path& path) {

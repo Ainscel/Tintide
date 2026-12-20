@@ -2,8 +2,12 @@
 #include "app/tap_bridge.hpp"
 #include "core/logger.hpp"
 #include "core/raii.hpp"
+#include "core/snapshot_channel.hpp"
 #include "render/d3d_renderer.hpp"
 #include "render/shader_watcher.hpp"
+#include "sensors/taskbar_tracker.hpp"
+#include "sensors/theme_sensor.hpp"
+#include "sensors/window_sensor.hpp"
 #include "sim/pigment_sim.hpp"
 #include "sim/tide_sim.hpp"
 
@@ -22,7 +26,12 @@ namespace {
 
 constexpr wchar_t kHostWindowClass[] = L"TintideHostMessageWindow";
 constexpr wchar_t kSingleInstanceMutex[] = L"Local\\Tintide_SingleInstance_Mutex";
-constexpr wchar_t kPersonalizeRegSubKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+
+constexpr UINT kMsgThemeChanged = WM_APP + 1;
+constexpr UINT_PTR kTimerRemount = 1;
+constexpr UINT_PTR kTimerSensorCoalesce = 2;
+constexpr UINT_PTR kTimerVelocityDecay = 3;
+constexpr int kMaxRemountAttempts = 25;
 
 std::atomic<DWORD> gMainThreadId{0};
 
@@ -75,100 +84,73 @@ std::filesystem::path ResolveRiverShaderPath(const std::filesystem::path& exeDir
     return exeDir / L"shaders" / L"river.hlsl";
 }
 
-bool QuerySystemUsesLightTheme() {
-    tintide::UniqueRegKey key;
-    const LONG openRes = ::RegOpenKeyExW(
-        HKEY_CURRENT_USER,
-        kPersonalizeRegSubKey,
-        0,
-        KEY_READ,
-        key.Put()
-    );
-    if (openRes != ERROR_SUCCESS || !key) {
-        tintide::LogWarn(
-            "Main",
-            "RegOpenKeyExW(Personalize) failed: " +
-                tintide::Logger::FormatWin32Error(static_cast<unsigned long>(openRes)) +
-                "; defaulting to dark taskbar (white text)."
-        );
-        return false;
-    }
-
-    DWORD value = 0;
-    DWORD valueType = 0;
-    DWORD valueSize = sizeof(value);
-    const LONG queryRes = ::RegQueryValueExW(
-        key.Get(),
-        L"SystemUsesLightTheme",
-        nullptr,
-        &valueType,
-        reinterpret_cast<LPBYTE>(&value),
-        &valueSize
-    );
-    if (queryRes != ERROR_SUCCESS || valueType != REG_DWORD) {
-        tintide::LogWarn(
-            "Main",
-            "RegQueryValueExW(SystemUsesLightTheme) failed: " +
-                tintide::Logger::FormatWin32Error(static_cast<unsigned long>(queryRes)) +
-                "; defaulting to dark taskbar (white text)."
-        );
-        return false;
-    }
-    return value != 0;
-}
-
-tintide::DesktopSnapshot BuildPreviewSnapshot(
-    const tintide::AppConfig& config,
-    const tintide::TaskbarMetrics& metrics,
-    bool autoLightTheme
-) {
-    tintide::DesktopSnapshot snap{};
-    snap.taskbarWidthPx = metrics.widthPx;
-    snap.taskbarHeightPx = metrics.heightPx;
-    snap.colorPreset = config.colorPreset;
-    snap.isSuppressed = false;
-    snap.mouseX = 0.5f;
-    snap.mouseEnergy = 0.0f;
-
-    if (config.preview.themeMode == "light") {
-        snap.systemUsesLightTheme = true;
-    } else if (config.preview.themeMode == "dark") {
-        snap.systemUsesLightTheme = false;
-    } else {
-        snap.systemUsesLightTheme = autoLightTheme;
-    }
-
-    if (config.preview.mode == "max") {
-        snap.hasMaximizedWindow = true;
-    } else if (config.preview.mode == "dip") {
-        snap.hasMaximizedWindow = false;
-        tintide::DippedWindow dip{};
-        dip.left = config.preview.dipLeft;
-        dip.right = config.preview.dipRight;
-        dip.penetrationPx = config.preview.dipDepthPx;
-        dip.taskbarHeightPx = metrics.logicalHeight > 1.0f ? metrics.logicalHeight : 48.0f;
-        dip.vxNormalized = 0.0f;
-        dip.vyPixels = 0.0f;
-        snap.dippedWindows.push_back(dip);
-    } else {
-        // "desktop"
-        snap.hasMaximizedWindow = false;
-    }
-
-    return snap;
-}
-
 struct HostContext {
     std::filesystem::path exeDir;
     UINT taskbarCreatedMsg = 0;
+
+    // UI-thread-owned sensors & state
+    tintide::TaskbarTracker taskbarTracker;
+    tintide::sensors::ThemeSensor themeSensor;
+    tintide::sensors::WindowSensor windowSensor;
+    tintide::sensors::DesktopClassification latestClassification{};
+    int remountAttemptsRemaining = 0;
+
+    // Thread-safe UI -> Render snapshot bridge (zero contention with GPU Present/DwmFlush)
+    tintide::SnapshotChannel snapshotChannel;
+
+    // Render / mount lifecycle state (locked only for GPU draw & rare remount/resize)
     std::mutex renderMutex;
-    tintide::TaskbarMetrics metrics{};
     tintide::RenderFrame lastFrame{};
     tintide::AppConfig lastConfig{};
     tintide::render::D3DRenderer renderer;
     tintide::TapBridge bridge;
-    std::atomic<bool> remountRequested{false};
 };
+
+void PublishCurrentSnapshot(HostContext& ctx) {
+    const tintide::TaskbarMetrics& m = ctx.taskbarTracker.CurrentMetrics();
+    tintide::DesktopSnapshot snap{};
+    snap.hasMaximizedWindow = ctx.latestClassification.hasMaximizedWindow;
+    snap.isSuppressed = ctx.latestClassification.isSuppressed;
+    snap.systemUsesLightTheme = ctx.themeSensor.IsLightTheme();
+    snap.taskbarWidthPx = m.widthPx;
+    snap.taskbarHeightPx = m.heightPx;
+    snap.dippedWindows = ctx.latestClassification.dippedWindows;
+    snap.mouseX = 0.5f;
+    snap.mouseEnergy = 0.0f;
+    ctx.snapshotChannel.PublishSnapshot(std::move(snap));
+}
+
+void ScheduleNonBlockingRemount(HWND hwnd, HostContext& ctx, UINT initialDelayMs) {
+    ctx.remountAttemptsRemaining = kMaxRemountAttempts;
+    ::SetTimer(hwnd, kTimerRemount, initialDelayMs, nullptr);
+}
+
+void HandleTaskbarGeometryRefresh(HWND hwnd, HostContext& ctx, const char* reason) {
+    bool sizeOrDpiChanged = false;
+    bool explorerChanged = false;
+    if (!ctx.taskbarTracker.Refresh(sizeOrDpiChanged, explorerChanged)) {
+        return;
+    }
+
+    const tintide::TaskbarMetrics& metrics = ctx.taskbarTracker.CurrentMetrics();
+    if (explorerChanged) {
+        tintide::LogInfo(
+            "Main",
+            std::string("Explorer/Shell_TrayWnd changed during ") + reason + " — scheduling non-blocking re-mount."
+        );
+        ScheduleNonBlockingRemount(hwnd, ctx, 200);
+        return;
+    }
+
+    if (sizeOrDpiChanged) {
+        tintide::LogInfo(
+            "Main",
+            std::string("Taskbar size/DPI changed (") + reason + ") — notifying render thread to resize surface."
+        );
+        ctx.snapshotChannel.PublishSurfaceSpec(tintide::TaskbarTracker::ToSurfaceSpec(metrics));
+    }
+    ctx.windowSensor.UpdateTaskbarMetrics(metrics);
+}
 
 LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* ctx = reinterpret_cast<HostContext*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -177,46 +159,88 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
         return TRUE;
     }
-    if (ctx != nullptr && ctx->taskbarCreatedMsg != 0 && msg == ctx->taskbarCreatedMsg) {
-        tintide::LogInfo("Main", "Received TaskbarCreated broadcast (explorer.exe restarted) — scheduling re-mount.");
-        ctx->remountRequested.store(true);
-        ::SetTimer(hwnd, 1, 600, nullptr);
+
+    if (ctx == nullptr) {
+        return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    if (ctx->taskbarCreatedMsg != 0 && msg == ctx->taskbarCreatedMsg) {
+        tintide::LogInfo("Main", "Received TaskbarCreated broadcast (explorer.exe restarted) — scheduling non-blocking re-mount.");
+        ScheduleNonBlockingRemount(hwnd, *ctx, 600);
         return 0;
     }
-    if (ctx != nullptr && msg == WM_TIMER && wParam == 1) {
-        ::KillTimer(hwnd, 1);
-        if (ctx->remountRequested.exchange(false)) {
-            tintide::TaskbarMetrics metrics{};
-            bool found = false;
-            for (int attempt = 0; attempt < 25; ++attempt) {
-                if (tintide::TapBridge::QueryPrimaryTaskbar(metrics)) {
-                    found = true;
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(150));
-            }
-            if (!found) {
-                tintide::LogError("Main", "TaskbarCreated re-mount failed: Shell_TrayWnd not found.");
-                return 0;
-            }
-            std::lock_guard<std::mutex> lock(ctx->renderMutex);
-            ctx->metrics = metrics;
-            ctx->bridge.Detach();
-            if (ctx->renderer.RecreateSurface(
-                    metrics.widthPx,
-                    metrics.heightPx,
-                    metrics.logicalWidth,
-                    metrics.logicalHeight)) {
-                ctx->renderer.RenderRiver(ctx->lastFrame, ctx->lastConfig);
-                if (ctx->bridge.Mount(ctx->exeDir, ctx->renderer.SharedSurfaceHandle(), metrics)) {
-                    tintide::LogInfo("Main", "TaskbarCreated automatic re-mount SUCCEEDED.");
-                } else {
-                    tintide::LogError("Main", "TaskbarCreated automatic re-mount failed during TapBridge::Mount.");
-                }
-            }
+
+    if (msg == kMsgThemeChanged) {
+        PublishCurrentSnapshot(*ctx);
+        return 0;
+    }
+
+    if (msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED) {
+        HandleTaskbarGeometryRefresh(hwnd, *ctx, msg == WM_DISPLAYCHANGE ? "WM_DISPLAYCHANGE" : "WM_DPICHANGED");
+        return 0;
+    }
+
+    if (msg == WM_SETTINGCHANGE) {
+        if (ctx->themeSensor.RefreshNow()) {
+            PublishCurrentSnapshot(*ctx);
+        }
+        if (wParam == SPI_SETWORKAREA) {
+            HandleTaskbarGeometryRefresh(hwnd, *ctx, "SPI_SETWORKAREA");
         }
         return 0;
     }
+
+    if (msg == WM_TIMER) {
+        if (wParam == kTimerSensorCoalesce || wParam == kTimerVelocityDecay) {
+            ctx->windowSensor.HandleTimer(wParam);
+            return 0;
+        }
+        if (wParam == kTimerRemount) {
+            ::KillTimer(hwnd, kTimerRemount);
+            if (ctx->remountAttemptsRemaining <= 0) {
+                return 0;
+            }
+
+            bool sizeOrDpiChanged = false;
+            bool explorerChanged = false;
+            if (!ctx->taskbarTracker.Refresh(sizeOrDpiChanged, explorerChanged)) {
+                --ctx->remountAttemptsRemaining;
+                if (ctx->remountAttemptsRemaining > 0) {
+                    ::SetTimer(hwnd, kTimerRemount, 150, nullptr);
+                } else {
+                    tintide::LogError("Main", "TaskbarCreated re-mount timed out: Shell_TrayWnd not found.");
+                }
+                return 0;
+            }
+
+            ctx->remountAttemptsRemaining = 0;
+            const tintide::TaskbarMetrics& metrics = ctx->taskbarTracker.CurrentMetrics();
+            ctx->snapshotChannel.PublishSurfaceSpec(tintide::TaskbarTracker::ToSurfaceSpec(metrics));
+
+            bool mounted = false;
+            {
+                std::lock_guard<std::mutex> lock(ctx->renderMutex);
+                ctx->bridge.Detach();
+                if (ctx->renderer.RecreateSurface(
+                        metrics.widthPx,
+                        metrics.heightPx,
+                        metrics.logicalWidth,
+                        metrics.logicalHeight)) {
+                    ctx->renderer.RenderRiver(ctx->lastFrame, ctx->lastConfig);
+                    mounted = ctx->bridge.Mount(ctx->exeDir, ctx->renderer.SharedSurfaceHandle(), metrics);
+                }
+            }
+
+            if (mounted) {
+                tintide::LogInfo("Main", "TaskbarCreated automatic non-blocking re-mount SUCCEEDED.");
+            } else {
+                tintide::LogError("Main", "TaskbarCreated automatic re-mount failed during surface recreate or TapBridge::Mount.");
+            }
+            ctx->windowSensor.UpdateTaskbarMetrics(metrics);
+            return 0;
+        }
+    }
+
     return ::DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
@@ -238,7 +262,7 @@ int wmain(int argc, wchar_t* argv[]) {
     tintide::LogInfo("Main", "================================================================");
     tintide::LogInfo(
         "Main",
-        probeOnly ? "Tintide started in --probe (Step 0A) mode." : "Tintide started in Step 1B live pigment river mode."
+        probeOnly ? "Tintide started in --probe (Step 0A) mode." : "Tintide started in Step 1C live Win11 desktop sensing mode."
     );
     tintide::LogInfo("Main", "Executable dir: " + tintide::Logger::WideToUtf8(exeDir.wstring()));
     tintide::LogInfo("Main", "Host log file : " + tintide::Logger::WideToUtf8(tintide::Logger::Instance().LogFilePath().wstring()));
@@ -273,36 +297,30 @@ int wmain(int argc, wchar_t* argv[]) {
     gMainThreadId.store(::GetCurrentThreadId());
     ::SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
 
-    tintide::TaskbarMetrics metrics{};
-    if (!tintide::TapBridge::QueryPrimaryTaskbar(metrics)) {
+    HostContext ctx{};
+    ctx.exeDir = exeDir;
+    ctx.taskbarCreatedMsg = ::RegisterWindowMessageW(L"TaskbarCreated");
+
+    if (!ctx.taskbarTracker.Initialize()) {
         tintide::LogError("Main", "Primary taskbar (Shell_TrayWnd) not found.");
         tintide::Logger::Instance().Shutdown();
         return 1;
     }
+    const tintide::TaskbarMetrics initialMetrics = ctx.taskbarTracker.CurrentMetrics();
+    ctx.snapshotChannel.PublishSurfaceSpec(tintide::TaskbarTracker::ToSurfaceSpec(initialMetrics));
 
     const std::filesystem::path shaderPath = ResolveRiverShaderPath(exeDir);
     const std::filesystem::path configPath = exeDir / L"config.json";
     tintide::LogInfo("Main", "River shader  : " + tintide::Logger::WideToUtf8(shaderPath.wstring()));
     tintide::LogInfo("Main", "Config file   : " + tintide::Logger::WideToUtf8(configPath.wstring()));
 
-    const bool initialSystemLightTheme = QuerySystemUsesLightTheme();
-    tintide::LogInfo(
-        "Main",
-        std::string("SystemUsesLightTheme = ") +
-            (initialSystemLightTheme ? "1 (Light taskbar / dark text)" : "0 (Dark taskbar / white text)")
-    );
-
     tintide::ConfigStore configStore;
     configStore.Initialize(configPath);
     const tintide::AppConfig initialConfig = configStore.CurrentConfig();
-
-    HostContext ctx{};
-    ctx.exeDir = exeDir;
-    ctx.metrics = metrics;
     ctx.lastConfig = initialConfig;
-    ctx.taskbarCreatedMsg = ::RegisterWindowMessageW(L"TaskbarCreated");
 
-    // Register a hidden top-level window (NOT HWND_MESSAGE) so it receives TaskbarCreated broadcasts.
+    // Register a hidden top-level window (NOT HWND_MESSAGE) so it receives TaskbarCreated,
+    // WM_DISPLAYCHANGE, WM_SETTINGCHANGE, and sensor timers/posts.
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = HostWndProc;
@@ -331,13 +349,31 @@ int wmain(int argc, wchar_t* argv[]) {
         return 1;
     }
 
+    // Start live Win11 sensors on UI main thread before mounting so initial frame matches real desktop.
+    ctx.themeSensor.Start(hostHwnd, kMsgThemeChanged);
+    ctx.windowSensor.Start(
+        hostHwnd,
+        kTimerSensorCoalesce,
+        kTimerVelocityDecay,
+        initialMetrics,
+        [&ctx](const tintide::sensors::DesktopClassification& classification) {
+            ctx.latestClassification = classification;
+            PublishCurrentSnapshot(ctx);
+        },
+        [hostHwnd, &ctx]() {
+            HandleTaskbarGeometryRefresh(hostHwnd, ctx, "Shell_TrayWnd LOCATIONCHANGE");
+        }
+    );
+
     if (!ctx.renderer.Initialize(
-            metrics.widthPx,
-            metrics.heightPx,
-            metrics.logicalWidth,
-            metrics.logicalHeight,
+            initialMetrics.widthPx,
+            initialMetrics.heightPx,
+            initialMetrics.logicalWidth,
+            initialMetrics.logicalHeight,
             shaderPath)) {
         tintide::LogError("Main", "D3DRenderer::Initialize failed; aborting mount.");
+        ctx.windowSensor.Stop();
+        ctx.themeSensor.Stop();
         ::DestroyWindow(hostHwnd);
         ::UnregisterClassW(kHostWindowClass, wc.hInstance);
         configStore.Stop();
@@ -345,22 +381,29 @@ int wmain(int argc, wchar_t* argv[]) {
         return 1;
     }
 
-    // Seed initial simulation frame before mounting so first composed frame is clean.
+    // Seed initial simulation frame from live desktop snapshot before mounting.
     tintide::sim::TideSim tideSim;
     tintide::sim::PigmentSim pigmentSim;
     pigmentSim.Reset(initialConfig.colorPreset);
 
-    tintide::RenderFrame initialFrame{};
+    tintide::DesktopSnapshot initialSnapshot = ctx.snapshotChannel.CurrentSnapshot();
+    initialSnapshot.colorPreset = initialConfig.colorPreset;
     {
-        const tintide::DesktopSnapshot initSnap = BuildPreviewSnapshot(initialConfig, metrics, initialSystemLightTheme);
-        tideSim.Step(1.0f / 60.0f, initSnap, initialConfig, initialFrame);
+        tintide::RenderFrame initialFrame{};
+        tideSim.Step(1.0f / 60.0f, initialSnapshot, initialConfig, initialFrame);
         pigmentSim.Step(1.0f / 60.0f, initialConfig, initialFrame);
         ctx.lastFrame = initialFrame;
-        ctx.renderer.RenderRiver(initialFrame, initialConfig);
+        if (initialSnapshot.isSuppressed) {
+            ctx.renderer.RenderClearTransparent();
+        } else {
+            ctx.renderer.RenderRiver(initialFrame, initialConfig);
+        }
     }
 
-    if (!ctx.bridge.Mount(exeDir, ctx.renderer.SharedSurfaceHandle(), metrics)) {
+    if (!ctx.bridge.Mount(exeDir, ctx.renderer.SharedSurfaceHandle(), initialMetrics)) {
         tintide::LogError("Main", "TapBridge::Mount failed; see logs above.");
+        ctx.windowSensor.Stop();
+        ctx.themeSensor.Stop();
         ::DestroyWindow(hostHwnd);
         ::UnregisterClassW(kHostWindowClass, wc.hInstance);
         configStore.Stop();
@@ -376,26 +419,33 @@ int wmain(int argc, wchar_t* argv[]) {
         }
     );
 
-    std::cout << "[Tintide Step 1B - Pigment River & 0.1s Hot-Reload Active]\n";
-    std::cout << "  Taskbar  : " << metrics.widthPx << "x" << metrics.heightPx
-              << " px (" << metrics.logicalWidth << "x" << metrics.logicalHeight << " logical @ "
-              << (metrics.dpi * 100u / 96u) << "% DPI)\n";
+    std::cout << "[Tintide Step 1C - Live Win11 Desktop Sensing Active]\n";
+    std::cout << "  Taskbar  : " << initialMetrics.widthPx << "x" << initialMetrics.heightPx
+              << " px (" << initialMetrics.logicalWidth << "x" << initialMetrics.logicalHeight << " logical @ "
+              << (initialMetrics.dpi * 100u / 96u) << "% DPI)\n";
+    std::cout << "  Theme    : " << (ctx.themeSensor.IsLightTheme() ? "Light taskbar (dark text)" : "Dark taskbar (white text)") << " (live registry watch)\n";
     std::cout << "  Shader   : " << tintide::Logger::WideToUtf8(shaderPath.wstring()) << " (hot-reload ~0.1s)\n";
     std::cout << "  Config   : " << tintide::Logger::WideToUtf8(configPath.wstring()) << " (hot-reload ~0.1s)\n";
     std::cout << "  Host Log : " << tintide::Logger::WideToUtf8(tintide::Logger::Instance().LogFilePath().wstring()) << "\n";
     std::cout << "  TAP  Log : " << tintide::Logger::WideToUtf8(tintide::TapBridge::GetTapLogPath().wstring()) << "\n";
-    std::cout << "  Preview  : Edit config.json -> preview.mode (desktop | max | dip),\n";
-    std::cout << "             colorPreset (white | warm | dark | mint), preview.themeMode (auto | dark | light).\n";
     std::cout << "  Exit     : Press Ctrl+C to exit cleanly and restore the native Windows 11 taskbar.\n";
 
-    // Dedicated render thread paced by DwmFlush() — UI message pump never blocks.
-    std::jthread renderThread([&ctx, &configStore, &tideSim, &pigmentSim, initialConfig, initialSystemLightTheme](
+    // Dedicated render thread paced by DwmFlush() — UI/sensor message pump never blocks.
+    std::jthread renderThread([&ctx, &configStore, &tideSim, &pigmentSim, initialConfig, initialSnapshot](
                                   std::stop_token stopToken) {
         tintide::AppConfig activeConfig = initialConfig;
         std::uint64_t seenConfigGen = 0;
         configStore.PollLatest(seenConfigGen, activeConfig);
 
-        bool autoLightTheme = initialSystemLightTheme;
+        tintide::DesktopSnapshot activeSnapshot = initialSnapshot;
+        std::uint64_t seenSnapshotGen = 0;
+        ctx.snapshotChannel.PollSnapshot(seenSnapshotGen, activeSnapshot);
+
+        tintide::SurfaceSpec activeSurface{};
+        std::uint64_t seenSurfaceGen = 0;
+        ctx.snapshotChannel.PollSurfaceSpec(seenSurfaceGen, activeSurface);
+
+        bool wasSuppressed = activeSnapshot.isSuppressed;
         auto lastFrameTime = std::chrono::steady_clock::now();
 
         while (!stopToken.stop_requested()) {
@@ -404,29 +454,47 @@ int wmain(int argc, wchar_t* argv[]) {
             lastFrameTime = now;
 
             if (configStore.PollLatest(seenConfigGen, activeConfig)) {
-                if (activeConfig.preview.themeMode == "auto") {
-                    autoLightTheme = QuerySystemUsesLightTheme();
-                }
                 pigmentSim.SetTargetPreset(activeConfig.colorPreset);
             }
 
-            tintide::TaskbarMetrics currentMetrics{};
-            {
+            ctx.snapshotChannel.PollSnapshot(seenSnapshotGen, activeSnapshot);
+            activeSnapshot.colorPreset = activeConfig.colorPreset;
+
+            if (ctx.snapshotChannel.PollSurfaceSpec(seenSurfaceGen, activeSurface)) {
                 std::lock_guard<std::mutex> lock(ctx.renderMutex);
-                currentMetrics = ctx.metrics;
+                if (ctx.renderer.IsReady() &&
+                    (ctx.renderer.Width() != activeSurface.widthPx ||
+                     ctx.renderer.Height() != activeSurface.heightPx)) {
+                    ctx.renderer.Resize(
+                        activeSurface.widthPx,
+                        activeSurface.heightPx,
+                        activeSurface.logicalWidth,
+                        activeSurface.logicalHeight
+                    );
+                }
             }
 
-            const tintide::DesktopSnapshot snap = BuildPreviewSnapshot(activeConfig, currentMetrics, autoLightTheme);
-            tintide::RenderFrame frame{};
-            tideSim.Step(dt, snap, activeConfig, frame);
-            pigmentSim.Step(dt, activeConfig, frame);
+            if (activeSnapshot.isSuppressed) {
+                if (!wasSuppressed) {
+                    std::lock_guard<std::mutex> lock(ctx.renderMutex);
+                    if (ctx.renderer.IsReady()) {
+                        ctx.renderer.RenderClearTransparent();
+                    }
+                    wasSuppressed = true;
+                }
+            } else {
+                wasSuppressed = false;
+                tintide::RenderFrame frame{};
+                tideSim.Step(dt, activeSnapshot, activeConfig, frame);
+                pigmentSim.Step(dt, activeConfig, frame);
 
-            {
-                std::lock_guard<std::mutex> lock(ctx.renderMutex);
-                ctx.lastFrame = frame;
-                ctx.lastConfig = activeConfig;
-                if (ctx.renderer.IsReady()) {
-                    ctx.renderer.RenderRiver(frame, activeConfig);
+                {
+                    std::lock_guard<std::mutex> lock(ctx.renderMutex);
+                    ctx.lastFrame = frame;
+                    ctx.lastConfig = activeConfig;
+                    if (ctx.renderer.IsReady()) {
+                        ctx.renderer.RenderRiver(frame, activeConfig);
+                    }
                 }
             }
 
@@ -437,14 +505,16 @@ int wmain(int argc, wchar_t* argv[]) {
         }
     });
 
-    // Main UI message pump
+    // Main UI / sensor message pump
     MSG msg{};
     while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
         ::TranslateMessage(&msg);
         ::DispatchMessageW(&msg);
     }
 
-    tintide::LogInfo("Main", "Shutdown requested; stopping watchers, render thread, and detaching TAP.");
+    tintide::LogInfo("Main", "Shutdown requested; stopping sensors, watchers, render thread, and detaching TAP.");
+    ctx.windowSensor.Stop();
+    ctx.themeSensor.Stop();
     shaderWatcher.Stop();
     configStore.Stop();
 
@@ -462,7 +532,7 @@ int wmain(int argc, wchar_t* argv[]) {
     ::DestroyWindow(hostHwnd);
     ::UnregisterClassW(kHostWindowClass, wc.hInstance);
 
-    tintide::LogInfo("Main", "Tintide Step 1B exited cleanly.");
+    tintide::LogInfo("Main", "Tintide Step 1C exited cleanly.");
     tintide::Logger::Instance().Shutdown();
     return 0;
 }

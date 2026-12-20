@@ -363,77 +363,6 @@ float ClampWithWarning(
     return value;
 }
 
-bool ParsePreviewObject(JsonReader& reader, PreviewConfig& preview, std::vector<std::string>& warnings) {
-    if (!reader.Consume('{')) {
-        return false;
-    }
-    reader.SkipWhitespace();
-    if (!reader.AtEnd() && reader.Peek() == '}') {
-        reader.Consume('}');
-        return true;
-    }
-
-    while (true) {
-        std::string key;
-        if (!reader.ParseString(key)) return false;
-        if (!reader.Consume(':')) return false;
-
-        if (key == "mode") {
-            std::string val;
-            if (!reader.ParseString(val)) return false;
-            if (val == "desktop" || val == "max" || val == "dip") {
-                preview.mode = val;
-            } else {
-                warnings.push_back("Unknown preview.mode '" + val + "', using '" + preview.mode + "'.");
-            }
-        } else if (key == "themeMode") {
-            std::string val;
-            if (!reader.ParseString(val)) return false;
-            if (val == "auto" || val == "dark" || val == "light") {
-                preview.themeMode = val;
-            } else {
-                warnings.push_back("Unknown preview.themeMode '" + val + "', using '" + preview.themeMode + "'.");
-            }
-        } else if (key == "dipLeft") {
-            float val = 0.0f;
-            if (!reader.ParseNumber(val)) return false;
-            preview.dipLeft = ClampWithWarning(val, 0.0f, 0.98f, "preview.dipLeft", warnings);
-        } else if (key == "dipRight") {
-            float val = 0.0f;
-            if (!reader.ParseNumber(val)) return false;
-            preview.dipRight = ClampWithWarning(val, 0.02f, 1.0f, "preview.dipRight", warnings);
-        } else if (key == "dipDepthPx") {
-            float val = 0.0f;
-            if (!reader.ParseNumber(val)) return false;
-            preview.dipDepthPx = ClampWithWarning(val, 0.0f, 200.0f, "preview.dipDepthPx", warnings);
-        } else {
-            if (!reader.SkipValue(1)) return false;
-        }
-
-        reader.SkipWhitespace();
-        if (!reader.AtEnd() && reader.Peek() == ',') {
-            reader.Consume(',');
-            continue;
-        }
-        if (!reader.AtEnd() && reader.Peek() == '}') {
-            reader.Consume('}');
-            break;
-        }
-        reader.SetError("Expected ',' or '}' in preview object");
-        return false;
-    }
-
-    if (preview.dipRight < preview.dipLeft + 0.02f) {
-        const float fixedRight = std::min(1.0f, preview.dipLeft + 0.02f);
-        const float fixedLeft = std::max(0.0f, fixedRight - 0.02f);
-        warnings.push_back("preview.dipRight must be greater than preview.dipLeft; adjusted to valid span.");
-        preview.dipLeft = fixedLeft;
-        preview.dipRight = fixedRight;
-    }
-
-    return true;
-}
-
 std::string EscapeJsonString(std::string_view input) {
     std::string out;
     out.reserve(input.size() + 2);
@@ -528,12 +457,8 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
                         "Unknown colorPreset '" + val + "', falling back to '" + result.config.colorPreset + "'."
                     );
                 }
-            } else if (key == "preview") {
-                if (!ParsePreviewObject(reader, result.config.preview, result.warnings)) {
-                    result.error = reader.Error();
-                    return result;
-                }
             } else {
+                // Unknown keys (including legacy Step 1B "preview" objects) are skipped silently.
                 if (!reader.SkipValue(1)) {
                     result.error = reader.Error();
                     return result;
@@ -575,14 +500,7 @@ std::string SerializeConfigJson(const AppConfig& config) {
     oss << "  \"enableShoreline\": " << (config.enableShoreline ? "true" : "false") << ",\n";
     oss << "  \"enableBowWave\": " << (config.enableBowWave ? "true" : "false") << ",\n";
     oss << "  \"enableTrayClamp\": " << (config.enableTrayClamp ? "true" : "false") << ",\n";
-    oss << "  \"colorPreset\": " << EscapeJsonString(config.colorPreset) << ",\n";
-    oss << "  \"preview\": {\n";
-    oss << "    \"mode\": " << EscapeJsonString(config.preview.mode) << ",\n";
-    oss << "    \"themeMode\": " << EscapeJsonString(config.preview.themeMode) << ",\n";
-    oss << "    \"dipLeft\": " << config.preview.dipLeft << ",\n";
-    oss << "    \"dipRight\": " << config.preview.dipRight << ",\n";
-    oss << "    \"dipDepthPx\": " << std::setprecision(1) << config.preview.dipDepthPx << "\n";
-    oss << "  }\n";
+    oss << "  \"colorPreset\": " << EscapeJsonString(config.colorPreset) << "\n";
     oss << "}\n";
     return oss.str();
 }

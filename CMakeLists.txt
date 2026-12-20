@@ -54,6 +54,15 @@ target_link_libraries(tintide_config_codec PUBLIC tintide_core_types)
 tintide_apply_warnings(tintide_config_codec)
 
 # ---------------------------------------------------------------------------
+# 2c. Pure C++20 window classifier & velocity tracker (ZERO Windows headers)
+# ---------------------------------------------------------------------------
+add_library(tintide_window_classifier STATIC
+  src/sensors/window_classifier.cpp
+)
+target_link_libraries(tintide_window_classifier PUBLIC tintide_core_types)
+tintide_apply_warnings(tintide_window_classifier)
+
+# ---------------------------------------------------------------------------
 # 3. Host structured logger & Win32 RAII helpers
 # ---------------------------------------------------------------------------
 add_library(tintide_logger STATIC
@@ -109,11 +118,15 @@ add_executable(Tintide
   src/core/file_watcher.cpp
   src/render/d3d_renderer.cpp
   src/render/shader_watcher.cpp
+  src/sensors/taskbar_tracker.cpp
+  src/sensors/theme_sensor.cpp
+  src/sensors/window_sensor.cpp
   src/app/tintide.manifest
 )
 target_link_libraries(Tintide PRIVATE
   tintide_sim
   tintide_config_codec
+  tintide_window_classifier
   tintide_logger
   advapi32.lib
   d3d11.lib
@@ -164,3 +177,14 @@ target_link_libraries(config_tests PRIVATE tintide_config_codec)
 tintide_apply_warnings(config_tests)
 
 add_test(NAME config_tests COMMAND config_tests)
+
+add_executable(sensor_tests
+  tests/sensor_tests.cpp
+)
+target_link_libraries(sensor_tests PRIVATE
+  tintide_window_classifier
+  tintide_sim
+)
+tintide_apply_warnings(sensor_tests)
+
+add_test(NAME sensor_tests COMMAND sensor_tests)

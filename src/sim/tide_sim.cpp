@@ -213,8 +213,12 @@ TideStats TideSim::Step(
     if (!snapshot.hasMaximizedWindow) {
         for (std::size_t d = 0; d < dipCount; ++d) {
             const PreparedDip& w = dips[d];
-            const float leftSlope = Smoothstep(w.left - 0.045f, w.left + 0.015f, 0.0f);
-            const float rightSlope = 1.0f - Smoothstep(w.right - 0.015f, w.right + 0.045f, 0.0f);
+            const float leftSlope = (w.left <= 0.005f)
+                ? 1.0f
+                : Smoothstep(w.left - 0.045f, w.left + 0.015f, 0.0f);
+            const float rightSlope = (w.right >= 0.995f)
+                ? 1.0f
+                : (1.0f - Smoothstep(w.right - 0.015f, w.right + 0.045f, 0.0f));
             leftInletTarget = std::max(leftInletTarget, w.penTarget * leftSlope * rightSlope);
         }
     }
@@ -236,8 +240,8 @@ TideStats TideSim::Step(
             if (!snapshot.hasMaximizedWindow) {
                 for (std::size_t d = 0; d < dipCount; ++d) {
                     const PreparedDip& w = dips[d];
-                    const float l = Smoothstep(w.left - 0.12f, w.left, x);
-                    const float r = 1.0f - Smoothstep(w.right, w.right + 0.14f, x);
+                    const float l = (w.left <= 0.005f) ? 1.0f : Smoothstep(w.left - 0.12f, w.left, x);
+                    const float r = (w.right >= 0.995f) ? 1.0f : (1.0f - Smoothstep(w.right, w.right + 0.14f, x));
                     dipAnchor = std::max(dipAnchor, l * r);
                 }
             }
@@ -258,13 +262,13 @@ TideStats TideSim::Step(
             }
 
             const float src = static_cast<float>(i) - localAdvect;
-            if (src <= 0.0f) {
+            if (src < 0.0f) {
                 const float inletTarget = (leftInletTarget > 0.5f)
                     ? std::min(leftInletTarget, tideH_[0] + subDt * 0.85f / laziness)
                     : std::max(leftInletTarget, tideH_[0] - subDt * 1.15f / laziness);
                 tideNextH_[i] = tideH_[0] + (inletTarget - tideH_[0]) * std::min(1.0f, std::abs(localAdvect));
                 tideNextV_[i] = tideV_[0] * 0.92f;
-            } else if (src >= static_cast<float>(kTideSampleCount - 1)) {
+            } else if (src > static_cast<float>(kTideSampleCount - 1)) {
                 tideNextH_[i] = tideH_[kTideSampleCount - 1];
                 tideNextV_[i] = tideV_[kTideSampleCount - 1] * 0.92f;
             } else {
@@ -303,9 +307,14 @@ TideStats TideSim::Step(
             } else {
                 for (std::size_t d = 0; d < dipCount; ++d) {
                     const PreparedDip& w = dips[d];
-                    // Soft horizontal skirt (~4% width) so localized water slopes gently beside window edges.
-                    const float leftSlope = Smoothstep(w.left - 0.045f, w.left + 0.015f, x);
-                    const float rightSlope = 1.0f - Smoothstep(w.right - 0.015f, w.right + 0.045f, x);
+                    // Soft horizontal skirt (~4% width) so localized water slopes gently beside window edges,
+                    // while staying flush (1.0) against the screen's physical left/right boundaries.
+                    const float leftSlope = (w.left <= 0.005f)
+                        ? 1.0f
+                        : Smoothstep(w.left - 0.045f, w.left + 0.015f, x);
+                    const float rightSlope = (w.right >= 0.995f)
+                        ? 1.0f
+                        : (1.0f - Smoothstep(w.right - 0.015f, w.right + 0.045f, x));
                     const float footprint = leftSlope * rightSlope;
                     inWindowFootprint = std::max(inWindowFootprint, footprint);
 

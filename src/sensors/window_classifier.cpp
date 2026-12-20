@@ -1,0 +1,308 @@
+#include "sensors/window_classifier.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace tintide::sensors {
+
+namespace {
+
+constexpr std::size_t kMaxClassifiedDips = 16;
+constexpr double kVelocityIdleHoldSec = 0.045;
+constexpr double kVelocityZeroCutoffSec = 0.180;
+constexpr float kVelocityDecayTauSec = 0.045f;
+constexpr float kVelocityEmaTauSec = 0.035f;
+
+constexpr float kSnapMergeGapNorm = 0.015f;
+constexpr float kSnapScreenEdgeTolNorm = 0.015f;
+
+struct NormSpan {
+    float left = 0.0f;
+    float right = 0.0f;
+};
+
+float Clamp01(float v) noexcept {
+    return std::clamp(v, 0.0f, 1.0f);
+}
+
+} // namespace
+
+void WindowVelocityTracker::Clear() noexcept {
+    entries_.clear();
+}
+
+void WindowVelocityTracker::Observe(
+    std::uint64_t id,
+    float leftNorm,
+    float rightNorm,
+    float bottomLogicalPx,
+    double nowSec,
+    float& outVxNormalized,
+    float& outVyLogicalPx
+) {
+    const float centerX = 0.5f * (leftNorm + rightNorm);
+    const auto it = entries_.find(id);
+    if (it == entries_.end()) {
+        entries_.emplace(
+            id,
+            TrackEntry{
+                centerX,
+                bottomLogicalPx,
+                nowSec,
+                nowSec,
+                0.0f,
+                0.0f
+            }
+        );
+        outVxNormalized = 0.0f;
+        outVyLogicalPx = 0.0f;
+        return;
+    }
+
+    TrackEntry& entry = it->second;
+    const double dt = nowSec - entry.lastSampleSec;
+    if (dt <= 1e-4) {
+        outVxNormalized = entry.vxNormalized;
+        outVyLogicalPx = entry.vyLogicalPx;
+        return;
+    }
+
+    const float dx = centerX - entry.centerXNorm;
+    const float dy = bottomLogicalPx - entry.bottomLogicalPx;
+    const bool moved = (std::abs(dx) > 1e-5f) || (std::abs(dy) > 0.05f);
+
+    if (moved) {
+        // Ignore teleports / monitor jumps or long gaps rather than creating huge spikes.
+        if (dt > 0.25 || std::abs(dx) > 0.45f || std::abs(dy) > 400.0f) {
+            entry.vxNormalized = 0.0f;
+            entry.vyLogicalPx = 0.0f;
+        } else {
+            const float fDt = static_cast<float>(dt);
+            const float instVx = std::clamp(dx / fDt, -4.0f, 4.0f);
+            const float instVy = std::clamp(dy / fDt, -2000.0f, 2000.0f);
+            const float alpha = std::clamp(1.0f - std::exp(-fDt / kVelocityEmaTauSec), 0.25f, 0.78f);
+            entry.vxNormalized += (instVx - entry.vxNormalized) * alpha;
+            entry.vyLogicalPx += (instVy - entry.vyLogicalPx) * alpha;
+        }
+        entry.lastMovedSec = nowSec;
+    } else {
+        const double idleSec = nowSec - entry.lastMovedSec;
+        if (idleSec >= kVelocityZeroCutoffSec) {
+            entry.vxNormalized = 0.0f;
+            entry.vyLogicalPx = 0.0f;
+        } else if (idleSec > kVelocityIdleHoldSec) {
+            const float decay = std::exp(-static_cast<float>(dt) / kVelocityDecayTauSec);
+            entry.vxNormalized *= decay;
+            entry.vyLogicalPx *= decay;
+            if (std::abs(entry.vxNormalized) < 0.002f) {
+                entry.vxNormalized = 0.0f;
+            }
+            if (std::abs(entry.vyLogicalPx) < 0.5f) {
+                entry.vyLogicalPx = 0.0f;
+            }
+        }
+    }
+
+    entry.centerXNorm = centerX;
+    entry.bottomLogicalPx = bottomLogicalPx;
+    entry.lastSampleSec = nowSec;
+
+    outVxNormalized = entry.vxNormalized;
+    outVyLogicalPx = entry.vyLogicalPx;
+}
+
+void WindowVelocityTracker::PruneExcept(const std::vector<std::uint64_t>& activeIds) {
+    for (auto it = entries_.begin(); it != entries_.end();) {
+        const bool keep = std::find(activeIds.begin(), activeIds.end(), it->first) != activeIds.end();
+        if (!keep) {
+            it = entries_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+bool WindowVelocityTracker::HasActiveVelocity() const noexcept {
+    for (const auto& [id, entry] : entries_) {
+        (void)id;
+        if (std::abs(entry.vxNormalized) > 0.004f || std::abs(entry.vyLogicalPx) > 1.0f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+DesktopClassification EvaluateDesktopWindows(
+    const std::vector<ObservedWindow>& zOrderedWindows,
+    const TaskbarGeometry& geom,
+    WindowVelocityTracker& velocityTracker,
+    double nowSec,
+    bool userNotificationFullscreen
+) {
+    DesktopClassification result{};
+    result.isSuppressed = userNotificationFullscreen;
+
+    const std::int32_t tbWidth = std::max<std::int32_t>(1, geom.taskbarRect.Width());
+    const std::int32_t tbHeight = std::max<std::int32_t>(1, geom.taskbarRect.Height());
+    const std::int32_t workWidth = std::max<std::int32_t>(1, geom.workAreaRect.Width());
+    const std::int32_t workHeight = std::max<std::int32_t>(1, geom.workAreaRect.Height());
+    const float dpiScale = std::max(0.5f, geom.dpiScale);
+    const float tbLogicalH = static_cast<float>(tbHeight) / dpiScale;
+
+    std::vector<NormSpan> snappedSpans;
+    std::vector<std::uint64_t> activeDipIds;
+
+    for (const ObservedWindow& win : zOrderedWindows) {
+        // Stop at the desktop shell layer (Progman / WorkerW hosting SHELLDLL_DefView).
+        // Anything below this layer is hidden behind Show Desktop (Win+D) or is a wallpaper host.
+        if (win.isDesktopShell) {
+            break;
+        }
+        if (!win.bounds.IsValid()) {
+            continue;
+        }
+
+        // 1. Borderless fullscreen / F11 video covering the entire monitor (including taskbar area)
+        const bool coversEntireMonitor =
+            win.bounds.left <= geom.monitorRect.left + 2 &&
+            win.bounds.top <= geom.monitorRect.top + 2 &&
+            win.bounds.right >= geom.monitorRect.right - 2 &&
+            win.bounds.bottom >= geom.monitorRect.bottom - 2;
+        if (coversEntireMonitor) {
+            result.isSuppressed = true;
+            continue;
+        }
+
+        // Ignore windows vertically outside the primary monitor
+        if (win.bounds.bottom <= geom.monitorRect.top || win.bounds.top >= geom.monitorRect.bottom) {
+            continue;
+        }
+
+        // Horizontal intersection with the primary taskbar
+        const std::int32_t clipLeft = std::max(win.bounds.left, geom.taskbarRect.left);
+        const std::int32_t clipRight = std::min(win.bounds.right, geom.taskbarRect.right);
+        if (clipRight <= clipLeft) {
+            continue;
+        }
+
+        const float leftNorm = Clamp01(
+            static_cast<float>(clipLeft - geom.taskbarRect.left) / static_cast<float>(tbWidth)
+        );
+        const float rightNorm = Clamp01(
+            static_cast<float>(clipRight - geom.taskbarRect.left) / static_cast<float>(tbWidth)
+        );
+        const float spanNorm = rightNorm - leftNorm;
+        if (spanNorm <= 0.005f) {
+            continue;
+        }
+
+        // 2. Maximized window (standard IsZoomed or borderless full-work-area maximized)
+        const bool coversFullWorkArea =
+            !win.isBeingMovedOrSized &&
+            win.bounds.left <= geom.workAreaRect.left + 8 &&
+            win.bounds.right >= geom.workAreaRect.right - 8 &&
+            win.bounds.top <= geom.workAreaRect.top + 8 &&
+            win.bounds.bottom >= geom.taskbarRect.top - 4;
+        if ((win.isMaximized && spanNorm >= 0.85f) || coversFullWorkArea) {
+            result.hasMaximizedWindow = true;
+            continue;
+        }
+
+        // 3. Snap-fit localized full tide (Win+Left, Win+Right, vertical column, or bottom quadrant snap)
+        // Must NOT be actively dragged so a floating window crossing y == taskbarTop does not jump abruptly.
+        const bool flushWithTaskbarTop =
+            !win.isBeingMovedOrSized &&
+            win.bounds.bottom >= geom.taskbarRect.top - 4 &&
+            win.bounds.bottom <= geom.taskbarRect.top + 2;
+        if (flushWithTaskbarTop) {
+            const bool tallEnough = win.bounds.Height() >= static_cast<std::int32_t>(static_cast<float>(workHeight) * 0.30f);
+            const bool touchesTop = win.bounds.top <= geom.workAreaRect.top + 10;
+            const bool touchesSide =
+                (win.bounds.left <= geom.workAreaRect.left + 10) ||
+                (win.bounds.right >= geom.workAreaRect.right - 10);
+            const bool wideEnough = win.bounds.Width() >= static_cast<std::int32_t>(static_cast<float>(workWidth) * 0.22f);
+
+            if (tallEnough && (touchesTop || (touchesSide && wideEnough))) {
+                snappedSpans.push_back(NormSpan{leftNorm, rightNorm});
+                continue;
+            }
+        }
+
+        // 4. Non-maximized window dipped into the taskbar region (penetration > 0)
+        if (win.bounds.bottom > geom.taskbarRect.top && win.bounds.top < geom.taskbarRect.bottom) {
+            const float penPhysical = static_cast<float>(win.bounds.bottom - geom.taskbarRect.top);
+            const float penLogical = penPhysical / dpiScale;
+            const float bottomLogical = static_cast<float>(win.bounds.bottom) / dpiScale;
+
+            float vxNorm = 0.0f;
+            float vyLogical = 0.0f;
+            velocityTracker.Observe(win.id, leftNorm, rightNorm, bottomLogical, nowSec, vxNorm, vyLogical);
+            activeDipIds.push_back(win.id);
+
+            if (result.dippedWindows.size() < kMaxClassifiedDips) {
+                DippedWindow dip{};
+                dip.left = leftNorm;
+                dip.right = rightNorm;
+                dip.penetrationPx = penLogical;
+                dip.taskbarHeightPx = tbLogicalH;
+                dip.vxNormalized = vxNorm;
+                dip.vyPixels = vyLogical;
+                result.dippedWindows.push_back(dip);
+            }
+        }
+    }
+
+    velocityTracker.PruneExcept(activeDipIds);
+    result.hasActiveVelocity = velocityTracker.HasActiveVelocity();
+
+    // Merge overlapping or tightly adjacent snapped intervals (tolerant of Win11 Snap Layout divider gap).
+    if (!snappedSpans.empty()) {
+        std::sort(snappedSpans.begin(), snappedSpans.end(), [](const NormSpan& a, const NormSpan& b) {
+            return a.left < b.left;
+        });
+
+        std::vector<NormSpan> merged;
+        merged.push_back(snappedSpans.front());
+        for (std::size_t i = 1; i < snappedSpans.size(); ++i) {
+            NormSpan& back = merged.back();
+            if (snappedSpans[i].left <= back.right + kSnapMergeGapNorm) {
+                back.right = std::max(back.right, snappedSpans[i].right);
+            } else {
+                merged.push_back(snappedSpans[i]);
+            }
+        }
+
+        for (const NormSpan& span : merged) {
+            if (span.left <= kSnapScreenEdgeTolNorm && span.right >= 1.0f - kSnapScreenEdgeTolNorm) {
+                result.hasMaximizedWindow = true;
+                break;
+            }
+        }
+
+        if (!result.hasMaximizedWindow) {
+            result.snappedSpanCount = merged.size();
+            for (const NormSpan& span : merged) {
+                if (result.dippedWindows.size() >= kMaxClassifiedDips) {
+                    break;
+                }
+                DippedWindow snapped{};
+                snapped.left = (span.left <= kSnapScreenEdgeTolNorm) ? 0.0f : span.left;
+                snapped.right = (span.right >= 1.0f - kSnapScreenEdgeTolNorm) ? 1.0f : span.right;
+                snapped.penetrationPx = tbLogicalH; // Full-depth local tide (penTarget == 1.0)
+                snapped.taskbarHeightPx = tbLogicalH;
+                snapped.vxNormalized = 0.0f;
+                snapped.vyPixels = 0.0f;
+                result.dippedWindows.push_back(snapped);
+            }
+        }
+    }
+
+    if (result.hasMaximizedWindow) {
+        result.dippedWindows.clear();
+        result.snappedSpanCount = 0;
+    }
+
+    return result;
+}
+
+} // namespace tintide::sensors

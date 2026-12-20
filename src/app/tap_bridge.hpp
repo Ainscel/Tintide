@@ -1,22 +1,13 @@
 #pragma once
 
 #include "core/raii.hpp"
+#include "sensors/taskbar_tracker.hpp"
 
 #include <cstdint>
 #include <filesystem>
 #include <string>
 
 namespace tintide {
-
-struct TaskbarMetrics {
-    HWND hwnd = nullptr;
-    unsigned long explorerPid = 0;
-    std::uint32_t widthPx = 1920;
-    std::uint32_t heightPx = 60;
-    std::uint32_t dpi = 120;
-    float logicalWidth = 1536.0f;
-    float logicalHeight = 48.0f;
-};
 
 struct ProbeResult {
     bool injected = false;

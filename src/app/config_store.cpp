@@ -19,11 +19,7 @@ std::string SummarizeConfig(const AppConfig& cfg) {
         << ", shoreline=" << (cfg.enableShoreline ? "on" : "off")
         << ", bowWave=" << (cfg.enableBowWave ? "on" : "off")
         << ", trayClamp=" << (cfg.enableTrayClamp ? "on" : "off")
-        << ", preset=" << cfg.colorPreset
-        << ", preview={mode=" << cfg.preview.mode
-        << ", theme=" << cfg.preview.themeMode
-        << ", dip=[" << cfg.preview.dipLeft << "," << cfg.preview.dipRight
-        << "]@" << std::setprecision(1) << cfg.preview.dipDepthPx << "px}";
+        << ", preset=" << cfg.colorPreset;
     return oss.str();
 }
 

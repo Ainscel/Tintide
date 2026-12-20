@@ -434,6 +434,55 @@ void TestPigmentStreamSheddingStateMachine() {
     TINTIDE_EXPECT(fastPigment.SwapProgress() >= 0.999f); // Identical palette does not re-trigger swap
 }
 
+void TestScreenEdgeFlushSnappedWindows() {
+    tintide::AppConfig cfg{};
+
+    // Left-half snapped window [0.0, 0.5] must reach full height flush at x = 0.0 without edge dip.
+    {
+        tintide::sim::TideSim sim(701u);
+        tintide::DesktopSnapshot snap{};
+        tintide::DippedWindow leftSnap{};
+        leftSnap.left = 0.0f;
+        leftSnap.right = 0.50f;
+        leftSnap.penetrationPx = 48.0f;
+        leftSnap.taskbarHeightPx = 48.0f;
+        snap.dippedWindows.push_back(leftSnap);
+
+        tintide::RenderFrame frame{};
+        for (int i = 0; i < 240; ++i) {
+            sim.Step(1.0f / 60.0f, snap, cfg, frame);
+        }
+        TINTIDE_EXPECT(sim.SampleTideAt(0.0f) > 0.97f);
+        TINTIDE_EXPECT(sim.SampleTideAt(0.25f) > 0.97f);
+        TINTIDE_EXPECT(sim.SampleTideAt(0.85f) < 0.05f);
+        TINTIDE_EXPECT(frame.tideTexBytes[0 * 4 + 1] > 200); // G channel localFull at screen left edge
+        AssertFrameFiniteAndBounded(frame);
+    }
+
+    // Right-half snapped window [0.5, 1.0] must reach full height flush at x = 1.0 without edge dip.
+    {
+        tintide::sim::TideSim sim(702u);
+        tintide::DesktopSnapshot snap{};
+        tintide::DippedWindow rightSnap{};
+        rightSnap.left = 0.50f;
+        rightSnap.right = 1.0f;
+        rightSnap.penetrationPx = 48.0f;
+        rightSnap.taskbarHeightPx = 48.0f;
+        snap.dippedWindows.push_back(rightSnap);
+
+        tintide::RenderFrame frame{};
+        for (int i = 0; i < 240; ++i) {
+            sim.Step(1.0f / 60.0f, snap, cfg, frame);
+        }
+        TINTIDE_EXPECT(sim.SampleTideAt(1.0f) > 0.97f);
+        TINTIDE_EXPECT(sim.SampleTideAt(0.75f) > 0.97f);
+        TINTIDE_EXPECT(sim.SampleTideAt(0.15f) < 0.05f);
+        const std::size_t lastIdx = (tintide::kTideSampleCount - 1) * 4;
+        TINTIDE_EXPECT(frame.tideTexBytes[lastIdx + 1] > 200); // G channel localFull at screen right edge
+        AssertFrameFiniteAndBounded(frame);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -445,9 +494,10 @@ int main() {
     TestMultiWindowDippedMerge();
     TestSubstepConsistencyAndExtremeStability();
     TestPigmentStreamSheddingStateMachine();
+    TestScreenEdgeFlushSnappedWindows();
 
     if (gFailures == 0) {
-        std::cout << "[PASS] All Step 1A tintide_sim unit tests passed (8 suites).\n";
+        std::cout << "[PASS] All tintide_sim unit tests passed (9 suites).\n";
         return 0;
     }
     std::cerr << "[FAIL] " << gFailures << " assertion(s) failed.\n";
