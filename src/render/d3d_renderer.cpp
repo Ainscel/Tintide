@@ -232,7 +232,7 @@ bool D3DRenderer::CreatePipelineResources() {
         return false;
     }
 
-    // 64x1 RGBA8 dynamic texture for 1D fluid heightfield (R = localTide, G = localFull)
+    // 64x1 RGBA8 dynamic texture for 1D fluid heightfield (R = localTide, G = localFull, B = localAttach)
     D3D11_TEXTURE2D_DESC texDesc{};
     texDesc.Width = static_cast<UINT>(kTideSampleCount);
     texDesc.Height = 1;

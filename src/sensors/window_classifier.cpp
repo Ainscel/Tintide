@@ -247,6 +247,7 @@ DesktopClassification EvaluateDesktopWindows(
                 dip.taskbarHeightPx = tbLogicalH;
                 dip.vxNormalized = vxNorm;
                 dip.vyPixels = vyLogical;
+                dip.isSnapped = false;
                 result.dippedWindows.push_back(dip);
             }
         }
@@ -292,6 +293,7 @@ DesktopClassification EvaluateDesktopWindows(
                 snapped.taskbarHeightPx = tbLogicalH;
                 snapped.vxNormalized = 0.0f;
                 snapped.vyPixels = 0.0f;
+                snapped.isSnapped = true;
                 result.dippedWindows.push_back(snapped);
             }
         }

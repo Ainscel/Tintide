@@ -68,6 +68,7 @@ struct DippedWindow {
     float taskbarHeightPx = 46.0f;
     float vxNormalized = 0.0f;    // Horizontal velocity in taskbar-widths/sec
     float vyPixels = 0.0f;        // Vertical velocity in px/sec (+down, -up)
+    bool isSnapped = false;       // True only when bottom edge rests flush with taskbar top (Win11 Snap)
 };
 
 struct DesktopSnapshot {
@@ -83,7 +84,7 @@ struct DesktopSnapshot {
 };
 
 struct RenderFrame {
-    // 64 x 1 RGBA8 texture bytes: R = localTide, G = localFull, B = 0, A = 255
+    // 64 x 1 RGBA8 texture bytes: R = localTide, G = localFull, B = localAttach, A = 255
     std::array<std::uint8_t, kTideSampleCount * 4> tideTexBytes{};
     float maxTide = 0.0f;
     float avgTide = 0.0f;

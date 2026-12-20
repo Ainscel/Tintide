@@ -84,6 +84,7 @@ void TestSnapFitLocalizedAndDualSnapMerge() {
         SENSOR_EXPECT(std::abs(res.dippedWindows[0].right - 0.5f) < 0.005f);
         SENSOR_EXPECT(std::abs(res.dippedWindows[0].penetrationPx - 48.0f) < 0.1f);
         SENSOR_EXPECT(res.dippedWindows[0].vxNormalized == 0.0f);
+        SENSOR_EXPECT(res.dippedWindows[0].isSnapped);
     }
 
     // 2. Bottom-right quadrant snap -> localized full tide [0.5, 1.0]
@@ -146,6 +147,7 @@ void TestDpiPenetrationConversionAndMultiWindowCap() {
         SENSOR_EXPECT(std::abs(res.dippedWindows[0].right - 0.60f) < 0.002f);
         SENSOR_EXPECT(std::abs(res.dippedWindows[0].penetrationPx - 24.0f) < 0.1f);
         SENSOR_EXPECT(std::abs(res.dippedWindows[0].taskbarHeightPx - 48.0f) < 0.1f);
+        SENSOR_EXPECT(!res.dippedWindows[0].isSnapped);
     }
 
     // 20 concurrent dipped windows must be capped to 16 (matching TideSim::kMaxPreparedDips)

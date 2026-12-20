@@ -230,9 +230,11 @@ float4 PSMain(VSOut i) : SV_Target {
     float tDrift = u_time * 0.07f;
 
     // 1D fluid heightfield (full-width tide + localized window-dip tide + bow wave)
+    // R = localTide, G = localFull (deep-dip/snap/max height bloom), B = localAttach (flush-bottom max/snap only)
     float4 tideSample = u_tideTex.Sample(u_tideSampler, float2(x, 0.5f));
     float localTide = tideSample.r;
     float localFull = tideSample.g;
+    float localAttach = tideSample.b;
 
     // 1. 0 ~ 5px flowing micro-river along the bottom edge (scaled gently by logical taskbar height)
     float w1 = 0.5f + 0.5f * sin(x * 5.4f - tFlow * 0.78f);
@@ -248,7 +250,9 @@ float4 PSMain(VSOut i) : SV_Target {
     float liftTop  = SafeSmoothstep(0.32f, 0.92f, localTide) * (0.30f + 0.70f * max(u_attached, localFull));
 
     float freeWave = 0.068f * sin(x * 5.2f - tFlow * 0.85f) + 0.038f * sin(x * 8.4f - tFlow * 0.55f + 1.1f);
-    float attachHere = max(u_attached, localFull * 0.92f);
+    // Only hard-attach to y = 1.0 when a maximized or snapped window's bottom edge rests flush on the
+    // taskbar top edge. Floating small windows dipped across the taskbar keep a soft feathered top edge.
+    float attachHere = max(u_attached, localAttach * 0.92f);
 
     float tideSurfDetached = shoreH + localTide * (1.06f - shoreH) + freeWave * SafeSmoothstep(0.02f, 0.22f, localTide);
     float tideSurfAttached = shoreH + localTide * (1.20f - shoreH);
@@ -260,8 +264,9 @@ float4 PSMain(VSOut i) : SV_Target {
     float sHigh = max(sLow + 0.024f, surfaceY + lerp(0.024f, 0.050f, SafeSmoothstep(0.01f, 0.18f, localTide)));
     float surfaceMask = 1.0f - SafeSmoothstep(sLow, sHigh, y);
 
-    // Soften top edge when detached (leaving fullscreen or shallow localized swell)
-    float detachTopFade = 1.0f - SafeSmoothstep(0.62f + freeWave * 0.65f, 1.0f, y);
+    // Soften top edge when detached (leaving fullscreen or floating small window dipped into taskbar)
+    float topFadeStart = clamp(0.62f + freeWave * 0.62f, 0.48f, 0.78f);
+    float detachTopFade = 1.0f - SafeSmoothstep(topFadeStart, 0.99f, y);
     surfaceMask *= lerp(detachTopFade, 1.0f, attachHere);
 
     // Wallpaper bottom bed
@@ -275,34 +280,36 @@ float4 PSMain(VSOut i) : SV_Target {
     col = lerp(col, u_wpSkyMist, shoreFlowA * 0.52f * nearBottom);
     col = lerp(col, u_wpPeach, shoreFlowB * 0.34f * nearBottom);
 
-    // Base wallpaper long streams
+    // Base wallpaper long streams (all wallpaper ribbons stay beneath window-reactive streams
+    // so color handoff at u_swapT 1 -> 0 never flips wallpaper blue on top of outgoing streams)
     float c1 = LongStream(uv, tFlow, tDrift, -0.35f, 1.35f, 0.30f, 0.16f, 0.62f, 0.5f, 0.24f, 0.58f, liftBase, 1.0f);
     col = lerp(col, u_wpSkyMist, c1 * 0.80f);
 
     float c2 = LongStream(uv, tFlow, tDrift, -0.40f, 1.40f, 0.18f, 0.13f, 0.50f, 2.8f, 0.21f, 0.46f, liftBase, 1.0f);
     col = lerp(col, u_wpLavender, c2 * 0.64f);
 
-    // Window-reactive streams: outgoing (thinning & washing right) + incoming (emerging & widening)
-    float oldActive = 1.0f - SafeSmoothstep(0.04f, 0.90f, u_swapT);
-    float newActive = SafeSmoothstep(0.06f, 0.94f, u_swapT);
-    float oldDriftX = u_swapT * 0.52f;
-
-    if (oldActive > 0.005f) {
-        float c3Old = LongStream(uv, tFlow, tDrift, -0.30f + oldDriftX, 1.45f, 0.58f, 0.17f, 0.72f, 1.6f + u_prevSeed, 0.21f, 0.66f, liftMid, oldActive);
-        col = lerp(col, u_prevMid, c3Old * 0.80f * oldActive);
-
-        float wMainOld = LongStream(uv, tFlow, tDrift, -0.35f + oldDriftX * 0.85f, 1.45f, 0.87f, 0.13f, 0.56f, 2.2f + u_prevSeed, 0.22f, 0.68f, liftTop, oldActive);
-        col = lerp(col, u_prevWin, wMainOld * 0.90f * oldActive);
-
-        float wSubOld = LongStream(uv, tFlow, tDrift, 0.10f + oldDriftX * 0.65f, 1.50f, 0.68f, 0.15f, 0.78f, 5.1f + u_prevSeed, 0.14f, 0.76f, liftTop, oldActive);
-        col = lerp(col, u_prevWin, wSubOld * 0.74f * SafeSmoothstep(0.22f, 0.62f, y) * oldActive);
-    }
-
     float hWarm = LongStream(uv, tFlow, tDrift, 0.28f, 1.45f, 0.34f, 0.16f, 0.58f, 4.4f, 0.18f, 0.54f, liftMid, 1.0f);
     col = lerp(col, u_wpPeach, hWarm * 0.56f);
 
     float hBlueHigh = LongStream(uv, tFlow, tDrift, -0.35f, 0.86f, 0.72f, 0.17f, 0.68f, 3.5f, 0.16f, 0.60f, liftMid, 1.0f);
     col = lerp(col, u_wpSkyMist, hBlueHigh * 0.72f);
+
+    // Window-reactive streams: outgoing (thinning & washing right) + incoming (emerging & widening).
+    // Exact C0 continuity: *Old at u_swapT == 0 matches *New at u_swapT == 1 in shape, phase, flowRate & Z-order.
+    float oldActive = 1.0f - SafeSmoothstep(0.04f, 0.90f, u_swapT);
+    float newActive = SafeSmoothstep(0.06f, 0.94f, u_swapT);
+    float oldDriftX = u_swapT * 0.52f;
+
+    if (oldActive > 0.005f) {
+        float c3Old = LongStream(uv, tFlow, tDrift, -0.32f + oldDriftX, 1.38f + oldDriftX * 0.15f, 0.58f, 0.17f, 0.70f, 1.6f + u_prevSeed, 0.21f, 0.66f, liftMid, oldActive);
+        col = lerp(col, u_prevMid, c3Old * 0.82f * oldActive);
+
+        float wMainOld = LongStream(uv, tFlow, tDrift, -0.35f + oldDriftX * 0.85f, 1.38f + oldDriftX * 0.15f, 0.88f, 0.13f, 0.58f, 2.2f + u_prevSeed, 0.22f, 0.64f, liftTop, oldActive);
+        col = lerp(col, u_prevWin, wMainOld * 0.92f * oldActive);
+
+        float wSubOld = LongStream(uv, tFlow, tDrift, 0.08f + oldDriftX * 0.65f, 1.42f + oldDriftX * 0.15f, 0.68f, 0.15f, 0.76f, 5.1f + u_prevSeed, 0.14f, 0.72f, liftTop, oldActive);
+        col = lerp(col, u_prevWin, wSubOld * 0.76f * SafeSmoothstep(0.22f, 0.62f, y) * oldActive);
+    }
 
     if (newActive > 0.005f) {
         float newEndX = lerp(0.95f, 1.38f, SafeSmoothstep(0.0f, 0.75f, u_swapT));

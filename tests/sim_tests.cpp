@@ -60,6 +60,7 @@ void TestFullscreenRiseAndNonRewindingInterrupt() {
     TINTIDE_EXPECT(frame.avgTide > 0.90f);
     TINTIDE_EXPECT(frame.attached > 0.95f);
     TINTIDE_EXPECT(frame.tideTexBytes[32 * 4 + 1] > 200); // Channel G localFull populated
+    TINTIDE_EXPECT(frame.tideTexBytes[32 * 4 + 2] > 200); // Channel B localAttach populated for fullscreen
     AssertFrameFiniteAndBounded(frame);
 
     // Trigger recession: drain center must differ from swell center (non-rewinding)
@@ -174,7 +175,8 @@ void TestLocalizedWindowDipDepthMapping() {
     TINTIDE_EXPECT(deepCenter > 0.92f);
     TINTIDE_EXPECT(sim.SampleTideAt(0.05f) < 0.05f);
     TINTIDE_EXPECT(sim.SampleTideAt(0.95f) < 0.05f);
-    TINTIDE_EXPECT(frame.tideTexBytes[32 * 4 + 1] > 200);
+    TINTIDE_EXPECT(frame.tideTexBytes[32 * 4 + 1] > 200); // Channel G localFull blooms upper streams
+    TINTIDE_EXPECT(frame.tideTexBytes[32 * 4 + 2] == 0);  // Channel B localAttach stays 0 for floating dipped window (keeps soft top fade)
     TINTIDE_EXPECT(frame.attached < 0.01f); // Localized full does not force global fullscreen attach
 }
 
@@ -446,6 +448,7 @@ void TestScreenEdgeFlushSnappedWindows() {
         leftSnap.right = 0.50f;
         leftSnap.penetrationPx = 48.0f;
         leftSnap.taskbarHeightPx = 48.0f;
+        leftSnap.isSnapped = true;
         snap.dippedWindows.push_back(leftSnap);
 
         tintide::RenderFrame frame{};
@@ -456,6 +459,8 @@ void TestScreenEdgeFlushSnappedWindows() {
         TINTIDE_EXPECT(sim.SampleTideAt(0.25f) > 0.97f);
         TINTIDE_EXPECT(sim.SampleTideAt(0.85f) < 0.05f);
         TINTIDE_EXPECT(frame.tideTexBytes[0 * 4 + 1] > 200); // G channel localFull at screen left edge
+        TINTIDE_EXPECT(frame.tideTexBytes[0 * 4 + 2] > 200); // B channel localAttach populated for snapped window
+        TINTIDE_EXPECT(frame.tideTexBytes[55 * 4 + 2] == 0); // B channel stays 0 outside snapped span
         AssertFrameFiniteAndBounded(frame);
     }
 
@@ -468,6 +473,7 @@ void TestScreenEdgeFlushSnappedWindows() {
         rightSnap.right = 1.0f;
         rightSnap.penetrationPx = 48.0f;
         rightSnap.taskbarHeightPx = 48.0f;
+        rightSnap.isSnapped = true;
         snap.dippedWindows.push_back(rightSnap);
 
         tintide::RenderFrame frame{};
@@ -479,6 +485,8 @@ void TestScreenEdgeFlushSnappedWindows() {
         TINTIDE_EXPECT(sim.SampleTideAt(0.15f) < 0.05f);
         const std::size_t lastIdx = (tintide::kTideSampleCount - 1) * 4;
         TINTIDE_EXPECT(frame.tideTexBytes[lastIdx + 1] > 200); // G channel localFull at screen right edge
+        TINTIDE_EXPECT(frame.tideTexBytes[lastIdx + 2] > 200); // B channel localAttach populated at right edge
+        TINTIDE_EXPECT(frame.tideTexBytes[8 * 4 + 2] == 0);    // B channel stays 0 outside snapped span
         AssertFrameFiniteAndBounded(frame);
     }
 }

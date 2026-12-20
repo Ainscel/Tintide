@@ -48,6 +48,7 @@ struct PreparedDip {
     float bowStrength = 0.0f;
     float bowDir = 0.0f;
     float leadX = 0.5f;
+    bool isSnapped = false;
 };
 
 } // namespace
@@ -153,6 +154,7 @@ TideStats TideSim::Step(
             item.penTarget = penTarget;
             item.vx = SanitizeFinite(win.vxNormalized, 0.0f);
             item.vy = SanitizeFinite(win.vyPixels, 0.0f);
+            item.isSnapped = win.isSnapped;
 
             // Bow-wave condition (ported directly from v3):
             // 1) Window dipped > 2px into taskbar
@@ -299,11 +301,13 @@ TideStats TideSim::Step(
 
             float cellTarget = 0.0f;
             float inWindowFootprint = 0.0f;
+            float snappedFootprint = 0.0f;
             float timelyBoost = 1.0f;
 
             if (snapshot.hasMaximizedWindow) {
                 cellTarget = 1.0f;
                 inWindowFootprint = 1.0f;
+                snappedFootprint = 1.0f;
             } else {
                 for (std::size_t d = 0; d < dipCount; ++d) {
                     const PreparedDip& w = dips[d];
@@ -317,6 +321,9 @@ TideStats TideSim::Step(
                         : (1.0f - Smoothstep(w.right - 0.015f, w.right + 0.045f, x));
                     const float footprint = leftSlope * rightSlope;
                     inWindowFootprint = std::max(inWindowFootprint, footprint);
+                    if (w.isSnapped) {
+                        snappedFootprint = std::max(snappedFootprint, footprint);
+                    }
 
                     float winTarget = w.penTarget * footprint;
 
@@ -401,13 +408,17 @@ TideStats TideSim::Step(
 
             if (isLastSubstep) {
                 const auto byteR = static_cast<std::uint8_t>(std::lround(Clamp01(nh) * 255.0f));
-                const float fullFactor = Smoothstep(0.82f, 0.98f, nh) *
+                const float fullRise = Smoothstep(0.82f, 0.98f, nh);
+                const float fullFactor = fullRise *
                     (snapshot.hasMaximizedWindow ? 1.0f : inWindowFootprint);
+                const float attachFactor = fullRise *
+                    (snapshot.hasMaximizedWindow ? 1.0f : snappedFootprint);
                 const auto byteG = static_cast<std::uint8_t>(std::lround(Clamp01(fullFactor) * 255.0f));
+                const auto byteB = static_cast<std::uint8_t>(std::lround(Clamp01(attachFactor) * 255.0f));
                 const std::size_t idx = i * 4;
                 outFrame.tideTexBytes[idx + 0] = byteR;
                 outFrame.tideTexBytes[idx + 1] = byteG;
-                outFrame.tideTexBytes[idx + 2] = 0;
+                outFrame.tideTexBytes[idx + 2] = byteB;
                 outFrame.tideTexBytes[idx + 3] = 255;
             }
         }
