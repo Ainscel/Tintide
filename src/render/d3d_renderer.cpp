@@ -1,12 +1,16 @@
 #include "render/d3d_renderer.hpp"
 
+#include "core/file_watcher.hpp"
 #include "core/logger.hpp"
 
 #include <d3dcompiler.h>
 #include <dcomp.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstddef>
 #include <cstring>
+#include <iomanip>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -15,75 +19,100 @@ namespace tintide::render {
 
 namespace {
 
-struct alignas(16) TestGradientConstants {
+// Strict 16-byte-aligned cbuffer contract matching shaders/river.hlsl (12 x 16B = 192 bytes).
+struct alignas(16) RiverConstants {
+    float maxTide;
     float time;
-    float width;
-    float height;
-    float pad;
-};
-static_assert(sizeof(TestGradientConstants) % 16 == 0, "TestGradientConstants must be 16-byte aligned");
+    float attached;
+    float shoreline;
 
-// Step 0B test shader: uv.y = 0 at screen bottom edge, uv.y = 1 at taskbar top edge.
-// Outputs strict premultiplied alpha: float4(col * alpha, alpha).
-constexpr char kStep0BTestHlsl[] = R"HLSL(
-cbuffer TestConstants : register(b0) {
-    float u_time;
-    float u_width;
-    float u_height;
-    float u_pad;
+    float mouseX;
+    float mouseE;
+    float swapT;
+    float prevSeed;
+
+    float currSeed;
+    float lightTheme;
+    float enableTrayClamp;
+    float taskbarWidthLogical;
+
+    float prevWin[3];
+    float taskbarHeightLogical;
+
+    float prevMid[3];
+    float pad0;
+
+    float nextWin[3];
+    float pad1;
+
+    float nextMid[3];
+    float pad2;
+
+    float wpDeep[3];
+    float pad3;
+
+    float wpBlue[3];
+    float pad4;
+
+    float wpSkyMist[3];
+    float pad5;
+
+    float wpLavender[3];
+    float pad6;
+
+    float wpPeach[3];
+    float pad7;
 };
 
-struct VSOut {
-    float4 pos : SV_Position;
-    float2 uv  : TEXCOORD0;
-};
+static_assert(sizeof(RiverConstants) == 192, "RiverConstants must be exactly 192 bytes");
+static_assert(sizeof(RiverConstants) % 16 == 0, "RiverConstants must be 16-byte aligned");
+static_assert(offsetof(RiverConstants, prevWin) == 48, "RiverConstants::prevWin offset mismatch");
+static_assert(offsetof(RiverConstants, wpDeep) == 112, "RiverConstants::wpDeep offset mismatch");
+static_assert(offsetof(RiverConstants, wpPeach) == 176, "RiverConstants::wpPeach offset mismatch");
 
-VSOut VSMain(uint vid : SV_VertexID) {
-    VSOut o;
-    // Clockwise in screen space (+Y down): (-1,-1) -> (-1,+3) -> (+3,-1)
-    float2 ndc;
-    ndc.x = (vid == 2) ? 3.0f : -1.0f;
-    ndc.y = (vid == 1) ? 3.0f : -1.0f;
-    o.pos = float4(ndc, 0.0f, 1.0f);
-    // NDC y = -1 (bottom) -> uv.y = 0.0; NDC y = +1 (top) -> uv.y = 1.0
-    o.uv = ndc * 0.5f + 0.5f;
-    return o;
+void CopyRgb(float (&dst)[3], const RgbColor& src) noexcept {
+    dst[0] = src.r;
+    dst[1] = src.g;
+    dst[2] = src.b;
 }
 
-float4 PSMain(VSOut i) : SV_Target {
-    float x = saturate(i.uv.x);
-    float y = saturate(i.uv.y);
-
-    float wave = 0.09f * sin(x * 6.283185f * 1.4f - u_time * 0.85f)
-               + 0.05f * sin(x * 6.283185f * 2.7f - u_time * 0.52f + 1.4f);
-
-    float surfY = 0.62f + wave;
-    float sLow = max(0.0f, surfY - 0.28f);
-    float sHigh = max(sLow + 0.05f, surfY + 0.08f);
-    float surfaceMask = 1.0f - smoothstep(sLow, sHigh, y);
-
-    float3 deepBlue = float3(0.18f, 0.36f, 0.58f);
-    float3 skyMist  = float3(0.46f, 0.72f, 0.88f);
-    float3 warmGlow = float3(0.88f, 0.69f, 0.64f);
-
-    float ribbon = 0.5f + 0.5f * sin(x * 8.0f - u_time * 0.65f + y * 3.0f);
-    float3 col = lerp(deepBlue, skyMist, saturate(0.25f + 0.55f * x + 0.25f * ribbon));
-    col = lerp(col, warmGlow, 0.28f * (0.5f + 0.5f * sin(x * 4.5f - u_time * 0.42f + 2.1f)));
-
-    float alpha = saturate(surfaceMask * 0.78f);
-    return float4(col * alpha, alpha);
+std::string ExtractBlobString(ID3DBlob* blob) {
+    if (blob == nullptr || blob->GetBufferPointer() == nullptr || blob->GetBufferSize() == 0) {
+        return {};
+    }
+    std::string text(static_cast<const char*>(blob->GetBufferPointer()), blob->GetBufferSize());
+    while (!text.empty() && (text.back() == '\0' || text.back() == '\r' || text.back() == '\n')) {
+        text.pop_back();
+    }
+    return text;
 }
-)HLSL";
 
 } // namespace
 
-bool D3DRenderer::Initialize(std::uint32_t widthPx, std::uint32_t heightPx) {
-    LogInfo("D3DRenderer", "Initializing D3D11 renderer (" + std::to_string(widthPx) + "x" + std::to_string(heightPx) + ").");
+bool D3DRenderer::Initialize(
+    std::uint32_t widthPx,
+    std::uint32_t heightPx,
+    float logicalWidth,
+    float logicalHeight,
+    const std::filesystem::path& shaderPath
+) {
+    logicalWidth_ = std::max(1.0f, logicalWidth);
+    logicalHeight_ = std::max(1.0f, logicalHeight);
+
+    LogInfo(
+        "D3DRenderer",
+        "Initializing D3D11 renderer (" + std::to_string(widthPx) + "x" + std::to_string(heightPx) +
+            " px, " + std::to_string(static_cast<int>(logicalWidth_)) + "x" +
+            std::to_string(static_cast<int>(logicalHeight_)) + " logical)."
+    );
 
     if (!CreateDeviceAndFactory()) {
         return false;
     }
-    if (!CompileTestShaders()) {
+    if (!CreatePipelineResources()) {
+        return false;
+    }
+    if (!LoadRiverShaderFromFile(shaderPath)) {
         return false;
     }
     if (!CreateSurfaceAndSwapChain(widthPx, heightPx)) {
@@ -91,6 +120,11 @@ bool D3DRenderer::Initialize(std::uint32_t widthPx, std::uint32_t heightPx) {
     }
     FlushDebugMessages();
     return true;
+}
+
+bool D3DRenderer::HasActiveShaders() const noexcept {
+    std::lock_guard<std::mutex> lock(shaderMutex_);
+    return vertexShader_ != nullptr && pixelShader_ != nullptr;
 }
 
 bool D3DRenderer::CreateDeviceAndFactory() {
@@ -185,91 +219,70 @@ bool D3DRenderer::CreateDeviceAndFactory() {
     return true;
 }
 
-bool D3DRenderer::CompileTestShaders() {
-    UINT compileFlags = D3DCOMPILE_ENABLE_STRICTNESS;
-#ifdef _DEBUG
-    compileFlags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
-#else
-    compileFlags |= D3DCOMPILE_OPTIMIZATION_LEVEL3;
-#endif
-
-    Microsoft::WRL::ComPtr<ID3DBlob> vsBlob;
-    Microsoft::WRL::ComPtr<ID3DBlob> errBlob;
-    HRESULT hr = ::D3DCompile(
-        kStep0BTestHlsl,
-        std::strlen(kStep0BTestHlsl),
-        "Step0BTest.hlsl",
-        nullptr,
-        nullptr,
-        "VSMain",
-        "vs_5_0",
-        compileFlags,
-        0,
-        vsBlob.GetAddressOf(),
-        errBlob.GetAddressOf()
-    );
-    if (FAILED(hr)) {
-        const std::string errText = errBlob
-            ? std::string(static_cast<const char*>(errBlob->GetBufferPointer()), errBlob->GetBufferSize())
-            : "(no error blob)";
-        LogError("D3DRenderer", "VSMain compile failed: " + Logger::FormatHResult(hr) + "\n" + errText);
-        return false;
-    }
-
-    hr = device_->CreateVertexShader(
-        vsBlob->GetBufferPointer(),
-        vsBlob->GetBufferSize(),
-        nullptr,
-        vertexShader_.ReleaseAndGetAddressOf()
-    );
-    if (FAILED(hr)) {
-        LogError("D3DRenderer", "CreateVertexShader failed: " + Logger::FormatHResult(hr));
-        return false;
-    }
-
-    Microsoft::WRL::ComPtr<ID3DBlob> psBlob;
-    errBlob.Reset();
-    hr = ::D3DCompile(
-        kStep0BTestHlsl,
-        std::strlen(kStep0BTestHlsl),
-        "Step0BTest.hlsl",
-        nullptr,
-        nullptr,
-        "PSMain",
-        "ps_5_0",
-        compileFlags,
-        0,
-        psBlob.GetAddressOf(),
-        errBlob.GetAddressOf()
-    );
-    if (FAILED(hr)) {
-        const std::string errText = errBlob
-            ? std::string(static_cast<const char*>(errBlob->GetBufferPointer()), errBlob->GetBufferSize())
-            : "(no error blob)";
-        LogError("D3DRenderer", "PSMain compile failed: " + Logger::FormatHResult(hr) + "\n" + errText);
-        return false;
-    }
-
-    hr = device_->CreatePixelShader(
-        psBlob->GetBufferPointer(),
-        psBlob->GetBufferSize(),
-        nullptr,
-        testPixelShader_.ReleaseAndGetAddressOf()
-    );
-    if (FAILED(hr)) {
-        LogError("D3DRenderer", "CreatePixelShader failed: " + Logger::FormatHResult(hr));
-        return false;
-    }
-
+bool D3DRenderer::CreatePipelineResources() {
     D3D11_BUFFER_DESC cbDesc{};
-    cbDesc.ByteWidth = sizeof(TestGradientConstants);
+    cbDesc.ByteWidth = sizeof(RiverConstants);
     cbDesc.Usage = D3D11_USAGE_DYNAMIC;
     cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
 
-    hr = device_->CreateBuffer(&cbDesc, nullptr, testConstantBuffer_.ReleaseAndGetAddressOf());
+    HRESULT hr = device_->CreateBuffer(&cbDesc, nullptr, riverConstantBuffer_.ReleaseAndGetAddressOf());
     if (FAILED(hr)) {
-        LogError("D3DRenderer", "CreateBuffer(TestGradientConstants) failed: " + Logger::FormatHResult(hr));
+        LogError("D3DRenderer", "CreateBuffer(RiverConstants) failed: " + Logger::FormatHResult(hr));
+        return false;
+    }
+
+    // 64x1 RGBA8 dynamic texture for 1D fluid heightfield (R = localTide, G = localFull)
+    D3D11_TEXTURE2D_DESC texDesc{};
+    texDesc.Width = static_cast<UINT>(kTideSampleCount);
+    texDesc.Height = 1;
+    texDesc.MipLevels = 1;
+    texDesc.ArraySize = 1;
+    texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    texDesc.SampleDesc.Count = 1;
+    texDesc.SampleDesc.Quality = 0;
+    texDesc.Usage = D3D11_USAGE_DYNAMIC;
+    texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    texDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+    std::array<std::uint8_t, kTideSampleCount * 4> initBytes{};
+    for (std::size_t i = 0; i < kTideSampleCount; ++i) {
+        initBytes[i * 4 + 3] = 255;
+    }
+    D3D11_SUBRESOURCE_DATA initData{};
+    initData.pSysMem = initBytes.data();
+    initData.SysMemPitch = static_cast<UINT>(initBytes.size());
+
+    hr = device_->CreateTexture2D(&texDesc, &initData, tideTexture_.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) {
+        LogError("D3DRenderer", "CreateTexture2D(64x1 tide heightfield) failed: " + Logger::FormatHResult(hr));
+        return false;
+    }
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+    srvDesc.Format = texDesc.Format;
+    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvDesc.Texture2D.MostDetailedMip = 0;
+    srvDesc.Texture2D.MipLevels = 1;
+
+    hr = device_->CreateShaderResourceView(tideTexture_.Get(), &srvDesc, tideSrv_.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) {
+        LogError("D3DRenderer", "CreateShaderResourceView(tideTexture) failed: " + Logger::FormatHResult(hr));
+        return false;
+    }
+
+    D3D11_SAMPLER_DESC sampDesc{};
+    sampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampDesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    sampDesc.MinLOD = 0.0f;
+    sampDesc.MaxLOD = D3D11_FLOAT32_MAX;
+
+    hr = device_->CreateSamplerState(&sampDesc, linearClampSampler_.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) {
+        LogError("D3DRenderer", "CreateSamplerState(linear clamp) failed: " + Logger::FormatHResult(hr));
         return false;
     }
 
@@ -292,7 +305,141 @@ bool D3DRenderer::CompileTestShaders() {
         return false;
     }
 
-    LogInfo("D3DRenderer", "Step 0B premultiplied test shaders & pipeline states ready.");
+    LogInfo("D3DRenderer", "River pipeline resources ready (192B cbuffer + 64x1 RGBA8 tide texture + linear clamp sampler).");
+    return true;
+}
+
+bool D3DRenderer::LoadRiverShaderFromFile(const std::filesystem::path& shaderPath) {
+    std::string source;
+    std::string readErr;
+    if (!FileWatcher::ReadFileWithRetry(shaderPath, source, readErr)) {
+        LogError(
+            "D3DRenderer",
+            "Failed to read river shader '" + Logger::WideToUtf8(shaderPath.wstring()) + "': " + readErr
+        );
+        return false;
+    }
+    return ReloadRiverShaderFromSource(source, Logger::WideToUtf8(shaderPath.wstring()));
+}
+
+bool D3DRenderer::ReloadRiverShaderFromSource(std::string_view hlslSource, std::string_view sourceName) {
+    if (!device_) {
+        LogError("D3DRenderer", "ReloadRiverShaderFromSource called before D3D11 device initialization.");
+        return false;
+    }
+    if (hlslSource.empty()) {
+        LogError("D3DRenderer", "Refusing to compile empty HLSL source (" + std::string(sourceName) + "); keeping previous shader.");
+        return false;
+    }
+
+    const auto compileStart = std::chrono::steady_clock::now();
+
+    UINT compileFlags = D3DCOMPILE_ENABLE_STRICTNESS;
+#ifdef _DEBUG
+    compileFlags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
+#else
+    compileFlags |= D3DCOMPILE_OPTIMIZATION_LEVEL3;
+#endif
+
+    const std::string nameStr(sourceName.empty() ? "river.hlsl" : sourceName);
+
+    Microsoft::WRL::ComPtr<ID3DBlob> vsBlob;
+    Microsoft::WRL::ComPtr<ID3DBlob> errBlob;
+    HRESULT hr = ::D3DCompile(
+        hlslSource.data(),
+        hlslSource.size(),
+        nameStr.c_str(),
+        nullptr,
+        D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        "VSMain",
+        "vs_5_0",
+        compileFlags,
+        0,
+        vsBlob.GetAddressOf(),
+        errBlob.GetAddressOf()
+    );
+    const std::string vsDiag = ExtractBlobString(errBlob.Get());
+    if (FAILED(hr)) {
+        LogError(
+            "D3DRenderer",
+            "River VSMain compile failed (" + nameStr + "): " + Logger::FormatHResult(hr) +
+                (vsDiag.empty() ? "" : "\n" + vsDiag)
+        );
+        return false;
+    }
+    if (!vsDiag.empty()) {
+        LogWarn("D3DRenderer", "River VSMain warnings (" + nameStr + "):\n" + vsDiag);
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> newVs;
+    hr = device_->CreateVertexShader(
+        vsBlob->GetBufferPointer(),
+        vsBlob->GetBufferSize(),
+        nullptr,
+        newVs.GetAddressOf()
+    );
+    if (FAILED(hr)) {
+        LogError("D3DRenderer", "CreateVertexShader failed: " + Logger::FormatHResult(hr));
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<ID3DBlob> psBlob;
+    errBlob.Reset();
+    hr = ::D3DCompile(
+        hlslSource.data(),
+        hlslSource.size(),
+        nameStr.c_str(),
+        nullptr,
+        D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        "PSMain",
+        "ps_5_0",
+        compileFlags,
+        0,
+        psBlob.GetAddressOf(),
+        errBlob.GetAddressOf()
+    );
+    const std::string psDiag = ExtractBlobString(errBlob.Get());
+    if (FAILED(hr)) {
+        LogError(
+            "D3DRenderer",
+            "River PSMain compile failed (" + nameStr + "): " + Logger::FormatHResult(hr) +
+                (psDiag.empty() ? "" : "\n" + psDiag)
+        );
+        return false;
+    }
+    if (!psDiag.empty()) {
+        LogWarn("D3DRenderer", "River PSMain warnings (" + nameStr + "):\n" + psDiag);
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> newPs;
+    hr = device_->CreatePixelShader(
+        psBlob->GetBufferPointer(),
+        psBlob->GetBufferSize(),
+        nullptr,
+        newPs.GetAddressOf()
+    );
+    if (FAILED(hr)) {
+        LogError("D3DRenderer", "CreatePixelShader failed: " + Logger::FormatHResult(hr));
+        return false;
+    }
+
+    bool wasReload = false;
+    {
+        std::lock_guard<std::mutex> lock(shaderMutex_);
+        wasReload = (vertexShader_ != nullptr && pixelShader_ != nullptr);
+        vertexShader_ = std::move(newVs);
+        pixelShader_ = std::move(newPs);
+        flushDebugAfterDraw_ = true;
+    }
+
+    const double elapsedMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - compileStart
+    ).count();
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(1)
+        << (wasReload ? "Hot-reloaded" : "Compiled")
+        << " river shaders (" << nameStr << ") in " << elapsedMs << " ms.";
+    LogInfo("D3DRenderer", oss.str());
     return true;
 }
 
@@ -354,8 +501,18 @@ bool D3DRenderer::CreateSurfaceAndSwapChain(std::uint32_t widthPx, std::uint32_t
     return true;
 }
 
-bool D3DRenderer::RecreateSurface(std::uint32_t widthPx, std::uint32_t heightPx) {
-    LogInfo("D3DRenderer", "Recreating cross-process surface (" + std::to_string(widthPx) + "x" + std::to_string(heightPx) + ").");
+bool D3DRenderer::RecreateSurface(
+    std::uint32_t widthPx,
+    std::uint32_t heightPx,
+    float logicalWidth,
+    float logicalHeight
+) {
+    logicalWidth_ = std::max(1.0f, logicalWidth);
+    logicalHeight_ = std::max(1.0f, logicalHeight);
+    LogInfo(
+        "D3DRenderer",
+        "Recreating cross-process surface (" + std::to_string(widthPx) + "x" + std::to_string(heightPx) + " px)."
+    );
     return CreateSurfaceAndSwapChain(widthPx, heightPx);
 }
 
@@ -375,7 +532,15 @@ bool D3DRenderer::CreateRenderTargetView() {
     return true;
 }
 
-bool D3DRenderer::Resize(std::uint32_t widthPx, std::uint32_t heightPx) {
+bool D3DRenderer::Resize(
+    std::uint32_t widthPx,
+    std::uint32_t heightPx,
+    float logicalWidth,
+    float logicalHeight
+) {
+    logicalWidth_ = std::max(1.0f, logicalWidth);
+    logicalHeight_ = std::max(1.0f, logicalHeight);
+
     const std::uint32_t targetW = std::max<std::uint32_t>(1u, widthPx);
     const std::uint32_t targetH = std::max<std::uint32_t>(1u, heightPx);
     if (targetW == widthPx_ && targetH == heightPx_) {
@@ -405,7 +570,7 @@ bool D3DRenderer::Resize(std::uint32_t widthPx, std::uint32_t heightPx) {
 }
 
 bool D3DRenderer::RenderClearTransparent() {
-    if (!IsReady()) {
+    if (!device_ || !context_ || !swapChain_ || !rtv_) {
         return false;
     }
     const float clearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -421,26 +586,83 @@ bool D3DRenderer::RenderClearTransparent() {
     return true;
 }
 
-bool D3DRenderer::RenderTestGradient(float timeSeconds) {
-    if (!IsReady()) {
+bool D3DRenderer::RenderRiver(const RenderFrame& frame, const AppConfig& config) {
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> activeVs;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> activePs;
+    bool shouldFlushDebug = false;
+    {
+        std::lock_guard<std::mutex> lock(shaderMutex_);
+        activeVs = vertexShader_;
+        activePs = pixelShader_;
+        shouldFlushDebug = flushDebugAfterDraw_;
+        flushDebugAfterDraw_ = false;
+    }
+
+    if (!device_ || !context_ || !swapChain_ || !rtv_ || !activeVs || !activePs) {
         return false;
     }
 
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    const HRESULT hrMap = context_->Map(testConstantBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
-    if (FAILED(hrMap)) {
-        LogError("D3DRenderer", "Map(testConstantBuffer) failed: " + Logger::FormatHResult(hrMap));
+    // 1. Upload 64x1 1D tide heightfield texture
+    D3D11_MAPPED_SUBRESOURCE mappedTex{};
+    const HRESULT hrTex = context_->Map(tideTexture_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedTex);
+    if (FAILED(hrTex)) {
+        LogError("D3DRenderer", "Map(tideTexture) failed: " + Logger::FormatHResult(hrTex));
+        return false;
+    }
+    if (mappedTex.RowPitch >= frame.tideTexBytes.size()) {
+        std::memcpy(mappedTex.pData, frame.tideTexBytes.data(), frame.tideTexBytes.size());
+    } else {
+        LogError(
+            "D3DRenderer",
+            "Unexpected tideTexture RowPitch=" + std::to_string(mappedTex.RowPitch) +
+                " < expected " + std::to_string(frame.tideTexBytes.size())
+        );
+        context_->Unmap(tideTexture_.Get(), 0);
+        return false;
+    }
+    context_->Unmap(tideTexture_.Get(), 0);
+
+    // 2. Upload 192B RiverConstants cbuffer
+    D3D11_MAPPED_SUBRESOURCE mappedCb{};
+    const HRESULT hrCb = context_->Map(riverConstantBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedCb);
+    if (FAILED(hrCb)) {
+        LogError("D3DRenderer", "Map(riverConstantBuffer) failed: " + Logger::FormatHResult(hrCb));
         return false;
     }
 
-    TestGradientConstants cb{};
-    cb.time = timeSeconds;
-    cb.width = static_cast<float>(widthPx_);
-    cb.height = static_cast<float>(heightPx_);
-    cb.pad = 0.0f;
-    std::memcpy(mapped.pData, &cb, sizeof(cb));
-    context_->Unmap(testConstantBuffer_.Get(), 0);
+    RiverConstants cb{};
+    cb.maxTide = frame.maxTide;
+    cb.time = frame.simTime;
+    cb.attached = frame.attached;
+    cb.shoreline = frame.shorelineSmooth;
 
+    cb.mouseX = frame.mouseX;
+    cb.mouseE = frame.mouseEnergy;
+    cb.swapT = frame.swapT;
+    cb.prevSeed = frame.prevSeed;
+
+    cb.currSeed = frame.currSeed;
+    cb.lightTheme = frame.systemUsesLightTheme ? 1.0f : 0.0f;
+    cb.enableTrayClamp = config.enableTrayClamp ? 1.0f : 0.0f;
+    cb.taskbarWidthLogical = logicalWidth_;
+
+    CopyRgb(cb.prevWin, frame.prevWin);
+    cb.taskbarHeightLogical = logicalHeight_;
+
+    CopyRgb(cb.prevMid, frame.prevMid);
+    CopyRgb(cb.nextWin, frame.nextWin);
+    CopyRgb(cb.nextMid, frame.nextMid);
+
+    CopyRgb(cb.wpDeep, frame.wallpaper.deep);
+    CopyRgb(cb.wpBlue, frame.wallpaper.blue);
+    CopyRgb(cb.wpSkyMist, frame.wallpaper.skyMist);
+    CopyRgb(cb.wpLavender, frame.wallpaper.lavender);
+    CopyRgb(cb.wpPeach, frame.wallpaper.peach);
+
+    std::memcpy(mappedCb.pData, &cb, sizeof(cb));
+    context_->Unmap(riverConstantBuffer_.Get(), 0);
+
+    // 3. Clear strictly to transparent black (0, 0, 0, 0) for PREMULTIPLIED composition
     const float clearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     ID3D11RenderTargetView* rtvRaw = rtv_.Get();
     context_->OMSetRenderTargets(1, &rtvRaw, nullptr);
@@ -459,19 +681,33 @@ bool D3DRenderer::RenderTestGradient(float timeSeconds) {
     context_->OMSetBlendState(blendState_.Get(), nullptr, 0xFFFFFFFFu);
     context_->IASetInputLayout(nullptr);
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    context_->VSSetShader(vertexShader_.Get(), nullptr, 0);
-    context_->PSSetShader(testPixelShader_.Get(), nullptr, 0);
+    context_->VSSetShader(activeVs.Get(), nullptr, 0);
+    context_->PSSetShader(activePs.Get(), nullptr, 0);
 
-    ID3D11Buffer* cbRaw = testConstantBuffer_.Get();
+    ID3D11Buffer* cbRaw = riverConstantBuffer_.Get();
     context_->PSSetConstantBuffers(0, 1, &cbRaw);
 
+    ID3D11ShaderResourceView* srvRaw = tideSrv_.Get();
+    context_->PSSetShaderResources(0, 1, &srvRaw);
+
+    ID3D11SamplerState* sampRaw = linearClampSampler_.Get();
+    context_->PSSetSamplers(0, 1, &sampRaw);
+
     context_->Draw(3, 0);
+
+    // Unbind SRV cleanly to avoid any Debug Layer hazard warnings on next frame's discard map
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+    context_->PSSetShaderResources(0, 1, &nullSrv);
 
     const HRESULT hrPresent = swapChain_->Present(0, 0);
     if (FAILED(hrPresent)) {
         LogError("D3DRenderer", "SwapChain::Present failed: " + Logger::FormatHResult(hrPresent));
         FlushDebugMessages();
         return false;
+    }
+
+    if (shouldFlushDebug) {
+        FlushDebugMessages();
     }
     return true;
 }

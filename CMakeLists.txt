@@ -45,6 +45,15 @@ target_link_libraries(tintide_sim PUBLIC tintide_core_types)
 tintide_apply_warnings(tintide_sim)
 
 # ---------------------------------------------------------------------------
+# 2b. Pure C++20 config JSON codec (ZERO Windows/DX/WinRT dependencies)
+# ---------------------------------------------------------------------------
+add_library(tintide_config_codec STATIC
+  src/core/config_codec.cpp
+)
+target_link_libraries(tintide_config_codec PUBLIC tintide_core_types)
+tintide_apply_warnings(tintide_config_codec)
+
+# ---------------------------------------------------------------------------
 # 3. Host structured logger & Win32 RAII helpers
 # ---------------------------------------------------------------------------
 add_library(tintide_logger STATIC
@@ -95,12 +104,16 @@ tintide_apply_warnings(Tintide.TaskbarTap)
 # ---------------------------------------------------------------------------
 add_executable(Tintide
   src/app/main.cpp
+  src/app/config_store.cpp
   src/app/tap_bridge.cpp
+  src/core/file_watcher.cpp
   src/render/d3d_renderer.cpp
+  src/render/shader_watcher.cpp
   src/app/tintide.manifest
 )
 target_link_libraries(Tintide PRIVATE
   tintide_sim
+  tintide_config_codec
   tintide_logger
   advapi32.lib
   d3d11.lib
@@ -123,8 +136,16 @@ target_compile_definitions(Tintide PRIVATE
 tintide_apply_warnings(Tintide)
 add_dependencies(Tintide Tintide.TaskbarTap)
 
+# Keep portable bin/shaders/river.hlsl in sync with source tree after every build
+add_custom_command(TARGET Tintide POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:Tintide>/shaders"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/river.hlsl"
+    "$<TARGET_FILE_DIR:Tintide>/shaders/river.hlsl"
+)
+
 # ---------------------------------------------------------------------------
-# 6. Pure C++20 simulation unit tests
+# 6. Pure C++20 unit tests (simulation + config codec)
 # ---------------------------------------------------------------------------
 enable_testing()
 
@@ -135,3 +156,11 @@ target_link_libraries(sim_tests PRIVATE tintide_sim)
 tintide_apply_warnings(sim_tests)
 
 add_test(NAME sim_tests COMMAND sim_tests)
+
+add_executable(config_tests
+  tests/config_tests.cpp
+)
+target_link_libraries(config_tests PRIVATE tintide_config_codec)
+tintide_apply_warnings(config_tests)
+
+add_test(NAME config_tests COMMAND config_tests)
