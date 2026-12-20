@@ -10,6 +10,7 @@
 #include "render/shader_watcher.hpp"
 #include "sensors/taskbar_tracker.hpp"
 #include "sensors/theme_sensor.hpp"
+#include "sensors/wallpaper_probe.hpp"
 #include "sensors/window_sensor.hpp"
 #include "sim/pigment_sim.hpp"
 #include "sim/tide_sim.hpp"
@@ -467,27 +468,38 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     return ::DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-bool HasProbeFlag() {
+enum class LaunchMode {
+    Normal = 0,
+    ProbeTap = 1,
+    ProbeWallpaper = 2
+};
+
+LaunchMode ParseLaunchMode() {
     int argc = 0;
     LPWSTR* argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
     tintide::UniqueLocalMem argvGuard(argv);
     if (argv == nullptr) {
-        return false;
+        return LaunchMode::Normal;
     }
     for (int i = 1; i < argc; ++i) {
-        if (std::wstring_view(argv[i]) == L"--probe") {
-            return true;
+        const std::wstring_view arg(argv[i]);
+        if (arg == L"--probe-wallpaper") {
+            return LaunchMode::ProbeWallpaper;
+        }
+        if (arg == L"--probe") {
+            return LaunchMode::ProbeTap;
         }
     }
-    return false;
+    return LaunchMode::Normal;
 }
 
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lpCmdLine*/, int /*nCmdShow*/) {
-    const bool probeOnly = HasProbeFlag();
+    const LaunchMode launchMode = ParseLaunchMode();
+    const bool isProbeMode = (launchMode != LaunchMode::Normal);
 
-    if (probeOnly && ::AttachConsole(ATTACH_PARENT_PROCESS)) {
+    if (isProbeMode && ::AttachConsole(ATTACH_PARENT_PROCESS)) {
         FILE* dummyOut = nullptr;
         ::freopen_s(&dummyOut, "CONOUT$", "w", stdout);
     }
@@ -498,12 +510,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     const std::filesystem::path actualLogDir = tintide::Logger::Instance().LogFilePath().parent_path();
 
     tintide::LogInfo("Main", "================================================================");
-    tintide::LogInfo(
-        "Main",
-        probeOnly
-            ? "Tintide started in --probe (Step 0A) mode."
-            : "Tintide started in Step 1D silent tray + adaptive sleep mode."
-    );
+    if (launchMode == LaunchMode::ProbeTap) {
+        tintide::LogInfo("Main", "Tintide started in --probe (Step 0A) mode.");
+    } else if (launchMode == LaunchMode::ProbeWallpaper) {
+        tintide::LogInfo("Main", "Tintide started in --probe-wallpaper (Step 2A Build 26300 read-only probe) mode.");
+    } else {
+        tintide::LogInfo("Main", "Tintide started in Step 1D silent tray + adaptive sleep mode.");
+    }
     tintide::LogInfo("Main", "Executable dir: " + tintide::Logger::WideToUtf8(exeDir.wstring()));
     tintide::LogInfo("Main", "Host log file : " + tintide::Logger::WideToUtf8(tintide::Logger::Instance().LogFilePath().wstring()));
 
@@ -512,7 +525,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         tintide::LogWarn("Main", "CoInitializeEx returned: " + tintide::Logger::FormatHResult(coInit.Result()));
     }
 
-    if (probeOnly) {
+    if (launchMode == LaunchMode::ProbeWallpaper) {
+        const auto summary = tintide::sensors::RunWallpaperAndWgcProbe();
+        tintide::Logger::Instance().Shutdown();
+        return summary.wgcSupported ? 0 : 1;
+    }
+
+    if (launchMode == LaunchMode::ProbeTap) {
         const tintide::ProbeResult res = tintide::TapBridge::RunReadOnlyProbe(exeDir);
         std::cout << "[Tintide Step 0A - Read-Only Probe]\n";
         std::cout << "  Host Log : " << tintide::Logger::WideToUtf8(tintide::Logger::Instance().LogFilePath().wstring()) << "\n";

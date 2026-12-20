@@ -122,6 +122,7 @@ add_executable(Tintide WIN32
   src/render/shader_watcher.cpp
   src/sensors/taskbar_tracker.cpp
   src/sensors/theme_sensor.cpp
+  src/sensors/wallpaper_probe.cpp
   src/sensors/window_sensor.cpp
   src/app/tintide.manifest
 )
@@ -141,6 +142,8 @@ target_link_libraries(Tintide PRIVATE
   oleaut32.lib
   shell32.lib
   user32.lib
+  windowscodecs.lib
+  windowsapp.lib
   wtsapi32.lib
 )
 target_compile_definitions(Tintide PRIVATE
