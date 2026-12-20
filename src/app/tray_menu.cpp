@@ -14,10 +14,10 @@ namespace {
 
 constexpr wchar_t kTrayMenuClass[] = L"TintideTrayPopupMenuWindow";
 
-constexpr float kMenuWidthDip = 118.0f;
-constexpr float kMenuPadDip = 4.0f;
-constexpr float kItemHeightDip = 28.0f;
-constexpr float kDividerHeightDip = 7.0f;
+constexpr float kMenuWidthDip = 136.0f;
+constexpr float kMenuPadDip = 6.0f;
+constexpr float kItemHeightDip = 32.0f;
+constexpr float kDividerHeightDip = 9.0f;
 constexpr float kMenuHeightDip = kMenuPadDip * 2.0f + kItemHeightDip * 3.0f + kDividerHeightDip;
 
 int DipToPx(float dip, UINT dpi) noexcept {
@@ -256,17 +256,17 @@ void TrayPopupMenu::Render() {
     const ui::UiThemePalette pal = ui::GetThemePalette(lightTheme_);
 
     renderTarget_->BeginDraw();
-    renderTarget_->Clear(pal.cardBg);
+    renderTarget_->Clear(pal.contentBg);
 
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush;
     renderTarget_->CreateSolidColorBrush(pal.textPrimary, brush.GetAddressOf());
     if (brush) {
-        // Subtle 1px pure-blue inner border
-        brush->SetColor(pal.borderBlue);
+        // Clean 1px neutral hairline border matching modern flat light style
+        brush->SetColor(pal.divider);
         renderTarget_->DrawRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, kMenuWidthDip - 0.5f, kMenuHeightDip - 0.5f), 7.0f, 7.0f),
+            D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, kMenuWidthDip - 0.5f, kMenuHeightDip - 0.5f), 8.0f, 8.0f),
             brush.Get(),
-            0.9f
+            1.0f
         );
 
         const wchar_t* labels[3] = {
@@ -283,27 +283,27 @@ void TrayPopupMenu::Render() {
 
             if (isHovered || isPressed) {
                 brush->SetColor(isExit ? pal.dangerHoverBg : (isPressed ? pal.itemPressed : pal.itemHover));
-                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(r, 5.0f, 5.0f), brush.Get());
+                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(r, 6.0f, 6.0f), brush.Get());
             }
 
             const D2D1_COLOR_F iconFg = isExit
                 ? (isHovered ? pal.dangerText : pal.textSecondary)
-                : (isHovered ? pal.accent : pal.textSecondary);
+                : (isHovered ? pal.textPrimary : pal.textSecondary);
             const D2D1_COLOR_F textFg = (isExit && isHovered) ? pal.dangerText : pal.textPrimary;
 
             brush->SetColor(iconFg);
-            const float iconCx = r.left + 13.5f;
+            const float iconCx = r.left + 15.0f;
             const float iconCy = (r.top + r.bottom) * 0.5f;
             if (i == 0) {
-                ui::DrawPauseOrPlayIcon(renderTarget_.Get(), d2dFactory_.Get(), brush.Get(), iconCx, iconCy, 4.1f, isPaused_);
+                ui::DrawPauseOrPlayIcon(renderTarget_.Get(), d2dFactory_.Get(), brush.Get(), iconCx, iconCy, 4.4f, isPaused_);
             } else if (i == 1) {
-                ui::DrawSlidersIcon(renderTarget_.Get(), brush.Get(), iconCx, iconCy, 4.6f);
+                ui::DrawSlidersIcon(renderTarget_.Get(), brush.Get(), iconCx, iconCy, 4.8f);
             } else {
-                ui::DrawExitIcon(renderTarget_.Get(), brush.Get(), iconCx, iconCy, 4.4f);
+                ui::DrawExitIcon(renderTarget_.Get(), brush.Get(), iconCx, iconCy, 4.6f);
             }
 
             brush->SetColor(textFg);
-            const D2D1_RECT_F textRect = D2D1::RectF(r.left + 26.0f, r.top, r.right - 6.0f, r.bottom);
+            const D2D1_RECT_F textRect = D2D1::RectF(r.left + 29.0f, r.top, r.right - 8.0f, r.bottom);
             renderTarget_->DrawTextW(
                 labels[i],
                 static_cast<UINT32>(::wcslen(labels[i])),
@@ -313,9 +313,15 @@ void TrayPopupMenu::Render() {
             );
         }
 
-        // Faded blue hairline divider above Exit
+        // Subtle neutral 1px hairline divider above Exit
         const float divY = kMenuPadDip + kItemHeightDip * 2.0f + kDividerHeightDip * 0.5f;
-        ui::DrawFadedBlueDivider(renderTarget_.Get(), kMenuPadDip + 4.0f, kMenuWidthDip - kMenuPadDip - 4.0f, divY, 0.30f, 1.0f);
+        brush->SetColor(pal.rowDivider);
+        renderTarget_->DrawLine(
+            D2D1::Point2F(kMenuPadDip + 6.0f, divY),
+            D2D1::Point2F(kMenuWidthDip - kMenuPadDip - 6.0f, divY),
+            brush.Get(),
+            1.0f
+        );
     }
 
     const HRESULT hr = renderTarget_->EndDraw();

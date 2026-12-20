@@ -16,25 +16,27 @@ namespace tintide {
 namespace {
 
 constexpr wchar_t kSettingsWindowClass[] = L"TintideSettingsWindow";
+constexpr wchar_t kAppVersionLabel[] = L"v0.1.0";
 constexpr UINT_PTR kTimerDebouncedSave = 101;
 constexpr UINT kDebouncedSaveDelayMs = 250;
 
-constexpr float kDefaultWidthDip = 640.0f;
-constexpr float kDefaultHeightDip = 740.0f;
-constexpr float kMinWidthDip = 560.0f;
+constexpr float kDefaultWidthDip = 820.0f;
+constexpr float kDefaultHeightDip = 540.0f;
+constexpr float kMinWidthDip = 720.0f;
 constexpr float kMinHeightDip = 480.0f;
 
-constexpr float kHeaderHeightDip = 74.0f;
-constexpr float kFooterHeightDip = 58.0f;
-constexpr float kOuterPadDip = 22.0f;
-constexpr float kCardPadXDip = 20.0f;
-constexpr float kCardGapDip = 16.0f;
-constexpr float kCardHeaderHDip = 40.0f;
-constexpr float kRowToggleHDip = 58.0f;
-constexpr float kRowSliderSubHDip = 78.0f;
-constexpr float kRowSliderCompactHDip = 64.0f;
-constexpr float kResetBtnSizeDip = 26.0f;
-constexpr float kResetGapDip = 10.0f;
+constexpr float kSidebarWidthDip = 196.0f;
+constexpr float kPageHeaderHeightDip = 70.0f;
+constexpr float kContentPadLeftDip = 30.0f;
+constexpr float kContentPadRightDip = 28.0f;
+constexpr float kScrollbarReserveDip = 12.0f;
+constexpr float kGroupHeaderHDip = 32.0f;
+constexpr float kGroupGapDip = 18.0f;
+constexpr float kRowHeightDip = 58.0f;
+constexpr float kResetBtnSizeDip = 24.0f;
+constexpr float kResetSlotWidthDip = 30.0f;
+constexpr float kSliderWidthDip = 166.0f;
+constexpr float kValueWidthDip = 46.0f;
 
 int DipToPx(float dip, UINT dpi) noexcept {
     return static_cast<int>(std::lround(dip * static_cast<float>(dpi) / 96.0f));
@@ -46,6 +48,28 @@ bool PointInRect(float x, float y, const D2D1_RECT_F& r) noexcept {
 
 bool NearlyEqual(float a, float b, float eps = 0.004f) noexcept {
     return std::abs(a - b) <= eps;
+}
+
+const wchar_t* GetNavLabel(int index) noexcept {
+    switch (index) {
+        case 0: return L"外观";
+        case 1: return L"交互";
+        case 2: return L"高级";
+        case 3: return L"系统";
+        case 4: return L"关于";
+        default: return L"";
+    }
+}
+
+const wchar_t* GetTabSubtitle(int index) noexcept {
+    switch (index) {
+        case 0: return L"调整颜色河的取色来源、丝流质感与任务栏底边表现";
+        case 1: return L"控制颜色河的流动节奏、切色防抖与窗口浸水响应";
+        case 2: return L"微调壁纸与窗口取色边界、水位阈值与丝流弯折曲线";
+        case 3: return L"管理开机自启、配置文件、诊断日志与默认参数重置";
+        case 4: return L"了解 Tintide 版本信息、开源项目仓库与更新计划";
+        default: return L"";
+    }
 }
 
 } // namespace
@@ -139,15 +163,17 @@ void SettingsWindow::ShowOrFocus(
     RECT desired{0, 0, DipToPx(kDefaultWidthDip, dpi_), DipToPx(kDefaultHeightDip, dpi_)};
     ::AdjustWindowRectExForDpi(&desired, style, FALSE, 0, dpi_);
 
-    const int maxW = std::max(440, static_cast<int>(workArea.right - workArea.left) - 40);
-    const int maxH = std::max(420, static_cast<int>(workArea.bottom - workArea.top) - 40);
+    const int maxW = std::max(560, static_cast<int>(workArea.right - workArea.left) - 40);
+    const int maxH = std::max(440, static_cast<int>(workArea.bottom - workArea.top) - 40);
     const int winW = std::min(static_cast<int>(desired.right - desired.left), maxW);
     const int winH = std::min(static_cast<int>(desired.bottom - desired.top), maxH);
     const int winX = workArea.left + ((workArea.right - workArea.left) - winW) / 2;
     const int winY = workArea.top + ((workArea.bottom - workArea.top) - winH) / 2;
 
+    activeTab_ = NavTab::Appearance;
     scrollY_ = 0.0f;
     hovered_ = {};
+    hoveredRowIndex_ = -1;
     draggingSliderRow_ = -1;
     draggingScrollbar_ = false;
     mouseTracked_ = false;
@@ -185,7 +211,7 @@ void SettingsWindow::ShowOrFocus(
     ::ShowWindow(hwnd_, SW_SHOWNORMAL);
     ::SetForegroundWindow(hwnd_);
     ::InvalidateRect(hwnd_, nullptr, FALSE);
-    LogInfo("SettingsUI", "Opened lightweight Direct2D settings window (white + bright-blue theme).");
+    LogInfo("SettingsUI", "Opened modern flat-light 5-tab settings window (820x540 DIP).");
 }
 
 void SettingsWindow::Close() {
@@ -218,23 +244,25 @@ void SettingsWindow::SyncExternalConfig(const AppConfig& config) {
 
 void SettingsWindow::BuildRowDescriptors() {
     rows_.clear();
-    rows_.reserve(18);
+    rows_.reserve(26);
 
-    auto addSeg = [&](SettingId id, bool adv, const wchar_t* title, const wchar_t* sub, std::vector<std::wstring> opts) {
+    auto addSeg = [&](NavTab tab, const wchar_t* grp, SettingId id, const wchar_t* title, const wchar_t* sub, std::vector<std::wstring> opts) {
         RowLayout r{};
+        r.tab = tab;
+        r.groupTitle = grp;
         r.id = id;
         r.kind = ControlKind::Segmented;
-        r.isAdvanced = adv;
         r.title = title;
         r.subtitle = sub;
         r.options = std::move(opts);
         rows_.push_back(std::move(r));
     };
-    auto addFloat = [&](SettingId id, bool adv, const wchar_t* title, const wchar_t* sub, float mn, float mx, float st) {
+    auto addFloat = [&](NavTab tab, const wchar_t* grp, SettingId id, const wchar_t* title, const wchar_t* sub, float mn, float mx, float st) {
         RowLayout r{};
+        r.tab = tab;
+        r.groupTitle = grp;
         r.id = id;
         r.kind = ControlKind::SliderFloat;
-        r.isAdvanced = adv;
         r.title = title;
         r.subtitle = sub;
         r.minVal = mn;
@@ -242,11 +270,12 @@ void SettingsWindow::BuildRowDescriptors() {
         r.stepVal = st;
         rows_.push_back(std::move(r));
     };
-    auto addInt = [&](SettingId id, bool adv, const wchar_t* title, const wchar_t* sub, int mn, int mx) {
+    auto addInt = [&](NavTab tab, const wchar_t* grp, SettingId id, const wchar_t* title, const wchar_t* sub, int mn, int mx) {
         RowLayout r{};
+        r.tab = tab;
+        r.groupTitle = grp;
         r.id = id;
         r.kind = ControlKind::SliderInt;
-        r.isAdvanced = adv;
         r.title = title;
         r.subtitle = sub;
         r.minVal = static_cast<float>(mn);
@@ -254,137 +283,218 @@ void SettingsWindow::BuildRowDescriptors() {
         r.stepVal = 1.0f;
         rows_.push_back(std::move(r));
     };
-    auto addToggle = [&](SettingId id, bool adv, const wchar_t* title, const wchar_t* sub) {
+    auto addToggle = [&](NavTab tab, const wchar_t* grp, SettingId id, const wchar_t* title, const wchar_t* sub, bool placeholder = false, const wchar_t* badge = L"") {
         RowLayout r{};
+        r.tab = tab;
+        r.groupTitle = grp;
         r.id = id;
         r.kind = ControlKind::Toggle;
-        r.isAdvanced = adv;
         r.title = title;
         r.subtitle = sub;
+        r.isPlaceholder = placeholder;
+        r.badgeLabel = badge;
+        r.hasReset = !placeholder;
+        rows_.push_back(std::move(r));
+    };
+    auto addAction = [&](NavTab tab, const wchar_t* grp, SettingId id, const wchar_t* title, const wchar_t* sub, const wchar_t* btnLabel, bool placeholder = false, const wchar_t* badge = L"", bool extLink = false) {
+        RowLayout r{};
+        r.tab = tab;
+        r.groupTitle = grp;
+        r.id = id;
+        r.kind = ControlKind::ActionButton;
+        r.title = title;
+        r.subtitle = sub;
+        r.actionLabel = btnLabel;
+        r.isPlaceholder = placeholder;
+        r.badgeLabel = badge;
+        r.isExternalLink = extLink;
+        r.hasReset = false;
         rows_.push_back(std::move(r));
     };
 
-    // Card 1: 色彩与流动 (8 rows)
-    addSeg(SettingId::ColorMode, false, L"色彩模式", L"实时取色自壁纸与当前窗口，或使用内置预设", {L"实时取色", L"预设配色"});
-    addSeg(SettingId::ColorPreset, false, L"预设配色", L"预设模式及受限窗口的兜底配色方案", {L"洁白", L"暖阳", L"深夜", L"薄荷"});
-    addFloat(SettingId::FlowSpeed, false, L"河流流速", L"丝流在河道内部向右缓慢流淌的速度", 0.10f, 1.00f, 0.01f);
-    addFloat(SettingId::Laziness, false, L"涨落慵懒度", L"数值越大，涨退潮与换色过渡越舒缓", 0.40f, 1.60f, 0.02f);
-    addInt(SettingId::WindowColorPercent, false, L"窗口色占比", L"默认 40%，调节窗口色与壁纸色的编织浓淡", 10, 75);
-    addFloat(SettingId::TideSlopeWidth, false, L"局部水位过渡坡度", L"小窗与分屏波峰向两侧回落的舒缓宽度（最高 5.0）", 0.30f, 5.00f, 0.05f);
-    addFloat(SettingId::StreamSharpness, false, L"丝流质感", L"柔雾融合  ↔  清晰编织", 0.00f, 1.00f, 0.02f);
-    addInt(SettingId::ColorDebounceLevel, false, L"切色防抖强度", L"0 敏捷不防抖  ↔  10 强防抖过滤画面微动", 0, 10);
+    // 1. 外观 (6 rows)
+    addSeg(NavTab::Appearance, L"配色来源", SettingId::ColorMode, L"色彩模式", L"实时取色自壁纸与当前窗口，或使用内置预设", {L"实时取色", L"预设配色"});
+    addSeg(NavTab::Appearance, L"", SettingId::ColorPreset, L"预设配色", L"预设模式及受限窗口的兜底配色方案", {L"洁白", L"暖阳", L"深夜", L"薄荷"});
+    addInt(NavTab::Appearance, L"画面质感", SettingId::WindowColorPercent, L"窗口色占比", L"调节窗口色与壁纸色的编织浓淡（默认 40%）", 10, 75);
+    addFloat(NavTab::Appearance, L"", SettingId::StreamSharpness, L"丝流质感", L"柔雾融合  ↔  清晰编织", 0.00f, 1.00f, 0.02f);
+    addToggle(NavTab::Appearance, L"", SettingId::EnableShoreline, L"底边流动细河", L"纯桌面静息时在屏幕底边保留 0~5px 微起伏细流");
+    addToggle(NavTab::Appearance, L"", SettingId::EnableTrayClamp, L"托盘文字可读性保护", L"在右侧托盘与时间区域平滑压制或托底亮度");
 
-    // Card 2: 水面交互与系统 (4 rows)
-    addToggle(SettingId::EnableShoreline, false, L"底边流动细河", L"纯桌面静息时在屏幕底边保留 0~5px 微起伏细流");
-    addToggle(SettingId::EnableBowWave, false, L"浸水横向壅水", L"浸水小窗横向拖动时前缘微微推浪跟进");
-    addToggle(SettingId::EnableTrayClamp, false, L"托盘文字可读性保护", L"在右侧托盘与时间区域平滑压制或托底亮度");
-    addToggle(SettingId::AutoStart, false, L"开机自动启动", L"登录 Windows 时自动静默驻留系统托盘");
+    // 2. 交互 (5 rows)
+    addFloat(NavTab::Interaction, L"流动节奏", SettingId::FlowSpeed, L"河流流速", L"丝流在河道内部向右缓慢流淌的速度", 0.10f, 1.00f, 0.01f);
+    addFloat(NavTab::Interaction, L"", SettingId::Laziness, L"涨落慵懒度", L"数值越大，涨退潮与换色过渡越舒缓", 0.40f, 1.60f, 0.02f);
+    addInt(NavTab::Interaction, L"", SettingId::ColorDebounceLevel, L"切色防抖强度", L"0 敏捷不防抖  ↔  10 强防抖过滤画面微动", 0, 10);
+    addFloat(NavTab::Interaction, L"水面响应", SettingId::TideSlopeWidth, L"局部水位过渡坡度", L"小窗与分屏波峰向两侧回落的舒缓宽度", 0.30f, 5.00f, 0.05f);
+    addToggle(NavTab::Interaction, L"", SettingId::EnableBowWave, L"浸水横向壅水", L"浸水小窗横向拖动时前缘微微推浪跟进");
 
-    // Card 3: 高级微调 (6 rows, collapsed by default)
-    addSeg(SettingId::WallpaperSampleAboveTaskbar, true, L"壁纸取色范围", L"是否纳入任务栏正上方临近窄带作顶边衔接", {L"仅任务栏", L"含上方临近区"});
-    addSeg(SettingId::WindowSampleMode, true, L"窗口底边框融合", L"应对浅色圆角外壳配深色内容的窗口", {L"融顶 + 内容", L"仅取边框色"});
-    addSeg(SettingId::WindowBorderStartPx, true, L"有效底边框起点", L"跳过最底 1px 描边线可避免杂边干扰", {L"0 px", L"1 px"});
-    addFloat(SettingId::SubmergedFullDepth, true, L"小窗涨满深度阈值", L"小窗伸入多少倍任务栏高度时局部水位涨满", 0.50f, 1.50f, 0.05f);
-    addFloat(SettingId::WindowPigmentStartTide, true, L"窗口色起流时机", L"全屏/分屏涨潮越过该水位后窗口色开始流入", 0.20f, 0.70f, 0.01f);
-    addFloat(SettingId::SlopeFlowFollow, true, L"坡面水流线弯折贴合度", L"丝流随局部水位坡面等比压缩弯折的紧贴程度", 0.20f, 1.00f, 0.02f);
+    // 3. 高级 (6 rows)
+    addSeg(NavTab::Advanced, L"取色探测", SettingId::WallpaperSampleAboveTaskbar, L"壁纸取色范围", L"是否纳入任务栏正上方临近窄带作顶边衔接", {L"仅任务栏", L"含上方临近区"});
+    addSeg(NavTab::Advanced, L"", SettingId::WindowSampleMode, L"窗口底边框融合", L"应对浅色圆角外壳配深色内容的窗口", {L"融顶 + 内容", L"仅取边框色"});
+    addSeg(NavTab::Advanced, L"", SettingId::WindowBorderStartPx, L"有效底边框起点", L"跳过最底 1px 描边线可避免杂边干扰", {L"0 px", L"1 px"});
+    addFloat(NavTab::Advanced, L"物理曲线", SettingId::SubmergedFullDepth, L"小窗涨满深度阈值", L"小窗伸入多少倍任务栏高度时局部水位涨满", 0.50f, 1.50f, 0.05f);
+    addFloat(NavTab::Advanced, L"", SettingId::WindowPigmentStartTide, L"窗口色起流时机", L"全屏/分屏涨潮越过该水位后窗口色开始流入", 0.20f, 0.70f, 0.01f);
+    addFloat(NavTab::Advanced, L"", SettingId::SlopeFlowFollow, L"坡面水流线弯折贴合度", L"丝流随局部水位坡面等比压缩弯折的紧贴程度", 0.20f, 1.00f, 0.02f);
+
+    // 4. 系统 (4 rows)
+    addToggle(NavTab::System, L"常规", SettingId::AutoStart, L"开机自动启动", L"登录 Windows 时自动静默驻留系统托盘");
+    addAction(NavTab::System, L"配置与日志", SettingId::OpenConfig, L"配置文件", L"编辑便携目录中的 config.json，保存后实时热生效", L"打开文件");
+    addAction(NavTab::System, L"", SettingId::OpenLogs, L"运行日志", L"查看主程序与任务栏挂载模块的诊断日志目录", L"打开目录");
+    addAction(NavTab::System, L"重置", SettingId::ResetAll, L"恢复默认设置", L"将所有外观、交互与高级参数还原为初始默认值", L"全部恢复默认");
+
+    // 5. 关于 (3 rows)
+    addAction(NavTab::About, L"项目与更新", SettingId::OpenProjectUrl, L"项目地址", L"https://github.com/Ainscel/Tintide", L"打开 GitHub", false, L"", true);
+    addAction(NavTab::About, L"", SettingId::CheckUpdatePlaceholder, L"检查更新", L"后续版本将支持在线检测 GitHub Releases 新版本", L"检查更新", true, L"敬请期待");
+    addToggle(NavTab::About, L"", SettingId::AutoUpdatePlaceholder, L"自动更新", L"后续版本将支持后台静默检测并提示更新", true, L"敬请期待");
 }
 
 void SettingsWindow::RecomputeLayout() {
-    const float scrollBarReserve = 14.0f;
-    const float cardLeft = kOuterPadDip;
-    const float cardRight = std::max(cardLeft + 380.0f, clientWidthDip_ - kOuterPadDip - scrollBarReserve);
-    const float innerLeft = cardLeft + kCardPadXDip;
-    const float innerRight = cardRight - kCardPadXDip;
+    // 1. Sidebar navigation item rects (window-space DIPs)
+    const float navMarginX = 10.0f;
+    const float navItemH = 36.0f;
+    const float navGap = 4.0f;
+    float navY = 66.0f;
+    for (int i = 0; i < 4; ++i) {
+        navItemRects_[i] = D2D1::RectF(navMarginX, navY, kSidebarWidthDip - navMarginX, navY + navItemH);
+        navY += navItemH + navGap;
+    }
+    // Pin "关于" cleanly at the bottom of the sidebar
+    const float aboutTop = std::max(navY + 20.0f, clientHeightDip_ - 52.0f);
+    navItemRects_[4] = D2D1::RectF(navMarginX, aboutTop, kSidebarWidthDip - navMarginX, aboutTop + navItemH);
 
-    float y = 16.0f;
+    // 2. Right scrollable content layout (content-space DIPs; x is window-space DIPs)
+    const float innerLeft = kSidebarWidthDip + kContentPadLeftDip;
+    const float innerRight = std::max(innerLeft + 340.0f, clientWidthDip_ - kContentPadRightDip - kScrollbarReserveDip);
 
-    auto layoutRow = [&](RowLayout& row) {
-        const bool isSlider = (row.kind == ControlKind::SliderFloat || row.kind == ControlKind::SliderInt);
-        if (isSlider) {
-            const float h = row.subtitle.empty() ? kRowSliderCompactHDip : kRowSliderSubHDip;
-            row.rowRect = D2D1::RectF(cardLeft, y, cardRight, y + h);
+    float y = 14.0f;
+    aboutHeroRect_ = D2D1::RectF(0, 0, 0, 0);
+    if (activeTab_ == NavTab::About) {
+        aboutHeroRect_ = D2D1::RectF(innerLeft, y, innerRight, y + 76.0f);
+        y += 88.0f;
+    }
 
-            // Reset icon sits cleanly on top-right beside the value pill
-            const float resetRight = innerRight;
-            const float resetLeft = resetRight - kResetBtnSizeDip;
-            const float resetTop = y + 10.0f;
-            row.resetBtnRect = D2D1::RectF(resetLeft, resetTop, resetRight, resetTop + kResetBtnSizeDip);
+    bool firstGroup = true;
+    bool prevRowInSameGroup = false;
 
-            // Full-width slider track spans cleanly across bottom half of the row
-            const float sliderTop = y + h - 28.0f;
-            row.controlRect = D2D1::RectF(innerLeft, sliderTop, innerRight, sliderTop + 22.0f);
-            y += h;
-        } else {
-            const float h = kRowToggleHDip;
-            row.rowRect = D2D1::RectF(cardLeft, y, cardRight, y + h);
+    for (RowLayout& row : rows_) {
+        if (row.tab != activeTab_) {
+            row.groupHeaderRect = D2D1::RectF(0, 0, 0, 0);
+            row.rowRect = D2D1::RectF(0, 0, 0, 0);
+            row.controlRect = D2D1::RectF(0, 0, 0, 0);
+            row.valueRect = D2D1::RectF(0, 0, 0, 0);
+            row.badgeRect = D2D1::RectF(0, 0, 0, 0);
+            row.resetBtnRect = D2D1::RectF(0, 0, 0, 0);
+            row.showTopDivider = false;
+            continue;
+        }
 
-            const float resetRight = innerRight;
-            const float resetLeft = resetRight - kResetBtnSizeDip;
-            const float resetTop = y + (h - kResetBtnSizeDip) * 0.5f;
-            row.resetBtnRect = D2D1::RectF(resetLeft, resetTop, resetRight, resetTop + kResetBtnSizeDip);
-
-            const float ctrlRight = resetLeft - kResetGapDip;
-            float ctrlWidth = 44.0f;
-            float ctrlH = 24.0f;
-            if (row.kind == ControlKind::Segmented) {
-                ctrlWidth = (row.options.size() >= 4) ? 224.0f : 204.0f;
-                ctrlH = 30.0f;
+        if (!row.groupTitle.empty()) {
+            if (!firstGroup) {
+                y += kGroupGapDip;
             }
-            const float ctrlLeft = std::max(innerLeft + 210.0f, ctrlRight - ctrlWidth);
-            const float ctrlTop = y + (h - ctrlH) * 0.5f;
-            row.controlRect = D2D1::RectF(ctrlLeft, ctrlTop, ctrlRight, ctrlTop + ctrlH);
-            y += h;
+            firstGroup = false;
+            row.groupHeaderRect = D2D1::RectF(innerLeft, y, innerRight, y + kGroupHeaderHDip);
+            y += kGroupHeaderHDip;
+            prevRowInSameGroup = false;
+        } else {
+            row.groupHeaderRect = D2D1::RectF(0, 0, 0, 0);
         }
-    };
 
-    // Card 1: rows 0..7
-    const float c1Top = y;
-    y += kCardHeaderHDip;
-    for (int i = 0; i < 8 && i < static_cast<int>(rows_.size()); ++i) {
-        layoutRow(rows_[i]);
-    }
-    y += 4.0f;
-    card1Rect_ = D2D1::RectF(cardLeft, c1Top, cardRight, y);
-    y += kCardGapDip;
+        row.showTopDivider = prevRowInSameGroup;
+        prevRowInSameGroup = true;
 
-    // Card 2: rows 8..11
-    const float c2Top = y;
-    y += kCardHeaderHDip;
-    for (int i = 8; i < 12 && i < static_cast<int>(rows_.size()); ++i) {
-        layoutRow(rows_[i]);
-    }
-    y += 4.0f;
-    card2Rect_ = D2D1::RectF(cardLeft, c2Top, cardRight, y);
-    y += kCardGapDip;
+        row.rowRect = D2D1::RectF(innerLeft, y, innerRight, y + kRowHeightDip);
+        const float midY = y + kRowHeightDip * 0.5f;
 
-    // Card 3: Advanced (collapsible), rows 12..17
-    const float c3Top = y;
-    advancedHeaderRect_ = D2D1::RectF(cardLeft, c3Top, cardRight, c3Top + 48.0f);
-    y += 48.0f;
-    if (advancedExpanded_) {
-        for (int i = 12; i < static_cast<int>(rows_.size()); ++i) {
-            layoutRow(rows_[i]);
+        if (row.hasReset) {
+            row.resetBtnRect = D2D1::RectF(
+                innerRight - kResetBtnSizeDip,
+                midY - kResetBtnSizeDip * 0.5f,
+                innerRight,
+                midY + kResetBtnSizeDip * 0.5f
+            );
+        } else {
+            row.resetBtnRect = D2D1::RectF(0, 0, 0, 0);
         }
-        y += 4.0f;
-    } else {
-        for (int i = 12; i < static_cast<int>(rows_.size()); ++i) {
-            rows_[i].rowRect = D2D1::RectF(0, 0, 0, 0);
-            rows_[i].controlRect = D2D1::RectF(0, 0, 0, 0);
-            rows_[i].resetBtnRect = D2D1::RectF(0, 0, 0, 0);
-        }
-    }
-    card3Rect_ = D2D1::RectF(cardLeft, c3Top, cardRight, y);
-    y += 18.0f;
 
+        const float ctrlRightEdge = row.hasReset ? (innerRight - kResetSlotWidthDip) : innerRight;
+        row.valueRect = D2D1::RectF(0, 0, 0, 0);
+        row.badgeRect = D2D1::RectF(0, 0, 0, 0);
+
+        if (row.kind == ControlKind::SliderFloat || row.kind == ControlKind::SliderInt) {
+            const float valRight = ctrlRightEdge;
+            const float valLeft = valRight - kValueWidthDip;
+            row.valueRect = D2D1::RectF(valLeft, midY - 12.0f, valRight, midY + 12.0f);
+
+            const float sliderRight = valLeft - 10.0f;
+            const float sliderLeft = sliderRight - kSliderWidthDip;
+            row.controlRect = D2D1::RectF(sliderLeft, midY - 12.0f, sliderRight, midY + 12.0f);
+        } else if (row.kind == ControlKind::Toggle) {
+            const float toggleW = 40.0f;
+            const float toggleH = 22.0f;
+            row.controlRect = D2D1::RectF(
+                ctrlRightEdge - toggleW,
+                midY - toggleH * 0.5f,
+                ctrlRightEdge,
+                midY + toggleH * 0.5f
+            );
+            if (!row.badgeLabel.empty()) {
+                const float badgeW = 62.0f;
+                const float badgeH = 22.0f;
+                row.badgeRect = D2D1::RectF(
+                    row.controlRect.left - 10.0f - badgeW,
+                    midY - badgeH * 0.5f,
+                    row.controlRect.left - 10.0f,
+                    midY + badgeH * 0.5f
+                );
+            }
+        } else if (row.kind == ControlKind::Segmented) {
+            const float segW = (row.options.size() >= 4) ? 216.0f : 194.0f;
+            const float segH = 30.0f;
+            row.controlRect = D2D1::RectF(
+                ctrlRightEdge - segW,
+                midY - segH * 0.5f,
+                ctrlRightEdge,
+                midY + segH * 0.5f
+            );
+        } else if (row.kind == ControlKind::ActionButton) {
+            float btnW = 92.0f;
+            if (row.id == SettingId::ResetAll) {
+                btnW = 108.0f;
+            } else if (row.id == SettingId::OpenProjectUrl) {
+                btnW = 114.0f;
+            }
+            const float btnH = 30.0f;
+            row.controlRect = D2D1::RectF(
+                ctrlRightEdge - btnW,
+                midY - btnH * 0.5f,
+                ctrlRightEdge,
+                midY + btnH * 0.5f
+            );
+            if (!row.badgeLabel.empty()) {
+                const float badgeW = 62.0f;
+                const float badgeH = 22.0f;
+                row.badgeRect = D2D1::RectF(
+                    row.controlRect.left - 10.0f - badgeW,
+                    midY - badgeH * 0.5f,
+                    row.controlRect.left - 10.0f,
+                    midY + badgeH * 0.5f
+                );
+            }
+        }
+
+        y += kRowHeightDip;
+    }
+
+    y += 22.0f;
     contentHeightDip_ = y;
-    const float viewportH = std::max(1.0f, clientHeightDip_ - kHeaderHeightDip - kFooterHeightDip);
+    const float viewportH = std::max(1.0f, clientHeightDip_ - kPageHeaderHeightDip);
     maxScrollY_ = std::max(0.0f, contentHeightDip_ - viewportH);
     ClampScroll();
 
-    // Scrollbar track & thumb
-    const float sbLeft = clientWidthDip_ - 12.0f;
-    const float sbRight = clientWidthDip_ - 6.0f;
-    scrollbarTrackRect_ = D2D1::RectF(sbLeft, kHeaderHeightDip + 8.0f, sbRight, clientHeightDip_ - kFooterHeightDip - 8.0f);
+    // 3. Scrollbar track & thumb
+    const float sbLeft = clientWidthDip_ - 10.0f;
+    const float sbRight = clientWidthDip_ - 5.0f;
+    scrollbarTrackRect_ = D2D1::RectF(sbLeft, kPageHeaderHeightDip + 8.0f, sbRight, clientHeightDip_ - 8.0f);
     if (maxScrollY_ > 1.0f) {
         const float trackH = std::max(20.0f, scrollbarTrackRect_.bottom - scrollbarTrackRect_.top);
         const float thumbH = std::max(32.0f, trackH * (viewportH / contentHeightDip_));
@@ -394,14 +504,6 @@ void SettingsWindow::RecomputeLayout() {
     } else {
         scrollbarThumbRect_ = D2D1::RectF(0, 0, 0, 0);
     }
-
-    // Footer buttons (window-space DIPs)
-    const float footTop = clientHeightDip_ - kFooterHeightDip;
-    const float btnH = 32.0f;
-    const float btnY = footTop + (kFooterHeightDip - btnH) * 0.5f;
-    footerOpenConfigRect_ = D2D1::RectF(kOuterPadDip, btnY, kOuterPadDip + 104.0f, btnY + btnH);
-    footerOpenLogsRect_ = D2D1::RectF(kOuterPadDip + 114.0f, btnY, kOuterPadDip + 218.0f, btnY + btnH);
-    footerResetAllRect_ = D2D1::RectF(clientWidthDip_ - kOuterPadDip - 114.0f, btnY, clientWidthDip_ - kOuterPadDip, btnY + btnH);
 }
 
 void SettingsWindow::ClampScroll() noexcept {
@@ -429,13 +531,13 @@ bool SettingsWindow::IsRowModified(SettingId id) const noexcept {
         case SettingId::SubmergedFullDepth: return !NearlyEqual(config_.submergedFullDepth, def.submergedFullDepth);
         case SettingId::WindowPigmentStartTide: return !NearlyEqual(config_.windowPigmentStartTide, def.windowPigmentStartTide);
         case SettingId::SlopeFlowFollow: return !NearlyEqual(config_.slopeFlowFollow, def.slopeFlowFollow);
+        default: return false;
     }
-    return false;
 }
 
 bool SettingsWindow::AnySettingModified() const noexcept {
     for (const RowLayout& r : rows_) {
-        if (IsRowModified(r.id)) {
+        if (r.hasReset && IsRowModified(r.id)) {
             return true;
         }
     }
@@ -471,7 +573,7 @@ int SettingsWindow::GetRowSegmentIndex(SettingId id) const noexcept {
         case SettingId::WindowSampleMode:
             return (config_.windowSampleMode == "edge") ? 1 : 0;
         case SettingId::WindowBorderStartPx:
-            return (config_.windowBorderStartPx == 1) ? 1 : 0;
+            return (config_.windowBorderStartPx == 0) ? 0 : 1;
         default:
             return 0;
     }
@@ -483,38 +585,46 @@ bool SettingsWindow::GetRowToggleValue(SettingId id) const noexcept {
         case SettingId::EnableBowWave: return config_.enableBowWave;
         case SettingId::EnableTrayClamp: return config_.enableTrayClamp;
         case SettingId::AutoStart: return autoStartEnabled_;
+        case SettingId::AutoUpdatePlaceholder: return false;
         default: return false;
     }
 }
 
 std::wstring SettingsWindow::FormatRowValue(SettingId id) const {
     std::wostringstream oss;
-    oss << std::fixed << std::setprecision(2);
+    oss << std::fixed;
     switch (id) {
         case SettingId::FlowSpeed:
-            oss << config_.flowSpeed;
-            return oss.str();
+            oss << std::setprecision(2) << config_.flowSpeed;
+            break;
         case SettingId::Laziness:
-            oss << config_.laziness;
-            return oss.str();
+            oss << std::setprecision(2) << config_.laziness;
+            break;
         case SettingId::WindowColorPercent:
-            return std::to_wstring(config_.windowColorPercent) + L"%";
+            oss << config_.windowColorPercent << L"%";
+            break;
         case SettingId::TideSlopeWidth:
-            oss << config_.tideSlopeWidth;
-            return oss.str();
+            oss << std::setprecision(2) << config_.tideSlopeWidth;
+            break;
         case SettingId::StreamSharpness:
-            return std::to_wstring(static_cast<int>(std::lround(config_.streamSharpness * 100.0f))) + L"%";
+            oss << static_cast<int>(std::lround(config_.streamSharpness * 100.0f)) << L"%";
+            break;
         case SettingId::ColorDebounceLevel:
-            return std::to_wstring(config_.colorDebounceLevel) + L" 级";
+            oss << config_.colorDebounceLevel;
+            break;
         case SettingId::SubmergedFullDepth:
-            return std::to_wstring(static_cast<int>(std::lround(config_.submergedFullDepth * 100.0f))) + L"%";
+            oss << std::setprecision(2) << config_.submergedFullDepth << L"x";
+            break;
         case SettingId::WindowPigmentStartTide:
-            return std::to_wstring(static_cast<int>(std::lround(config_.windowPigmentStartTide * 100.0f))) + L"%";
+            oss << static_cast<int>(std::lround(config_.windowPigmentStartTide * 100.0f)) << L"%";
+            break;
         case SettingId::SlopeFlowFollow:
-            return std::to_wstring(static_cast<int>(std::lround(config_.slopeFlowFollow * 100.0f))) + L"%";
+            oss << static_cast<int>(std::lround(config_.slopeFlowFollow * 100.0f)) << L"%";
+            break;
         default:
-            return L"";
+            break;
     }
+    return oss.str();
 }
 
 bool SettingsWindow::ApplySliderFromDipX(int rowIndex, float dipX) {
@@ -522,60 +632,60 @@ bool SettingsWindow::ApplySliderFromDipX(int rowIndex, float dipX) {
         return false;
     }
     const RowLayout& row = rows_[rowIndex];
-    const float trackLeft = row.controlRect.left + 8.0f;
-    const float trackRight = row.controlRect.right - 8.0f;
-    const float t = std::clamp((dipX - trackLeft) / std::max(1.0f, trackRight - trackLeft), 0.0f, 1.0f);
-    const float raw = row.minVal + t * (row.maxVal - row.minVal);
-    const float snapped = std::clamp(
-        std::round(raw / row.stepVal) * row.stepVal,
-        row.minVal,
-        row.maxVal
-    );
+    const float trackLeft = row.controlRect.left + 7.0f;
+    const float trackRight = row.controlRect.right - 7.0f;
+    const float span = std::max(1.0f, trackRight - trackLeft);
+    const float t = std::clamp((dipX - trackLeft) / span, 0.0f, 1.0f);
+    float v = row.minVal + t * (row.maxVal - row.minVal);
+    if (row.stepVal > 0.0f) {
+        v = std::round((v - row.minVal) / row.stepVal) * row.stepVal + row.minVal;
+    }
+    v = std::clamp(v, row.minVal, row.maxVal);
 
     bool changed = false;
     switch (row.id) {
         case SettingId::FlowSpeed:
-            changed = !NearlyEqual(config_.flowSpeed, snapped, 1e-4f);
-            config_.flowSpeed = snapped;
+            changed = !NearlyEqual(config_.flowSpeed, v, 0.001f);
+            config_.flowSpeed = v;
             break;
         case SettingId::Laziness:
-            changed = !NearlyEqual(config_.laziness, snapped, 1e-4f);
-            config_.laziness = snapped;
+            changed = !NearlyEqual(config_.laziness, v, 0.001f);
+            config_.laziness = v;
             break;
         case SettingId::WindowColorPercent: {
-            const int iv = std::clamp(static_cast<int>(std::lround(snapped)), 10, 75);
+            const int iv = std::clamp(static_cast<int>(std::lround(v)), 10, 75);
             changed = (config_.windowColorPercent != iv);
             config_.windowColorPercent = iv;
             break;
         }
         case SettingId::TideSlopeWidth:
-            changed = !NearlyEqual(config_.tideSlopeWidth, snapped, 1e-4f);
-            config_.tideSlopeWidth = snapped;
+            changed = !NearlyEqual(config_.tideSlopeWidth, v, 0.001f);
+            config_.tideSlopeWidth = v;
             break;
         case SettingId::StreamSharpness:
-            changed = !NearlyEqual(config_.streamSharpness, snapped, 1e-4f);
-            config_.streamSharpness = snapped;
+            changed = !NearlyEqual(config_.streamSharpness, v, 0.001f);
+            config_.streamSharpness = v;
             break;
         case SettingId::ColorDebounceLevel: {
-            const int iv = std::clamp(static_cast<int>(std::lround(snapped)), 0, 10);
+            const int iv = std::clamp(static_cast<int>(std::lround(v)), 0, 10);
             changed = (config_.colorDebounceLevel != iv);
             config_.colorDebounceLevel = iv;
             break;
         }
         case SettingId::SubmergedFullDepth:
-            changed = !NearlyEqual(config_.submergedFullDepth, snapped, 1e-4f);
-            config_.submergedFullDepth = snapped;
+            changed = !NearlyEqual(config_.submergedFullDepth, v, 0.001f);
+            config_.submergedFullDepth = v;
             break;
         case SettingId::WindowPigmentStartTide:
-            changed = !NearlyEqual(config_.windowPigmentStartTide, snapped, 1e-4f);
-            config_.windowPigmentStartTide = snapped;
+            changed = !NearlyEqual(config_.windowPigmentStartTide, v, 0.001f);
+            config_.windowPigmentStartTide = v;
             break;
         case SettingId::SlopeFlowFollow:
-            changed = !NearlyEqual(config_.slopeFlowFollow, snapped, 1e-4f);
-            config_.slopeFlowFollow = snapped;
+            changed = !NearlyEqual(config_.slopeFlowFollow, v, 0.001f);
+            config_.slopeFlowFollow = v;
             break;
         default:
-            break;
+            return false;
     }
 
     if (changed) {
@@ -590,42 +700,47 @@ void SettingsWindow::ApplySegmentClick(int rowIndex, int segmentIndex) {
         return;
     }
     const RowLayout& row = rows_[rowIndex];
+    if (segmentIndex >= static_cast<int>(row.options.size())) {
+        return;
+    }
+
     bool changed = false;
     switch (row.id) {
         case SettingId::ColorMode: {
-            const std::string next = (segmentIndex == 1) ? "preset" : "live";
-            changed = (config_.colorMode != next);
-            config_.colorMode = next;
+            const std::string target = (segmentIndex == 1) ? "preset" : "live";
+            changed = (config_.colorMode != target);
+            config_.colorMode = target;
             break;
         }
         case SettingId::ColorPreset: {
-            static const char* kPresets[4] = {"white", "warm", "dark", "mint"};
-            const int idx = std::clamp(segmentIndex, 0, 3);
-            changed = (config_.colorPreset != kPresets[idx]);
-            config_.colorPreset = kPresets[idx];
+            static constexpr const char* kPresets[4] = {"white", "warm", "dark", "mint"};
+            const std::string target = kPresets[std::clamp(segmentIndex, 0, 3)];
+            changed = (config_.colorPreset != target);
+            config_.colorPreset = target;
             break;
         }
         case SettingId::WallpaperSampleAboveTaskbar: {
-            const bool next = (segmentIndex == 1);
-            changed = (config_.wallpaperSampleAboveTaskbar != next);
-            config_.wallpaperSampleAboveTaskbar = next;
+            const bool target = (segmentIndex == 1);
+            changed = (config_.wallpaperSampleAboveTaskbar != target);
+            config_.wallpaperSampleAboveTaskbar = target;
             break;
         }
         case SettingId::WindowSampleMode: {
-            const std::string next = (segmentIndex == 1) ? "edge" : "hybrid";
-            changed = (config_.windowSampleMode != next);
-            config_.windowSampleMode = next;
+            const std::string target = (segmentIndex == 1) ? "edge" : "hybrid";
+            changed = (config_.windowSampleMode != target);
+            config_.windowSampleMode = target;
             break;
         }
         case SettingId::WindowBorderStartPx: {
-            const int next = (segmentIndex == 1) ? 1 : 0;
-            changed = (config_.windowBorderStartPx != next);
-            config_.windowBorderStartPx = next;
+            const int target = (segmentIndex == 0) ? 0 : 1;
+            changed = (config_.windowBorderStartPx != target);
+            config_.windowBorderStartPx = target;
             break;
         }
         default:
-            break;
+            return;
     }
+
     if (changed) {
         NotifyPreviewAndScheduleSave(true);
         ::InvalidateRect(hwnd_, nullptr, FALSE);
@@ -636,17 +751,21 @@ void SettingsWindow::ApplyToggleClick(int rowIndex) {
     if (rowIndex < 0 || rowIndex >= static_cast<int>(rows_.size())) {
         return;
     }
-    const SettingId id = rows_[rowIndex].id;
-    if (id == SettingId::AutoStart) {
-        const bool target = !autoStartEnabled_;
-        if (callbacks_.onSetAutoStart && callbacks_.onSetAutoStart(target)) {
-            autoStartEnabled_ = target;
+    const RowLayout& row = rows_[rowIndex];
+    if (row.isPlaceholder) {
+        return;
+    }
+
+    if (row.id == SettingId::AutoStart) {
+        const bool next = !autoStartEnabled_;
+        if (callbacks_.onSetAutoStart && callbacks_.onSetAutoStart(next)) {
+            autoStartEnabled_ = next;
             ::InvalidateRect(hwnd_, nullptr, FALSE);
         }
         return;
     }
 
-    switch (id) {
+    switch (row.id) {
         case SettingId::EnableShoreline:
             config_.enableShoreline = !config_.enableShoreline;
             break;
@@ -661,6 +780,34 @@ void SettingsWindow::ApplyToggleClick(int rowIndex) {
     }
     NotifyPreviewAndScheduleSave(true);
     ::InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void SettingsWindow::TriggerActionClick(SettingId id) {
+    switch (id) {
+        case SettingId::OpenConfig:
+            if (callbacks_.onOpenConfigFile) {
+                callbacks_.onOpenConfigFile();
+            }
+            break;
+        case SettingId::OpenLogs:
+            if (callbacks_.onOpenLogDir) {
+                callbacks_.onOpenLogDir();
+            }
+            break;
+        case SettingId::ResetAll:
+            if (AnySettingModified()) {
+                ResetAllSettings();
+            }
+            break;
+        case SettingId::OpenProjectUrl:
+            if (callbacks_.onOpenProjectUrl) {
+                callbacks_.onOpenProjectUrl();
+            }
+            break;
+        case SettingId::CheckUpdatePlaceholder:
+        default:
+            break;
+    }
 }
 
 void SettingsWindow::ResetSingleSetting(SettingId id) {
@@ -744,15 +891,14 @@ void SettingsWindow::FlushPendingSave() {
 }
 
 SettingsWindow::HitResult SettingsWindow::HitTest(float dipX, float dipY) const noexcept {
-    // 1. Footer buttons (always fixed at bottom)
-    if (PointInRect(dipX, dipY, footerOpenConfigRect_)) {
-        return {HitZone::FooterOpenConfig, -1, -1};
-    }
-    if (PointInRect(dipX, dipY, footerOpenLogsRect_)) {
-        return {HitZone::FooterOpenLogs, -1, -1};
-    }
-    if (PointInRect(dipX, dipY, footerResetAllRect_)) {
-        return {HitZone::FooterResetAll, -1, -1};
+    // 1. Left navigation sidebar
+    if (dipX < kSidebarWidthDip) {
+        for (int i = 0; i < 5; ++i) {
+            if (PointInRect(dipX, dipY, navItemRects_[i])) {
+                return {HitZone::NavItem, i, -1};
+            }
+        }
+        return {};
     }
 
     // 2. Scrollbar thumb
@@ -761,24 +907,23 @@ SettingsWindow::HitResult SettingsWindow::HitTest(float dipX, float dipY) const 
     }
 
     // 3. Scrollable content area
-    if (dipY < kHeaderHeightDip || dipY > clientHeightDip_ - kFooterHeightDip) {
+    if (dipY < kPageHeaderHeightDip) {
         return {};
     }
-    const float contentY = dipY - kHeaderHeightDip + scrollY_;
-
-    if (PointInRect(dipX, contentY, advancedHeaderRect_)) {
-        return {HitZone::AdvancedHeader, -1, -1};
-    }
+    const float contentY = dipY - kPageHeaderHeightDip + scrollY_;
 
     for (int i = 0; i < static_cast<int>(rows_.size()); ++i) {
         const RowLayout& row = rows_[i];
-        if (row.isAdvanced && !advancedExpanded_) {
+        if (row.tab != activeTab_) {
             continue;
         }
-        if (PointInRect(dipX, contentY, row.resetBtnRect)) {
+        if (row.hasReset && IsRowModified(row.id) && PointInRect(dipX, contentY, row.resetBtnRect)) {
             return {HitZone::RowReset, i, -1};
         }
-        if (PointInRect(dipX, contentY, row.controlRect)) {
+        if (!row.isPlaceholder && PointInRect(dipX, contentY, row.controlRect)) {
+            if (row.id == SettingId::ResetAll && !AnySettingModified()) {
+                return {};
+            }
             int segIdx = -1;
             if (row.kind == ControlKind::Segmented && !row.options.empty()) {
                 const float w = row.controlRect.right - row.controlRect.left;
@@ -847,12 +992,16 @@ bool SettingsWindow::EnsureGraphicsResources() {
         return true;
     };
 
-    if (!makeFmt(titleFormat_, DWRITE_FONT_WEIGHT_SEMI_BOLD, 19.0f, DWRITE_TEXT_ALIGNMENT_LEADING) ||
-        !makeFmt(sectionFormat_, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0f, DWRITE_TEXT_ALIGNMENT_LEADING) ||
-        !makeFmt(labelFormat_, DWRITE_FONT_WEIGHT_MEDIUM, 13.5f, DWRITE_TEXT_ALIGNMENT_LEADING) ||
+    if (!makeFmt(brandTitleFormat_, DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.5f, DWRITE_TEXT_ALIGNMENT_LEADING) ||
+        !makeFmt(pageTitleFormat_, DWRITE_FONT_WEIGHT_SEMI_BOLD, 18.0f, DWRITE_TEXT_ALIGNMENT_LEADING) ||
+        !makeFmt(navFormat_, DWRITE_FONT_WEIGHT_NORMAL, 13.0f, DWRITE_TEXT_ALIGNMENT_LEADING) ||
+        !makeFmt(navActiveFormat_, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0f, DWRITE_TEXT_ALIGNMENT_LEADING) ||
+        !makeFmt(groupFormat_, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0f, DWRITE_TEXT_ALIGNMENT_LEADING) ||
+        !makeFmt(labelFormat_, DWRITE_FONT_WEIGHT_MEDIUM, 13.0f, DWRITE_TEXT_ALIGNMENT_LEADING) ||
         !makeFmt(subFormat_, DWRITE_FONT_WEIGHT_NORMAL, 11.5f, DWRITE_TEXT_ALIGNMENT_LEADING) ||
-        !makeFmt(valueFormat_, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0f, DWRITE_TEXT_ALIGNMENT_CENTER) ||
-        !makeFmt(centerSmallFormat_, DWRITE_FONT_WEIGHT_NORMAL, 12.0f, DWRITE_TEXT_ALIGNMENT_CENTER)) {
+        !makeFmt(valueFormat_, DWRITE_FONT_WEIGHT_MEDIUM, 12.0f, DWRITE_TEXT_ALIGNMENT_TRAILING) ||
+        !makeFmt(centerSmallFormat_, DWRITE_FONT_WEIGHT_NORMAL, 11.5f, DWRITE_TEXT_ALIGNMENT_CENTER) ||
+        !makeFmt(centerMediumFormat_, DWRITE_FONT_WEIGHT_MEDIUM, 12.0f, DWRITE_TEXT_ALIGNMENT_CENTER)) {
         return false;
     }
 
@@ -880,12 +1029,16 @@ bool SettingsWindow::EnsureGraphicsResources() {
 
 void SettingsWindow::DiscardGraphicsResources() {
     renderTarget_.Reset();
-    titleFormat_.Reset();
-    sectionFormat_.Reset();
+    brandTitleFormat_.Reset();
+    pageTitleFormat_.Reset();
+    navFormat_.Reset();
+    navActiveFormat_.Reset();
+    groupFormat_.Reset();
     labelFormat_.Reset();
     subFormat_.Reset();
     valueFormat_.Reset();
     centerSmallFormat_.Reset();
+    centerMediumFormat_.Reset();
     dwriteFactory_.Reset();
     d2dFactory_.Reset();
 }
@@ -903,183 +1056,284 @@ void SettingsWindow::Render() {
     }
 
     renderTarget_->BeginDraw();
-    renderTarget_->Clear(pal.windowBg);
+    renderTarget_->Clear(pal.contentBg);
 
-    // 1. Clean Pure-White Header with Brand Wave Mark & Faded Blue Hairline
-    brush->SetColor(pal.windowBg);
-    renderTarget_->FillRectangle(D2D1::RectF(0.0f, 0.0f, clientWidthDip_, kHeaderHeightDip), brush.Get());
+    // -------------------------------------------------------------------------
+    // 1. Left Sidebar (soft neutral gray #F7F8FA + 1px hairline separator)
+    // -------------------------------------------------------------------------
+    brush->SetColor(pal.sidebarBg);
+    renderTarget_->FillRectangle(D2D1::RectF(0.0f, 0.0f, kSidebarWidthDip, clientHeightDip_), brush.Get());
 
-    ui::DrawBrandWaveMark(renderTarget_.Get(), d2dFactory_.Get(), brush.Get(), kOuterPadDip, 19.0f, 34.0f);
-
-    const float titleLeft = kOuterPadDip + 46.0f;
+    // Brand mark & version at top-left
+    ui::DrawBrandWaveMark(renderTarget_.Get(), d2dFactory_.Get(), brush.Get(), 18.0f, 18.0f, 28.0f);
     brush->SetColor(pal.textPrimary);
     const wchar_t* brandName = L"Tintide";
     renderTarget_->DrawTextW(
         brandName,
         static_cast<UINT32>(::wcslen(brandName)),
-        titleFormat_.Get(),
-        D2D1::RectF(titleLeft, 13.0f, titleLeft + 84.0f, 40.0f),
+        brandTitleFormat_.Get(),
+        D2D1::RectF(54.0f, 16.0f, 130.0f, 36.0f),
+        brush.Get()
+    );
+    brush->SetColor(pal.textMuted);
+    renderTarget_->DrawTextW(
+        kAppVersionLabel,
+        static_cast<UINT32>(::wcslen(kAppVersionLabel)),
+        subFormat_.Get(),
+        D2D1::RectF(54.0f, 33.0f, 140.0f, 49.0f),
         brush.Get()
     );
 
-    // Flat white-fill + crisp blue-outline pill "偏好设置" (dark ink text, zero fill clutter)
-    const D2D1_RECT_F badgeRect = D2D1::RectF(titleLeft + 80.0f, 18.0f, titleLeft + 142.0f, 36.0f);
-    brush->SetColor(pal.borderBlue);
-    renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(badgeRect, 9.0f, 9.0f), brush.Get(), 1.0f);
+    // Subtle hairline above pinned "关于" item
+    const float aboutDividerY = navItemRects_[4].top - 10.0f;
+    brush->SetColor(pal.divider);
+    renderTarget_->DrawLine(
+        D2D1::Point2F(16.0f, aboutDividerY),
+        D2D1::Point2F(kSidebarWidthDip - 16.0f, aboutDividerY),
+        brush.Get(),
+        1.0f
+    );
+
+    // Navigation items
+    for (int i = 0; i < 5; ++i) {
+        const D2D1_RECT_F& nr = navItemRects_[i];
+        const bool isActive = (static_cast<int>(activeTab_) == i);
+        const bool isHovered = (hovered_.zone == HitZone::NavItem && hovered_.index == i);
+
+        if (isActive) {
+            brush->SetColor(pal.navSelected);
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(nr, 6.0f, 6.0f), brush.Get());
+            // Restrained 3px cobalt-blue left indicator pill
+            brush->SetColor(pal.accent);
+            renderTarget_->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(nr.left + 1.5f, nr.top + 9.0f, nr.left + 4.5f, nr.bottom - 9.0f), 1.5f, 1.5f),
+                brush.Get()
+            );
+        } else if (isHovered) {
+            brush->SetColor(pal.navHover);
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(nr, 6.0f, 6.0f), brush.Get());
+        }
+
+        const float iconCx = nr.left + 21.0f;
+        const float iconCy = (nr.top + nr.bottom) * 0.5f;
+        brush->SetColor(isActive ? pal.accent : pal.textSecondary);
+        switch (i) {
+            case 0: ui::DrawAppearanceIcon(renderTarget_.Get(), d2dFactory_.Get(), brush.Get(), iconCx, iconCy, 6.2f); break;
+            case 1: ui::DrawInteractIcon(renderTarget_.Get(), d2dFactory_.Get(), brush.Get(), iconCx, iconCy, 6.0f); break;
+            case 2: ui::DrawSlidersIcon(renderTarget_.Get(), brush.Get(), iconCx, iconCy, 5.8f); break;
+            case 3: ui::DrawSystemIcon(renderTarget_.Get(), brush.Get(), iconCx, iconCy, 5.8f); break;
+            case 4: ui::DrawAboutIcon(renderTarget_.Get(), brush.Get(), iconCx, iconCy, 6.0f); break;
+            default: break;
+        }
+
+        brush->SetColor(isActive ? pal.textPrimary : pal.textSecondary);
+        const wchar_t* label = GetNavLabel(i);
+        renderTarget_->DrawTextW(
+            label,
+            static_cast<UINT32>(::wcslen(label)),
+            isActive ? navActiveFormat_.Get() : navFormat_.Get(),
+            D2D1::RectF(nr.left + 38.0f, nr.top, nr.right - 8.0f, nr.bottom),
+            brush.Get()
+        );
+    }
+
+    // Crisp 1px vertical separator between sidebar and content
+    brush->SetColor(pal.divider);
+    renderTarget_->DrawLine(
+        D2D1::Point2F(kSidebarWidthDip - 0.5f, 0.0f),
+        D2D1::Point2F(kSidebarWidthDip - 0.5f, clientHeightDip_),
+        brush.Get(),
+        1.0f
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. Right Content Header (pure white flat header + subtle 1px hairline)
+    // -------------------------------------------------------------------------
+    const float headerLeft = kSidebarWidthDip + kContentPadLeftDip;
+    const float headerRight = clientWidthDip_ - kContentPadRightDip;
+    const int tabIdx = static_cast<int>(activeTab_);
+
     brush->SetColor(pal.textPrimary);
-    const wchar_t* badgeLabel = L"偏好设置";
+    const wchar_t* pageTitle = GetNavLabel(tabIdx);
     renderTarget_->DrawTextW(
-        badgeLabel,
-        static_cast<UINT32>(::wcslen(badgeLabel)),
-        centerSmallFormat_.Get(),
-        badgeRect,
+        pageTitle,
+        static_cast<UINT32>(::wcslen(pageTitle)),
+        pageTitleFormat_.Get(),
+        D2D1::RectF(headerLeft, 15.0f, headerRight, 40.0f),
         brush.Get()
     );
 
     brush->SetColor(pal.textSecondary);
-    const wchar_t* headerSub = L"拖动即刻预览于任务栏 · 每项右侧小图标可单独恢复默认";
+    const wchar_t* pageSub = GetTabSubtitle(tabIdx);
     renderTarget_->DrawTextW(
-        headerSub,
-        static_cast<UINT32>(::wcslen(headerSub)),
+        pageSub,
+        static_cast<UINT32>(::wcslen(pageSub)),
         subFormat_.Get(),
-        D2D1::RectF(titleLeft, 41.0f, clientWidthDip_ - kOuterPadDip, 60.0f),
+        D2D1::RectF(headerLeft, 41.0f, headerRight, 59.0f),
         brush.Get()
     );
 
-    ui::DrawFadedBlueDivider(renderTarget_.Get(), kOuterPadDip, clientWidthDip_ - kOuterPadDip, kHeaderHeightDip - 0.5f, 0.36f, 1.0f);
+    brush->SetColor(pal.rowDivider);
+    renderTarget_->DrawLine(
+        D2D1::Point2F(kSidebarWidthDip, kPageHeaderHeightDip - 0.5f),
+        D2D1::Point2F(clientWidthDip_, kPageHeaderHeightDip - 0.5f),
+        brush.Get(),
+        1.0f
+    );
 
-    // 2. Scrollable Flat Content Area (pure white, no card boxes, no inter-item lines)
-    const D2D1_RECT_F clipRect = D2D1::RectF(0.0f, kHeaderHeightDip, clientWidthDip_, clientHeightDip_ - kFooterHeightDip);
+    // -------------------------------------------------------------------------
+    // 3. Scrollable Flat Content Body
+    // -------------------------------------------------------------------------
+    const D2D1_RECT_F clipRect = D2D1::RectF(kSidebarWidthDip, kPageHeaderHeightDip, clientWidthDip_, clientHeightDip_);
     renderTarget_->PushAxisAlignedClip(clipRect, D2D1_ANTIALIAS_MODE_ALIASED);
-    renderTarget_->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, kHeaderHeightDip - scrollY_));
+    renderTarget_->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, kPageHeaderHeightDip - scrollY_));
 
-    // Flat section titles (dark ink text + tiny 2px blue accent bar, zero boxes)
-    auto drawSectionHeader = [&](const D2D1_RECT_F& secRect, const wchar_t* text) {
-        const float pillX = secRect.left + kCardPadXDip;
-        const float pillY = secRect.top + 13.0f;
-        brush->SetColor(pal.accent);
-        renderTarget_->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(pillX, pillY, pillX + 2.5f, pillY + 13.0f), 1.25f, 1.25f),
-            brush.Get()
-        );
+    // About Hero Block (flat minimalist)
+    if (activeTab_ == NavTab::About) {
+        const D2D1_RECT_F& hr = aboutHeroRect_;
+        ui::DrawBrandWaveMark(renderTarget_.Get(), d2dFactory_.Get(), brush.Get(), hr.left, hr.top + 12.0f, 46.0f);
+
+        const float textX = hr.left + 60.0f;
         brush->SetColor(pal.textPrimary);
         renderTarget_->DrawTextW(
-            text,
-            static_cast<UINT32>(::wcslen(text)),
-            sectionFormat_.Get(),
-            D2D1::RectF(pillX + 10.0f, secRect.top + 6.0f, secRect.right - kCardPadXDip, secRect.top + 34.0f),
+            brandName,
+            static_cast<UINT32>(::wcslen(brandName)),
+            pageTitleFormat_.Get(),
+            D2D1::RectF(textX, hr.top + 12.0f, textX + 80.0f, hr.top + 38.0f),
             brush.Get()
         );
-    };
-    drawSectionHeader(card1Rect_, L"色彩与流动");
 
-    // Faded blue horizontal section divider between Section 1 & Section 2
-    ui::DrawFadedBlueDivider(
-        renderTarget_.Get(),
-        card1Rect_.left + kCardPadXDip,
-        card1Rect_.right - kCardPadXDip,
-        card1Rect_.bottom + kCardGapDip * 0.5f,
-        0.34f,
-        1.0f
-    );
-    drawSectionHeader(card2Rect_, L"水面交互与系统");
-
-    // Faded blue horizontal section divider between Section 2 & Section 3 (Advanced)
-    ui::DrawFadedBlueDivider(
-        renderTarget_.Get(),
-        card2Rect_.left + kCardPadXDip,
-        card2Rect_.right - kCardPadXDip,
-        card2Rect_.bottom + kCardGapDip * 0.5f,
-        0.34f,
-        1.0f
-    );
-
-    // Collapsible Advanced Header (flat, zero box border)
-    if (hovered_.zone == HitZone::AdvancedHeader) {
-        brush->SetColor(pal.itemHover);
-        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(advancedHeaderRect_, 6.0f, 6.0f), brush.Get());
-    }
-    {
-        const float pillX = advancedHeaderRect_.left + kCardPadXDip;
-        const float pillY = advancedHeaderRect_.top + 17.5f;
-        brush->SetColor(pal.accent);
-        renderTarget_->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(pillX, pillY, pillX + 2.5f, pillY + 13.0f), 1.25f, 1.25f),
-            brush.Get()
-        );
-        brush->SetColor(pal.textPrimary);
-        renderTarget_->DrawTextW(
-            L"高级微调",
-            4,
-            sectionFormat_.Get(),
-            D2D1::RectF(pillX + 10.0f, advancedHeaderRect_.top, pillX + 90.0f, advancedHeaderRect_.bottom),
-            brush.Get()
-        );
-        brush->SetColor(pal.textMuted);
-        const wchar_t* advHint = advancedExpanded_ ? L"点击收起高级参数" : L"壁纸/边框取色与水位曲线细节（点击展开）";
-        renderTarget_->DrawTextW(
-            advHint,
-            static_cast<UINT32>(::wcslen(advHint)),
-            subFormat_.Get(),
-            D2D1::RectF(pillX + 82.0f, advancedHeaderRect_.top, advancedHeaderRect_.right - 40.0f, advancedHeaderRect_.bottom),
-            brush.Get()
-        );
+        // Version pill
+        const D2D1_RECT_F verPill = D2D1::RectF(textX + 74.0f, hr.top + 16.0f, textX + 124.0f, hr.top + 35.0f);
+        brush->SetColor(pal.badgeBg);
+        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(verPill, 9.5f, 9.5f), brush.Get());
         brush->SetColor(pal.textSecondary);
-        ui::DrawChevronIcon(
-            renderTarget_.Get(),
+        renderTarget_->DrawTextW(
+            kAppVersionLabel,
+            static_cast<UINT32>(::wcslen(kAppVersionLabel)),
+            centerSmallFormat_.Get(),
+            verPill,
+            brush.Get()
+        );
+
+        const wchar_t* tagline = L"面向 Windows 11 的任务栏动态颜料河视觉伴侣";
+        brush->SetColor(pal.textSecondary);
+        renderTarget_->DrawTextW(
+            tagline,
+            static_cast<UINT32>(::wcslen(tagline)),
+            subFormat_.Get(),
+            D2D1::RectF(textX, hr.top + 39.0f, hr.right, hr.top + 59.0f),
+            brush.Get()
+        );
+
+        brush->SetColor(pal.rowDivider);
+        renderTarget_->DrawLine(
+            D2D1::Point2F(hr.left, hr.bottom),
+            D2D1::Point2F(hr.right, hr.bottom),
             brush.Get(),
-            advancedHeaderRect_.right - 24.0f,
-            (advancedHeaderRect_.top + advancedHeaderRect_.bottom) * 0.5f,
-            4.5f,
-            advancedExpanded_
+            1.0f
         );
     }
 
-    // Draw all visible rows (ZERO inter-item divider lines for clean flat minimalism)
+    // Draw rows for active tab
     for (int i = 0; i < static_cast<int>(rows_.size()); ++i) {
         const RowLayout& row = rows_[i];
-        if (row.isAdvanced && !advancedExpanded_) {
+        if (row.tab != activeTab_) {
             continue;
         }
 
-        const bool isSlider = (row.kind == ControlKind::SliderFloat || row.kind == ControlKind::SliderInt);
-        const bool dimmedPreset = (row.id == SettingId::ColorPreset && config_.colorMode != "preset");
-        const float textLeft = row.rowRect.left + kCardPadXDip;
-
-        if (isSlider) {
-            const float valuePillW = 54.0f;
-            const float valuePillRight = row.resetBtnRect.left - 8.0f;
-            const float valuePillLeft = valuePillRight - valuePillW;
-            const float textRight = valuePillLeft - 12.0f;
-
-            brush->SetColor(pal.textPrimary);
+        // Section Group Header
+        if (!row.groupTitle.empty()) {
+            brush->SetColor(pal.textSecondary);
             renderTarget_->DrawTextW(
-                row.title.c_str(),
-                static_cast<UINT32>(row.title.size()),
-                labelFormat_.Get(),
-                D2D1::RectF(textLeft, row.rowRect.top + 8.0f, textRight, row.rowRect.top + 30.0f),
+                row.groupTitle.c_str(),
+                static_cast<UINT32>(row.groupTitle.size()),
+                groupFormat_.Get(),
+                row.groupHeaderRect,
                 brush.Get()
             );
-            if (!row.subtitle.empty()) {
-                brush->SetColor(pal.textSecondary);
-                renderTarget_->DrawTextW(
-                    row.subtitle.c_str(),
-                    static_cast<UINT32>(row.subtitle.size()),
-                    subFormat_.Get(),
-                    D2D1::RectF(textLeft, row.rowRect.top + 28.0f, textRight, row.rowRect.top + 47.0f),
-                    brush.Get()
-                );
-            }
+        }
 
-            // Flat white value pill with restrained blue hairline border & dark ink text (no fill!)
-            const D2D1_RECT_F pillRect = D2D1::RectF(
-                valuePillLeft,
-                row.resetBtnRect.top + 2.0f,
-                valuePillRight,
-                row.resetBtnRect.bottom - 2.0f
+        // Whisper-light 1px intra-group hairline divider
+        if (row.showTopDivider) {
+            brush->SetColor(pal.rowDivider);
+            renderTarget_->DrawLine(
+                D2D1::Point2F(row.rowRect.left, row.rowRect.top + 0.5f),
+                D2D1::Point2F(row.rowRect.right, row.rowRect.top + 0.5f),
+                brush.Get(),
+                1.0f
             );
-            brush->SetColor(pal.borderBlue);
-            renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(pillRect, 6.0f, 6.0f), brush.Get(), 1.0f);
+        }
+
+        const bool dimmedPreset = (row.id == SettingId::ColorPreset && config_.colorMode != "preset");
+        const bool dimmedResetAll = (row.id == SettingId::ResetAll && !AnySettingModified());
+        const bool mutedRow = dimmedPreset || row.isPlaceholder;
+
+        // Compute left text right-bound cleanly before badge / control
+        float textRight = row.controlRect.left - 16.0f;
+        if (!row.badgeLabel.empty()) {
+            textRight = std::min(textRight, row.badgeRect.left - 12.0f);
+        }
+
+        brush->SetColor(mutedRow ? pal.textMuted : pal.textPrimary);
+        renderTarget_->DrawTextW(
+            row.title.c_str(),
+            static_cast<UINT32>(row.title.size()),
+            labelFormat_.Get(),
+            D2D1::RectF(row.rowRect.left, row.rowRect.top + 9.0f, textRight, row.rowRect.top + 31.0f),
+            brush.Get()
+        );
+        if (!row.subtitle.empty()) {
+            brush->SetColor(row.isPlaceholder ? pal.textMuted : pal.textSecondary);
+            renderTarget_->DrawTextW(
+                row.subtitle.c_str(),
+                static_cast<UINT32>(row.subtitle.size()),
+                subFormat_.Get(),
+                D2D1::RectF(row.rowRect.left, row.rowRect.top + 30.0f, textRight, row.rowRect.bottom - 8.0f),
+                brush.Get()
+            );
+        }
+
+        // Optional placeholder badge ("敬请期待")
+        if (!row.badgeLabel.empty()) {
+            brush->SetColor(pal.badgeBg);
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(row.badgeRect, 11.0f, 11.0f), brush.Get());
+            brush->SetColor(pal.textMuted);
+            renderTarget_->DrawTextW(
+                row.badgeLabel.c_str(),
+                static_cast<UINT32>(row.badgeLabel.size()),
+                centerSmallFormat_.Get(),
+                row.badgeRect,
+                brush.Get()
+            );
+        }
+
+        // Right-side control rendering
+        if (row.kind == ControlKind::SliderFloat || row.kind == ControlKind::SliderInt) {
+            const float val = GetRowNumericValue(row.id);
+            const float ratio = std::clamp((val - row.minVal) / std::max(1e-4f, row.maxVal - row.minVal), 0.0f, 1.0f);
+            const float trackLeft = row.controlRect.left + 7.0f;
+            const float trackRight = row.controlRect.right - 7.0f;
+            const float cy = (row.controlRect.top + row.controlRect.bottom) * 0.5f;
+            const float thumbX = trackLeft + ratio * (trackRight - trackLeft);
+
+            brush->SetColor(pal.trackBg);
+            renderTarget_->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(trackLeft, cy - 2.0f, trackRight, cy + 2.0f), 2.0f, 2.0f),
+                brush.Get()
+            );
+            brush->SetColor(pal.accent);
+            renderTarget_->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(trackLeft, cy - 2.0f, thumbX, cy + 2.0f), 2.0f, 2.0f),
+                brush.Get()
+            );
+
+            const bool thumbHot = (draggingSliderRow_ == i) || (hovered_.zone == HitZone::RowControl && hovered_.index == i);
+            const float r = thumbHot ? 7.0f : 6.0f;
+            brush->SetColor(pal.contentBg);
+            renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, cy), r, r), brush.Get());
+            brush->SetColor(thumbHot ? pal.accentHover : pal.accent);
+            renderTarget_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, cy), r, r), brush.Get(), 2.0f);
 
             const std::wstring valStr = FormatRowValue(row.id);
             brush->SetColor(pal.textPrimary);
@@ -1087,154 +1341,131 @@ void SettingsWindow::Render() {
                 valStr.c_str(),
                 static_cast<UINT32>(valStr.size()),
                 valueFormat_.Get(),
-                pillRect,
+                row.valueRect,
                 brush.Get()
             );
+        } else if (row.kind == ControlKind::Toggle) {
+            const bool on = GetRowToggleValue(row.id);
+            const float h = row.controlRect.bottom - row.controlRect.top;
+            const float r = h * 0.5f;
+            if (row.isPlaceholder) {
+                brush->SetColor(pal.toggleDisabledBg);
+            } else {
+                brush->SetColor(on ? pal.accent : pal.toggleOffBg);
+            }
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(row.controlRect, r, r), brush.Get());
 
-            // Wide sleek flat slider
-            const float val = GetRowNumericValue(row.id);
-            const float ratio = std::clamp((val - row.minVal) / std::max(1e-4f, row.maxVal - row.minVal), 0.0f, 1.0f);
-            const float trackLeft = row.controlRect.left + 8.0f;
-            const float trackRight = row.controlRect.right - 8.0f;
-            const float cy = (row.controlRect.top + row.controlRect.bottom) * 0.5f;
-            const float thumbX = trackLeft + ratio * (trackRight - trackLeft);
+            const float thumbR = r - 3.0f;
+            const float thumbCx = on ? (row.controlRect.right - r) : (row.controlRect.left + r);
+            const float thumbCy = (row.controlRect.top + row.controlRect.bottom) * 0.5f;
+            brush->SetColor(pal.contentBg);
+            renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumbCx, thumbCy), thumbR, thumbR), brush.Get());
+        } else if (row.kind == ControlKind::Segmented && !row.options.empty()) {
+            // Soft recessed neutral track + crisp elevated white active segment
+            brush->SetColor(pal.segmentTrackBg);
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(row.controlRect, 7.0f, 7.0f), brush.Get());
 
-            brush->SetColor(pal.trackBg);
-            renderTarget_->FillRoundedRectangle(
-                D2D1::RoundedRect(D2D1::RectF(trackLeft, cy - 1.8f, trackRight, cy + 1.8f), 1.8f, 1.8f),
-                brush.Get()
-            );
-            brush->SetColor(pal.accent);
-            renderTarget_->FillRoundedRectangle(
-                D2D1::RoundedRect(D2D1::RectF(trackLeft, cy - 1.8f, thumbX, cy + 1.8f), 1.8f, 1.8f),
-                brush.Get()
-            );
-
-            const bool thumbHot = (draggingSliderRow_ == i) || (hovered_.zone == HitZone::RowControl && hovered_.rowIndex == i);
-            const float r = thumbHot ? 7.0f : 6.0f;
-            brush->SetColor(pal.windowBg);
-            renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, cy), r, r), brush.Get());
-            brush->SetColor(thumbHot ? pal.accentHover : pal.accent);
-            renderTarget_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, cy), r, r), brush.Get(), 2.0f);
-        } else {
-            const float textRight = row.controlRect.left - 14.0f;
-            brush->SetColor(dimmedPreset ? pal.textMuted : pal.textPrimary);
-            renderTarget_->DrawTextW(
-                row.title.c_str(),
-                static_cast<UINT32>(row.title.size()),
-                labelFormat_.Get(),
-                D2D1::RectF(textLeft, row.rowRect.top + 9.0f, textRight, row.rowRect.top + 31.0f),
-                brush.Get()
-            );
-            if (!row.subtitle.empty()) {
-                brush->SetColor(pal.textSecondary);
+            const int activeIdx = GetRowSegmentIndex(row.id);
+            const int count = static_cast<int>(row.options.size());
+            const float segW = (row.controlRect.right - row.controlRect.left - 4.0f) / static_cast<float>(count);
+            for (int s = 0; s < count; ++s) {
+                const D2D1_RECT_F sr = D2D1::RectF(
+                    row.controlRect.left + 2.0f + segW * static_cast<float>(s),
+                    row.controlRect.top + 2.0f,
+                    row.controlRect.left + 2.0f + segW * static_cast<float>(s + 1),
+                    row.controlRect.bottom - 2.0f
+                );
+                const bool isActive = (s == activeIdx);
+                const bool isSegHover = (hovered_.zone == HitZone::RowControl && hovered_.index == i && hovered_.segmentIndex == s);
+                if (isActive) {
+                    brush->SetColor(pal.segmentActiveBg);
+                    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(sr, 5.5f, 5.5f), brush.Get());
+                    brush->SetColor(pal.borderSubtle);
+                    renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(sr, 5.5f, 5.5f), brush.Get(), 0.9f);
+                } else if (isSegHover) {
+                    brush->SetColor(pal.navHover);
+                    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(sr, 5.5f, 5.5f), brush.Get());
+                }
+                brush->SetColor(isActive ? (dimmedPreset ? pal.textMuted : pal.textPrimary) : pal.textSecondary);
                 renderTarget_->DrawTextW(
-                    row.subtitle.c_str(),
-                    static_cast<UINT32>(row.subtitle.size()),
-                    subFormat_.Get(),
-                    D2D1::RectF(textLeft, row.rowRect.top + 30.0f, textRight, row.rowRect.bottom - 6.0f),
+                    row.options[s].c_str(),
+                    static_cast<UINT32>(row.options[s].size()),
+                    isActive ? centerMediumFormat_.Get() : centerSmallFormat_.Get(),
+                    sr,
                     brush.Get()
                 );
             }
+        } else if (row.kind == ControlKind::ActionButton) {
+            const bool disabled = row.isPlaceholder || dimmedResetAll;
+            const bool isHot = !disabled && (hovered_.zone == HitZone::RowControl && hovered_.index == i);
 
-            if (row.kind == ControlKind::Toggle) {
-                // Flat outlined toggle: white background + crisp blue outline when ON, neutral outline when OFF
-                const bool on = GetRowToggleValue(row.id);
-                const float h = row.controlRect.bottom - row.controlRect.top;
-                const float r = h * 0.5f;
-                brush->SetColor(pal.windowBg);
-                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(row.controlRect, r, r), brush.Get());
-                brush->SetColor(on ? pal.accent : pal.borderSubtle);
-                renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(row.controlRect, r, r), brush.Get(), on ? 1.5f : 1.1f);
+            brush->SetColor(disabled ? pal.sidebarBg : (isHot ? pal.itemHover : pal.contentBg));
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(row.controlRect, 6.0f, 6.0f), brush.Get());
 
-                const float thumbR = r - 4.0f;
-                const float thumbCx = on ? (row.controlRect.right - r) : (row.controlRect.left + r);
-                const float thumbCy = (row.controlRect.top + row.controlRect.bottom) * 0.5f;
-                brush->SetColor(on ? pal.accent : pal.textMuted);
-                renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumbCx, thumbCy), thumbR, thumbR), brush.Get());
-            } else if (row.kind == ControlKind::Segmented && !row.options.empty()) {
-                // Flat white segmented control: subtle outer frame + white-filled blue-outlined active segment + dark ink text
-                brush->SetColor(pal.borderSubtle);
-                renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(row.controlRect, 7.0f, 7.0f), brush.Get(), 1.0f);
+            brush->SetColor(disabled ? pal.rowDivider : (isHot ? pal.borderStrong : pal.borderSubtle));
+            renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(row.controlRect, 6.0f, 6.0f), brush.Get(), 1.0f);
 
-                const int activeIdx = GetRowSegmentIndex(row.id);
-                const int count = static_cast<int>(row.options.size());
-                const float segW = (row.controlRect.right - row.controlRect.left - 4.0f) / static_cast<float>(count);
-                for (int s = 0; s < count; ++s) {
-                    const D2D1_RECT_F sr = D2D1::RectF(
-                        row.controlRect.left + 2.0f + segW * static_cast<float>(s),
-                        row.controlRect.top + 2.0f,
-                        row.controlRect.left + 2.0f + segW * static_cast<float>(s + 1),
-                        row.controlRect.bottom - 2.0f
-                    );
-                    const bool isActive = (s == activeIdx);
-                    const bool isSegHover = (hovered_.zone == HitZone::RowControl && hovered_.rowIndex == i && hovered_.segmentIndex == s);
-                    if (isActive) {
-                        brush->SetColor(pal.windowBg);
-                        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(sr, 5.5f, 5.5f), brush.Get());
-                        brush->SetColor(dimmedPreset ? pal.borderSubtle : pal.borderBlue);
-                        renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(sr, 5.5f, 5.5f), brush.Get(), 1.25f);
-                    } else if (isSegHover) {
-                        brush->SetColor(pal.itemHover);
-                        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(sr, 5.5f, 5.5f), brush.Get());
-                    }
-                    brush->SetColor(isActive ? (dimmedPreset ? pal.textMuted : pal.textPrimary) : pal.textSecondary);
-                    renderTarget_->DrawTextW(
-                        row.options[s].c_str(),
-                        static_cast<UINT32>(row.options[s].size()),
-                        centerSmallFormat_.Get(),
-                        sr,
-                        brush.Get()
-                    );
-                }
+            brush->SetColor(disabled ? pal.textMuted : (row.isExternalLink && isHot ? pal.accent : pal.textPrimary));
+            if (row.isExternalLink) {
+                const D2D1_RECT_F lblRect = D2D1::RectF(
+                    row.controlRect.left + 8.0f,
+                    row.controlRect.top,
+                    row.controlRect.right - 22.0f,
+                    row.controlRect.bottom
+                );
+                renderTarget_->DrawTextW(
+                    row.actionLabel.c_str(),
+                    static_cast<UINT32>(row.actionLabel.size()),
+                    centerMediumFormat_.Get(),
+                    lblRect,
+                    brush.Get()
+                );
+                ui::DrawExternalLinkIcon(
+                    renderTarget_.Get(),
+                    brush.Get(),
+                    row.controlRect.right - 14.0f,
+                    (row.controlRect.top + row.controlRect.bottom) * 0.5f,
+                    4.6f
+                );
+            } else {
+                renderTarget_->DrawTextW(
+                    row.actionLabel.c_str(),
+                    static_cast<UINT32>(row.actionLabel.size()),
+                    centerMediumFormat_.Get(),
+                    row.controlRect,
+                    brush.Get()
+                );
             }
         }
 
-        // Per-item Reset-to-Default icon button
-        const bool modified = IsRowModified(row.id);
-        const bool resetHover = modified && (hovered_.zone == HitZone::RowReset && hovered_.rowIndex == i);
-        if (resetHover) {
-            brush->SetColor(pal.itemHover);
-            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(row.resetBtnRect, 6.0f, 6.0f), brush.Get());
+        // Per-item Reset-to-Default icon: ONLY shown when modified (zero idle clutter)
+        if (row.hasReset && IsRowModified(row.id)) {
+            const bool resetHover = (hovered_.zone == HitZone::RowReset && hovered_.index == i);
+            const bool rowHover = (hoveredRowIndex_ == i);
+            if (resetHover) {
+                brush->SetColor(pal.itemHover);
+                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(row.resetBtnRect, 5.0f, 5.0f), brush.Get());
+            }
+            brush->SetColor(resetHover ? pal.accent : (rowHover ? pal.textPrimary : pal.resetActive));
+            ui::DrawResetIcon(
+                renderTarget_.Get(),
+                d2dFactory_.Get(),
+                brush.Get(),
+                (row.resetBtnRect.left + row.resetBtnRect.right) * 0.5f,
+                (row.resetBtnRect.top + row.resetBtnRect.bottom) * 0.5f,
+                5.0f
+            );
         }
-        brush->SetColor(modified ? pal.resetActive : pal.resetMuted);
-        ui::DrawResetIcon(
-            renderTarget_.Get(),
-            d2dFactory_.Get(),
-            brush.Get(),
-            (row.resetBtnRect.left + row.resetBtnRect.right) * 0.5f,
-            (row.resetBtnRect.top + row.resetBtnRect.bottom) * 0.5f,
-            5.5f
-        );
     }
 
     renderTarget_->SetTransform(D2D1::Matrix3x2F::Identity());
     renderTarget_->PopAxisAlignedClip();
 
-    // 3. Scrollbar thumb
+    // 4. Subtle scrollbar thumb
     if (maxScrollY_ > 1.0f) {
         brush->SetColor(pal.scrollbarThumb);
-        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(scrollbarThumbRect_, 3.0f, 3.0f), brush.Get());
+        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(scrollbarThumbRect_, 2.5f, 2.5f), brush.Get());
     }
-
-    // 4. Flat Pure-White Footer Bar with Faded Blue Hairline & White-Fill Outlined Buttons
-    const float footTop = clientHeightDip_ - kFooterHeightDip;
-    brush->SetColor(pal.windowBg);
-    renderTarget_->FillRectangle(D2D1::RectF(0.0f, footTop, clientWidthDip_, clientHeightDip_), brush.Get());
-    ui::DrawFadedBlueDivider(renderTarget_.Get(), kOuterPadDip, clientWidthDip_ - kOuterPadDip, footTop + 0.5f, 0.36f, 1.0f);
-
-    auto drawFooterButton = [&](const D2D1_RECT_F& r, const wchar_t* label, bool hot, bool emphasized) {
-        brush->SetColor(hot ? pal.itemHover : pal.windowBg);
-        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(r, 6.0f, 6.0f), brush.Get());
-        brush->SetColor((emphasized || hot) ? pal.borderBlue : pal.borderSubtle);
-        renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(r, 6.0f, 6.0f), brush.Get(), 1.0f);
-        brush->SetColor((emphasized || hot) ? pal.textPrimary : pal.textSecondary);
-        renderTarget_->DrawTextW(label, static_cast<UINT32>(::wcslen(label)), centerSmallFormat_.Get(), r, brush.Get());
-    };
-
-    drawFooterButton(footerOpenConfigRect_, L"打开配置文件", hovered_.zone == HitZone::FooterOpenConfig, false);
-    drawFooterButton(footerOpenLogsRect_, L"打开日志目录", hovered_.zone == HitZone::FooterOpenLogs, false);
-    drawFooterButton(footerResetAllRect_, L"全部恢复默认", hovered_.zone == HitZone::FooterResetAll, AnySettingModified());
 
     const HRESULT hr = renderTarget_->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) {
@@ -1355,9 +1586,22 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 return 0;
             }
 
+            int nextHoverRow = -1;
+            if (dipX >= kSidebarWidthDip && dipY >= kPageHeaderHeightDip) {
+                const float contentY = dipY - kPageHeaderHeightDip + scrollY_;
+                for (int i = 0; i < static_cast<int>(rows_.size()); ++i) {
+                    if (rows_[i].tab == activeTab_ && PointInRect(dipX, contentY, rows_[i].rowRect)) {
+                        nextHoverRow = i;
+                        break;
+                    }
+                }
+            }
+
             const HitResult hit = HitTest(dipX, dipY);
-            if (hit.zone != hovered_.zone || hit.rowIndex != hovered_.rowIndex || hit.segmentIndex != hovered_.segmentIndex) {
+            if (hit.zone != hovered_.zone || hit.index != hovered_.index || hit.segmentIndex != hovered_.segmentIndex ||
+                nextHoverRow != hoveredRowIndex_) {
                 hovered_ = hit;
+                hoveredRowIndex_ = nextHoverRow;
                 ::InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
@@ -1365,8 +1609,9 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
         case WM_MOUSELEAVE:
             mouseTracked_ = false;
-            if (hovered_.zone != HitZone::None) {
+            if (hovered_.zone != HitZone::None || hoveredRowIndex_ != -1) {
                 hovered_ = {};
+                hoveredRowIndex_ = -1;
                 ::InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
@@ -1377,6 +1622,18 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             const float dipY = static_cast<float>(GET_Y_LPARAM(lParam)) * scale;
             const HitResult hit = HitTest(dipX, dipY);
 
+            if (hit.zone == HitZone::NavItem && hit.index >= 0 && hit.index < 5) {
+                const NavTab nextTab = static_cast<NavTab>(hit.index);
+                if (nextTab != activeTab_) {
+                    activeTab_ = nextTab;
+                    scrollY_ = 0.0f;
+                    hovered_ = {};
+                    hoveredRowIndex_ = -1;
+                    RecomputeLayout();
+                    ::InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return 0;
+            }
             if (hit.zone == HitZone::ScrollbarThumb) {
                 draggingScrollbar_ = true;
                 scrollbarDragStartY_ = dipY;
@@ -1384,43 +1641,23 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 ::SetCapture(hwnd);
                 return 0;
             }
-            if (hit.zone == HitZone::AdvancedHeader) {
-                advancedExpanded_ = !advancedExpanded_;
-                RecomputeLayout();
-                ::InvalidateRect(hwnd, nullptr, FALSE);
+            if (hit.zone == HitZone::RowReset && hit.index >= 0) {
+                ResetSingleSetting(rows_[hit.index].id);
                 return 0;
             }
-            if (hit.zone == HitZone::RowReset && hit.rowIndex >= 0) {
-                ResetSingleSetting(rows_[hit.rowIndex].id);
-                return 0;
-            }
-            if (hit.zone == HitZone::RowControl && hit.rowIndex >= 0) {
-                const RowLayout& row = rows_[hit.rowIndex];
+            if (hit.zone == HitZone::RowControl && hit.index >= 0) {
+                const RowLayout& row = rows_[hit.index];
                 if (row.kind == ControlKind::SliderFloat || row.kind == ControlKind::SliderInt) {
-                    draggingSliderRow_ = hit.rowIndex;
+                    draggingSliderRow_ = hit.index;
                     ::SetCapture(hwnd);
                     ApplySliderFromDipX(draggingSliderRow_, dipX);
                 } else if (row.kind == ControlKind::Toggle) {
-                    ApplyToggleClick(hit.rowIndex);
+                    ApplyToggleClick(hit.index);
                 } else if (row.kind == ControlKind::Segmented) {
-                    ApplySegmentClick(hit.rowIndex, hit.segmentIndex);
+                    ApplySegmentClick(hit.index, hit.segmentIndex);
+                } else if (row.kind == ControlKind::ActionButton) {
+                    TriggerActionClick(row.id);
                 }
-                return 0;
-            }
-            if (hit.zone == HitZone::FooterOpenConfig) {
-                if (callbacks_.onOpenConfigFile) {
-                    callbacks_.onOpenConfigFile();
-                }
-                return 0;
-            }
-            if (hit.zone == HitZone::FooterOpenLogs) {
-                if (callbacks_.onOpenLogDir) {
-                    callbacks_.onOpenLogDir();
-                }
-                return 0;
-            }
-            if (hit.zone == HitZone::FooterResetAll) {
-                ResetAllSettings();
                 return 0;
             }
             return 0;

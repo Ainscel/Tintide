@@ -27,10 +27,11 @@ struct SettingsUiCallbacks {
     std::function<bool(bool)> onSetAutoStart;
     std::function<void()> onOpenConfigFile;
     std::function<void()> onOpenLogDir;
+    std::function<void()> onOpenProjectUrl;
 };
 
-// Lightweight on-demand Direct2D/DirectWrite Settings Window aligned with Win11 Fluent style.
-// Destroyed completely on close to keep Tintide's resident memory minimal.
+// Lightweight on-demand Direct2D/DirectWrite Settings Window (modern flat light style,
+// left navigation sidebar + right content pane). Destroyed completely on close for 0 idle RAM.
 class SettingsWindow {
 public:
     SettingsWindow() = default;
@@ -52,66 +53,93 @@ public:
     [[nodiscard]] bool IsOpen() const noexcept { return hwnd_ != nullptr; }
 
 private:
+    enum class NavTab : int {
+        Appearance = 0,
+        Interaction = 1,
+        Advanced = 2,
+        System = 3,
+        About = 4
+    };
+
     enum class ControlKind {
         SliderFloat,
         SliderInt,
         Toggle,
-        Segmented
+        Segmented,
+        ActionButton
     };
 
     enum class SettingId {
+        // Appearance
         ColorMode,
         ColorPreset,
+        WindowColorPercent,
+        StreamSharpness,
+        EnableShoreline,
+        EnableTrayClamp,
+        // Interaction
         FlowSpeed,
         Laziness,
-        WindowColorPercent,
-        TideSlopeWidth,
-        StreamSharpness,
         ColorDebounceLevel,
-        EnableShoreline,
+        TideSlopeWidth,
         EnableBowWave,
-        EnableTrayClamp,
-        AutoStart,
+        // Advanced
         WallpaperSampleAboveTaskbar,
         WindowSampleMode,
         WindowBorderStartPx,
         SubmergedFullDepth,
         WindowPigmentStartTide,
-        SlopeFlowFollow
+        SlopeFlowFollow,
+        // System
+        AutoStart,
+        OpenConfig,
+        OpenLogs,
+        ResetAll,
+        // About
+        OpenProjectUrl,
+        CheckUpdatePlaceholder,
+        AutoUpdatePlaceholder
     };
 
     struct RowLayout {
+        NavTab tab = NavTab::Appearance;
         SettingId id = SettingId::FlowSpeed;
         ControlKind kind = ControlKind::SliderFloat;
-        bool isAdvanced = false;
+        std::wstring groupTitle;   // Non-empty starts a new visual section group
         std::wstring title;
         std::wstring subtitle;
+        std::wstring actionLabel;  // For ActionButton rows
+        std::wstring badgeLabel;   // Optional muted pill (e.g. "敬请期待")
         std::vector<std::wstring> options;
         float minVal = 0.0f;
         float maxVal = 1.0f;
         float stepVal = 0.01f;
+        bool isPlaceholder = false;
+        bool isExternalLink = false;
+        bool hasReset = true;
 
         // Computed content-space DIP rects (before scrollY subtraction)
+        D2D1_RECT_F groupHeaderRect{};
         D2D1_RECT_F rowRect{};
         D2D1_RECT_F controlRect{};
+        D2D1_RECT_F valueRect{};
+        D2D1_RECT_F badgeRect{};
         D2D1_RECT_F resetBtnRect{};
+        bool showTopDivider = false;
     };
 
     enum class HitZone {
         None,
+        NavItem,
         RowControl,
         RowReset,
-        AdvancedHeader,
-        FooterOpenConfig,
-        FooterOpenLogs,
-        FooterResetAll,
         ScrollbarThumb
     };
 
     struct HitResult {
         HitZone zone = HitZone::None;
-        int rowIndex = -1;
-        int segmentIndex = -1;
+        int index = -1;        // NavTab index or visible row index (into rows_)
+        int segmentIndex = -1; // Segmented option index
     };
 
     static bool EnsureClassRegistered(HINSTANCE hInst);
@@ -134,6 +162,7 @@ private:
     bool ApplySliderFromDipX(int rowIndex, float dipX);
     void ApplySegmentClick(int rowIndex, int segmentIndex);
     void ApplyToggleClick(int rowIndex);
+    void TriggerActionClick(SettingId id);
     void ResetSingleSetting(SettingId id);
     void ResetAllSettings();
 
@@ -145,10 +174,10 @@ private:
 
     HWND hwnd_ = nullptr;
     UINT dpi_ = 96;
-    float clientWidthDip_ = 640.0f;
-    float clientHeightDip_ = 740.0f;
-    bool lightTheme_ = false;
-    bool advancedExpanded_ = false;
+    float clientWidthDip_ = 820.0f;
+    float clientHeightDip_ = 540.0f;
+    bool lightTheme_ = true;
+    NavTab activeTab_ = NavTab::Appearance;
 
     AppConfig config_{};
     bool autoStartEnabled_ = false;
@@ -159,17 +188,13 @@ private:
     float maxScrollY_ = 0.0f;
 
     std::vector<RowLayout> rows_;
-    D2D1_RECT_F card1Rect_{};
-    D2D1_RECT_F card2Rect_{};
-    D2D1_RECT_F card3Rect_{};
-    D2D1_RECT_F advancedHeaderRect_{};
-    D2D1_RECT_F footerOpenConfigRect_{};
-    D2D1_RECT_F footerOpenLogsRect_{};
-    D2D1_RECT_F footerResetAllRect_{};
+    D2D1_RECT_F navItemRects_[5]{};
+    D2D1_RECT_F aboutHeroRect_{};
     D2D1_RECT_F scrollbarTrackRect_{};
     D2D1_RECT_F scrollbarThumbRect_{};
 
     HitResult hovered_{};
+    int hoveredRowIndex_ = -1; // Tracks which row cursor is inside (for subtle reset reveal)
     int draggingSliderRow_ = -1;
     bool draggingScrollbar_ = false;
     float scrollbarDragStartY_ = 0.0f;
@@ -181,12 +206,16 @@ private:
     Microsoft::WRL::ComPtr<ID2D1Factory> d2dFactory_;
     Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> renderTarget_;
     Microsoft::WRL::ComPtr<IDWriteFactory> dwriteFactory_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> titleFormat_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> sectionFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> brandTitleFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> pageTitleFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> navFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> navActiveFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> groupFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> labelFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> subFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> valueFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> centerSmallFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> centerMediumFormat_;
 };
 
 } // namespace tintide

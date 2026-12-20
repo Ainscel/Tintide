@@ -168,6 +168,21 @@ void OpenLogDirectoryInExplorer(const std::filesystem::path& logDir) {
     }
 }
 
+void OpenProjectUrlInBrowser(const wchar_t* url) {
+    const auto res = reinterpret_cast<std::intptr_t>(
+        ::ShellExecuteW(nullptr, L"open", url, nullptr, nullptr, SW_SHOWNORMAL)
+    );
+    if (res <= 32) {
+        tintide::LogError(
+            "Main",
+            "Failed to open project URL '" + tintide::Logger::WideToUtf8(url) +
+                "' (ShellExecuteW=" + std::to_string(res) + ")."
+        );
+    } else {
+        tintide::LogInfo("Main", "Opened project URL in browser: " + tintide::Logger::WideToUtf8(url));
+    }
+}
+
 struct HostContext {
     std::filesystem::path exePath;
     std::filesystem::path exeDir;
@@ -885,6 +900,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         };
         uiCallbacks.onOpenLogDir = [&ctx]() {
             OpenLogDirectoryInExplorer(ctx.logDir);
+        };
+        uiCallbacks.onOpenProjectUrl = []() {
+            OpenProjectUrlInBrowser(L"https://github.com/Ainscel/Tintide");
         };
         ctx.settingsWindow.ShowOrFocus(
             hostHwnd,
