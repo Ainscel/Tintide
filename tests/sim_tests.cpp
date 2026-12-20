@@ -264,12 +264,57 @@ void TestSubmergedBowWavePilingAndLiftCancellation() {
 
     const float leadEdgeX = snap.dippedWindows[0].right;
     const float leadAheadX = leadEdgeX + 0.035f;
+    const float trailEdgeX = snap.dippedWindows[0].left;
+    const float trailWakeX = trailEdgeX - 0.06f;
     TINTIDE_EXPECT(lastWithBow.bowWaveActive);
     TINTIDE_EXPECT(lastWithBow.bowDirection > 0.5f);
     TINTIDE_EXPECT(lastWithBow.maxBowStrength > 0.45f);
     TINTIDE_EXPECT(!lastNoBow.bowWaveActive);
     TINTIDE_EXPECT(simWithBow.SampleTideAt(leadEdgeX) > simWithoutBow.SampleTideAt(leadEdgeX) + 0.08f);
     TINTIDE_EXPECT(simWithBow.SampleTideAt(leadAheadX) > simWithoutBow.SampleTideAt(leadAheadX) + 0.03f);
+    // Trailing edge and vacated wake must ebb at normal speed without bow-wave drag.
+    TINTIDE_EXPECT(std::abs(simWithBow.SampleTideAt(trailEdgeX) - simWithoutBow.SampleTideAt(trailEdgeX)) < 0.015f);
+    TINTIDE_EXPECT(std::abs(simWithBow.SampleTideAt(trailWakeX) - simWithoutBow.SampleTideAt(trailWakeX)) < 0.015f);
+
+    // Mirror test: moving left must pile water ahead of left edge while leaving right trailing wake unaffected.
+    {
+        tintide::sim::TideSim leftWithBow(304u);
+        tintide::sim::TideSim leftWithoutBow(304u);
+        tintide::DesktopSnapshot leftSnap{};
+        tintide::DippedWindow leftWin{};
+        leftWin.left = 0.45f;
+        leftWin.right = 0.75f;
+        leftWin.penetrationPx = 36.0f;
+        leftWin.taskbarHeightPx = 46.0f;
+        leftSnap.dippedWindows.push_back(leftWin);
+
+        tintide::RenderFrame fBow{};
+        tintide::RenderFrame fNoBow{};
+        for (int i = 0; i < 180; ++i) {
+            leftWithBow.Step(dt, leftSnap, cfgWithBow, fBow);
+            leftWithoutBow.Step(dt, leftSnap, cfgNoBow, fNoBow);
+        }
+        const float leftVx = -0.45f;
+        tintide::sim::TideStats leftMoveStats{};
+        for (int i = 0; i < 20; ++i) {
+            leftSnap.dippedWindows[0].left += leftVx * dt;
+            leftSnap.dippedWindows[0].right += leftVx * dt;
+            leftSnap.dippedWindows[0].vxNormalized = leftVx;
+            leftSnap.dippedWindows[0].vyPixels = 0.0f;
+            leftMoveStats = leftWithBow.Step(dt, leftSnap, cfgWithBow, fBow);
+            leftWithoutBow.Step(dt, leftSnap, cfgNoBow, fNoBow);
+        }
+        const float lLeadX = leftSnap.dippedWindows[0].left;
+        const float lLeadAheadX = lLeadX - 0.035f;
+        const float lTrailX = leftSnap.dippedWindows[0].right;
+        const float lTrailWakeX = lTrailX + 0.06f;
+        TINTIDE_EXPECT(leftMoveStats.bowWaveActive);
+        TINTIDE_EXPECT(leftMoveStats.bowDirection < -0.5f);
+        TINTIDE_EXPECT(leftWithBow.SampleTideAt(lLeadX) > leftWithoutBow.SampleTideAt(lLeadX) + 0.08f);
+        TINTIDE_EXPECT(leftWithBow.SampleTideAt(lLeadAheadX) > leftWithoutBow.SampleTideAt(lLeadAheadX) + 0.03f);
+        TINTIDE_EXPECT(std::abs(leftWithBow.SampleTideAt(lTrailX) - leftWithoutBow.SampleTideAt(lTrailX)) < 0.015f);
+        TINTIDE_EXPECT(std::abs(leftWithBow.SampleTideAt(lTrailWakeX) - leftWithoutBow.SampleTideAt(lTrailWakeX)) < 0.015f);
+    }
 
     snap.dippedWindows[0].vxNormalized = -0.45f;
     snap.dippedWindows[0].vyPixels = 0.0f;

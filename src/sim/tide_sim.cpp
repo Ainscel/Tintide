@@ -287,12 +287,19 @@ TideStats TideSim::Step(
                 if (w.bowStrength <= 0.01f) {
                     continue;
                 }
-                const float distWin = (x < w.left)
-                    ? (w.left - x)
-                    : ((x > w.right) ? (x - w.right) : 0.0f);
-                const float nearWin = std::exp(-distWin * distWin * 110.0f);
+                // Apply bow-wave advection strictly at the leading edge and ahead of it so the
+                // trailing shoreline and wake behind the moving window ebb at normal speed.
+                const float span = std::max(0.01f, w.right - w.left);
+                const float ahead = (x - w.leadX) * w.bowDir;
+                const float insideReach = std::min(span * 0.55f, 0.12f);
+                if (ahead <= -insideReach) {
+                    continue;
+                }
+                const float leadRamp = Smoothstep(-insideReach, -insideReach * 0.15f, ahead);
+                const float aheadDecay = (ahead > 0.0f) ? std::exp(-ahead * ahead * 110.0f) : 1.0f;
+                const float leadMask = leadRamp * aheadDecay;
                 localAdvect += w.bowDir * std::min(0.65f, std::abs(w.vx)) *
-                               w.bowStrength * nearWin * 0.42f *
+                               w.bowStrength * leadMask * 0.42f *
                                static_cast<float>(kTideSampleCount) * subDt;
             }
 
