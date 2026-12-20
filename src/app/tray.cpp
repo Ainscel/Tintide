@@ -16,10 +16,6 @@ namespace tintide {
 namespace {
 
 constexpr UINT kTrayIconId = 1;
-constexpr UINT kCmdTogglePause = 1001;
-constexpr UINT kCmdOpenConfig = 1002;
-constexpr UINT kCmdOpenLogs = 1003;
-constexpr UINT kCmdExit = 1004;
 
 float Clamp01(float v) noexcept {
     return std::clamp(v, 0.0f, 1.0f);
@@ -234,12 +230,13 @@ void CopyTipText(NOTIFYICONDATAW& nid, const wchar_t* text) noexcept {
 
 } // namespace
 
-bool TrayIcon::Initialize(HWND hostHwnd, UINT callbackMsg, UINT dpi, TrayCallbacks callbacks) {
+bool TrayIcon::Initialize(HWND hostHwnd, UINT callbackMsg, UINT dpi, bool lightTheme, TrayCallbacks callbacks) {
     Shutdown();
 
     hostHwnd_ = hostHwnd;
     callbackMsg_ = callbackMsg;
     dpi_ = (dpi >= 96u) ? dpi : 96u;
+    lightTheme_ = lightTheme;
     callbacks_ = std::move(callbacks);
     paused_ = false;
 
@@ -258,6 +255,7 @@ bool TrayIcon::Initialize(HWND hostHwnd, UINT callbackMsg, UINT dpi, TrayCallbac
 }
 
 void TrayIcon::Shutdown() {
+    popupMenu_.Dismiss();
     if (installed_ && hostHwnd_ != nullptr) {
         NOTIFYICONDATAW nid{};
         nid.cbSize = sizeof(nid);
@@ -364,6 +362,10 @@ void TrayIcon::SetPaused(bool paused) {
     UpdateShellIconAndTip();
 }
 
+void TrayIcon::SetLightTheme(bool lightTheme) {
+    lightTheme_ = lightTheme;
+}
+
 void TrayIcon::UpdateDpi(UINT dpi) {
     const UINT safeDpi = (dpi >= 96u) ? dpi : 96u;
     if (safeDpi == dpi_) {
@@ -385,8 +387,9 @@ bool TrayIcon::HandleCallbackMessage(WPARAM wParam, LPARAM lParam) {
     switch (evt) {
         case NIN_SELECT:
         case NIN_KEYSELECT: {
-            if (callbacks_.onPrimaryAction) {
-                callbacks_.onPrimaryAction();
+            popupMenu_.Dismiss();
+            if (callbacks_.onOpenSettings) {
+                callbacks_.onOpenSettings();
             }
             return true;
         }
@@ -409,53 +412,11 @@ void TrayIcon::ShowContextMenu(POINT anchorPt) {
         return;
     }
 
-    UniqueMenu menu(::CreatePopupMenu());
-    if (!menu) {
-        LogError("Tray", "CreatePopupMenu failed: " + Logger::FormatWin32Error(::GetLastError()));
-        return;
-    }
-
-    ::AppendMenuW(menu.Get(), MF_STRING, kCmdTogglePause, paused_ ? L"恢复渲染" : L"暂停渲染");
-    ::AppendMenuW(menu.Get(), MF_STRING, kCmdOpenConfig, L"打开配置文件");
-    ::AppendMenuW(menu.Get(), MF_STRING, kCmdOpenLogs, L"打开日志目录");
-    ::AppendMenuW(menu.Get(), MF_SEPARATOR, 0, nullptr);
-    ::AppendMenuW(menu.Get(), MF_STRING, kCmdExit, L"退出 Tintide");
-
-    // Required Win32 pattern so clicking outside the popup menu dismisses it immediately.
-    ::SetForegroundWindow(hostHwnd_);
-
-    UINT flags = TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD | TPM_BOTTOMALIGN;
-    flags |= (::GetSystemMetrics(SM_MENUDROPALIGNMENT) != 0) ? TPM_RIGHTALIGN : TPM_LEFTALIGN;
-
-    const UINT cmd = static_cast<UINT>(
-        ::TrackPopupMenuEx(menu.Get(), flags, anchorPt.x, anchorPt.y, hostHwnd_, nullptr)
-    );
-    ::PostMessageW(hostHwnd_, WM_NULL, 0, 0);
-
-    switch (cmd) {
-        case kCmdTogglePause:
-            if (callbacks_.onTogglePause) {
-                callbacks_.onTogglePause();
-            }
-            break;
-        case kCmdOpenConfig:
-            if (callbacks_.onOpenConfig) {
-                callbacks_.onOpenConfig();
-            }
-            break;
-        case kCmdOpenLogs:
-            if (callbacks_.onOpenLogs) {
-                callbacks_.onOpenLogs();
-            }
-            break;
-        case kCmdExit:
-            if (callbacks_.onExit) {
-                callbacks_.onExit();
-            }
-            break;
-        default:
-            break;
-    }
+    TrayMenuCallbacks menuCallbacks{};
+    menuCallbacks.onTogglePause = callbacks_.onTogglePause;
+    menuCallbacks.onOpenSettings = callbacks_.onOpenSettings;
+    menuCallbacks.onExit = callbacks_.onExit;
+    popupMenu_.Show(hostHwnd_, anchorPt, paused_, lightTheme_, std::move(menuCallbacks));
 }
 
 } // namespace tintide

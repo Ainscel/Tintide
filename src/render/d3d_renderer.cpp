@@ -19,7 +19,7 @@ namespace tintide::render {
 
 namespace {
 
-// Strict 16-byte-aligned cbuffer contract matching shaders/river.hlsl (16 x 16B = 256 bytes).
+// Strict 16-byte-aligned cbuffer contract matching shaders/river.hlsl (17 x 16B = 272 bytes).
 struct alignas(16) RiverConstants {
     float maxTide;
     float time;
@@ -73,10 +73,15 @@ struct alignas(16) RiverConstants {
     float secCurrSeed;
 
     float secNextMid[3];
-    float pad0;
+    float windowColorScale;
+
+    float streamSharpness;
+    float slopeFlowFollow;
+    float pad1;
+    float pad2;
 };
 
-static_assert(sizeof(RiverConstants) == 256, "RiverConstants must be exactly 256 bytes");
+static_assert(sizeof(RiverConstants) == 272, "RiverConstants must be exactly 272 bytes");
 static_assert(sizeof(RiverConstants) % 16 == 0, "RiverConstants must be 16-byte aligned");
 static_assert(offsetof(RiverConstants, prevWin) == 48, "RiverConstants::prevWin offset mismatch");
 static_assert(offsetof(RiverConstants, outProgress) == 76, "RiverConstants::outProgress offset mismatch");
@@ -87,6 +92,8 @@ static_assert(offsetof(RiverConstants, dualSplitWeight) == 124, "RiverConstants:
 static_assert(offsetof(RiverConstants, wpPeach) == 176, "RiverConstants::wpPeach offset mismatch");
 static_assert(offsetof(RiverConstants, secPrevWin) == 192, "RiverConstants::secPrevWin offset mismatch");
 static_assert(offsetof(RiverConstants, secNextMid) == 240, "RiverConstants::secNextMid offset mismatch");
+static_assert(offsetof(RiverConstants, windowColorScale) == 252, "RiverConstants::windowColorScale offset mismatch");
+static_assert(offsetof(RiverConstants, streamSharpness) == 256, "RiverConstants::streamSharpness offset mismatch");
 
 void CopyRgb(float (&dst)[3], const RgbColor& src) noexcept {
     dst[0] = src.r;
@@ -692,7 +699,12 @@ bool D3DRenderer::RenderRiver(const RenderFrame& frame, const AppConfig& config)
     CopyRgb(cb.secNextWin, frame.secNextWin);
     cb.secCurrSeed = frame.secCurrSeed;
     CopyRgb(cb.secNextMid, frame.secNextMid);
-    cb.pad0 = 0.0f;
+    cb.windowColorScale = std::clamp(static_cast<float>(config.windowColorPercent) / 40.0f, 0.25f, 1.875f);
+
+    cb.streamSharpness = std::clamp(config.streamSharpness, 0.0f, 1.0f);
+    cb.slopeFlowFollow = std::clamp(config.slopeFlowFollow, 0.20f, 1.0f);
+    cb.pad1 = 0.0f;
+    cb.pad2 = 0.0f;
 
     std::memcpy(mappedCb.pData, &cb, sizeof(cb));
     context_->Unmap(riverConstantBuffer_.Get(), 0);

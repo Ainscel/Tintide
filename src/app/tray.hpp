@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/tray_menu.hpp"
 #include "core/raii.hpp"
 
 #include <Windows.h>
@@ -9,15 +10,13 @@
 namespace tintide {
 
 struct TrayCallbacks {
-    std::function<void()> onPrimaryAction; // Stage 1: open config.json; Stage 2: open Settings UI
-    std::function<void()> onTogglePause;
-    std::function<void()> onOpenConfig;
-    std::function<void()> onOpenLogs;
-    std::function<void()> onExit;
+    std::function<void()> onOpenSettings; // Left-click tray icon & "设置" menu item
+    std::function<void()> onTogglePause;  // "暂停渲染 / 恢复渲染"
+    std::function<void()> onExit;         // "退出"
 };
 
 // Minimal native Win32 system tray icon (NOTIFYICON_VERSION_4) with programmatic
-// DPI-aware anti-aliased icons (no external .ico asset dependency) and TaskbarCreated auto-rebuild.
+// DPI-aware anti-aliased icons, TaskbarCreated auto-rebuild, and Direct2D Win11 popup menu.
 class TrayIcon {
 public:
     TrayIcon() = default;
@@ -26,11 +25,12 @@ public:
     TrayIcon(const TrayIcon&) = delete;
     TrayIcon& operator=(const TrayIcon&) = delete;
 
-    bool Initialize(HWND hostHwnd, UINT callbackMsg, UINT dpi, TrayCallbacks callbacks);
+    bool Initialize(HWND hostHwnd, UINT callbackMsg, UINT dpi, bool lightTheme, TrayCallbacks callbacks);
     void Shutdown();
 
     bool Rebuild();
     void SetPaused(bool paused);
+    void SetLightTheme(bool lightTheme);
     void UpdateDpi(UINT dpi);
 
     // Returns true if the message was handled by the tray icon.
@@ -50,9 +50,11 @@ private:
     UINT dpi_ = 96;
     bool installed_ = false;
     bool paused_ = false;
+    bool lightTheme_ = false;
 
     UniqueIcon activeIcon_;
     UniqueIcon pausedIcon_;
+    TrayPopupMenu popupMenu_;
     TrayCallbacks callbacks_{};
 };
 

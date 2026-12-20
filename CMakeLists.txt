@@ -123,8 +123,11 @@ tintide_apply_warnings(Tintide.TaskbarTap)
 add_executable(Tintide WIN32
   src/app/main.cpp
   src/app/config_store.cpp
+  src/app/settings_ui.cpp
+  src/app/startup_manager.cpp
   src/app/tap_bridge.cpp
   src/app/tray.cpp
+  src/app/tray_menu.cpp
   src/core/file_watcher.cpp
   src/render/d3d_renderer.cpp
   src/render/frame_pacer.cpp
@@ -143,10 +146,12 @@ target_link_libraries(Tintide PRIVATE
   tintide_palette_extractor
   tintide_logger
   advapi32.lib
+  d2d1.lib
   d3d11.lib
   d3dcompiler.lib
   dcomp.lib
   dwmapi.lib
+  dwrite.lib
   dxgi.lib
   gdi32.lib
   ole32.lib

@@ -56,7 +56,12 @@ cbuffer RiverConstants : register(b0) {
     float u_secCurrSeed;
 
     float3 u_secNextMid;
-    float u_pad0;
+    float u_windowColorScale;
+
+    float u_streamSharpness;
+    float u_slopeFlowFollow;
+    float u_pad1;
+    float u_pad2;
 };
 
 // 64 x 1 RGBA8 height & pigment field:
@@ -196,7 +201,15 @@ float LongStream(
     }
 
     float dist = abs(uv.y - cy);
-    float feather = halfW * 0.90f + 0.018f * surfScale * (0.35f + 0.65f * thinFactor);
+    float sharp = saturate(u_streamSharpness);
+    float featherMul = (sharp < 0.5f)
+        ? lerp(1.70f, 1.00f, sharp * 2.0f)
+        : lerp(1.00f, 0.38f, (sharp - 0.5f) * 2.0f);
+    float haloMix = (sharp < 0.5f)
+        ? lerp(0.84f, 0.56f, sharp * 2.0f)
+        : lerp(0.56f, 0.22f, (sharp - 0.5f) * 2.0f);
+
+    float feather = (halfW * 0.90f + 0.018f * surfScale * (0.35f + 0.65f * thinFactor)) * featherMul;
     float bodyEdge0 = max(0.0f, halfW - feather * 0.52f);
     float bodyEdge1 = max(bodyEdge0 + 0.001f, halfW + feather);
     float body = 1.0f - SafeSmoothstep(bodyEdge0, bodyEdge1, dist);
@@ -205,7 +218,7 @@ float LongStream(
     float halo = exp(-(dist * dist) / max(0.0004f, haloRadius * haloRadius * 1.25f));
 
     return saturate(
-        lerp(body, halo, 0.56f) *
+        lerp(body, halo, haloMix) *
         innerFlow *
         taper *
         SafeSmoothstep(0.0f, 0.30f, layerLift) *
@@ -396,12 +409,19 @@ float4 PSMain(VSOut i) : SV_Target {
         outMainEndX = lerp(0.55f, 1.38f, StreamInWeight(u_outStartStrength, 0.44f, 0.94f)) + outDriftX * 0.18f;
     }
 
-    // Active streams compress tightly inside the local water column (0.96);
+    // Active streams compress inside the local water column according to u_slopeFlowFollow (default 0.96);
     // exit wash-out decouples smoothly from falling surface so leaving pigment never sinks with the wave.
-    const float kActiveFollow = 0.96f;
+    float activeFollow = clamp(u_slopeFlowFollow, 0.20f, 1.0f);
     float outFollow = (u_outUseLiveMask > 0.5f)
-        ? kActiveFollow
-        : lerp(kActiveFollow, 0.14f, SafeSmoothstep(0.0f, 0.25f, u_outProgress));
+        ? activeFollow
+        : lerp(activeFollow, 0.14f, SafeSmoothstep(0.0f, 0.25f, u_outProgress));
+
+    float winScale = clamp(u_windowColorScale, 0.25f, 1.875f);
+    float winWidthScale = pow(winScale, 0.45f);
+    float winAlphaScale = pow(winScale, 0.70f);
+    float winSeamScale = (winScale < 1.0f)
+        ? lerp(0.50f, 1.0f, saturate((winScale - 0.25f) / 0.75f))
+        : lerp(1.0f, 1.22f, saturate((winScale - 1.0f) / 0.875f));
 
     float3 prevMidUpper = lerp(u_prevMid, u_prevWin, 0.52f);
     float3 nextMidUpper = lerp(u_nextMid, u_nextWin, 0.52f);
@@ -424,7 +444,7 @@ float4 PSMain(VSOut i) : SV_Target {
     float secInLowW = 0.0f, secInMidW = 0.0f, secInMainW = 0.0f, secInSeamW = 0.0f;
     float secOutLowW = 0.0f, secOutMidW = 0.0f, secOutMainW = 0.0f, secOutSeamW = 0.0f;
     float secOutDriftX = 0.0f;
-    float secOutFollow = kActiveFollow;
+    float secOutFollow = activeFollow;
     float secInLowEndX = 1.38f, secInMidEndX = 1.38f, secInMainEndX = 1.38f;
     float secOutLowEndX = 1.38f, secOutMidEndX = 1.38f, secOutMainEndX = 1.38f;
     float3 secPrevMidUpper = lerp(u_secPrevMid, u_secPrevWin, 0.52f);
@@ -494,8 +514,8 @@ float4 PSMain(VSOut i) : SV_Target {
         }
 
         secOutFollow = (u_secOutUseLiveMask > 0.5f)
-            ? kActiveFollow
-            : lerp(kActiveFollow, 0.14f, SafeSmoothstep(0.0f, 0.25f, u_secOutProgress));
+            ? activeFollow
+            : lerp(activeFollow, 0.14f, SafeSmoothstep(0.0f, 0.25f, u_secOutProgress));
     }
 
     // Layer 0: Wallpaper bottom bed + bottom micro-river internal shimmer
@@ -509,61 +529,61 @@ float4 PSMain(VSOut i) : SV_Target {
     col = lerp(col, u_wpPeach, shoreFlowB * 0.34f * nearBottom);
 
     // Layers 1-3: Core lower wallpaper streams (persist down into shallow slopes & micro-river)
-    float wpBase1 = LongStream(uv, tFlow, tDrift, -0.38f, 1.38f, 0.22f, 0.13f, 0.62f, 0.5f, 0.17f, 0.56f, liftWpBase1, 1.0f, waterTop, kActiveFollow);
+    float wpBase1 = LongStream(uv, tFlow, tDrift, -0.38f, 1.38f, 0.22f, 0.13f, 0.62f, 0.5f, 0.17f, 0.56f, liftWpBase1, 1.0f, waterTop, activeFollow);
     col = lerp(col, u_wpSkyMist, wpBase1 * 0.74f);
 
-    float wpBase2 = LongStream(uv, tFlow, tDrift, -0.42f, 1.42f, 0.13f, 0.10f, 0.50f, 2.8f, 0.15f, 0.46f, liftWpBase2, 1.0f, waterTop, kActiveFollow);
+    float wpBase2 = LongStream(uv, tFlow, tDrift, -0.42f, 1.42f, 0.13f, 0.10f, 0.50f, 2.8f, 0.15f, 0.46f, liftWpBase2, 1.0f, waterTop, activeFollow);
     col = lerp(col, u_wpLavender, wpBase2 * 0.62f);
 
-    float wpWarm = LongStream(uv, tFlow, tDrift, -0.18f, 1.44f, 0.36f, 0.16f, 0.58f, 4.4f, 0.14f, 0.54f, liftWpWarm, 1.0f, waterTop, kActiveFollow);
+    float wpWarm = LongStream(uv, tFlow, tDrift, -0.18f, 1.44f, 0.36f, 0.16f, 0.58f, 4.4f, 0.14f, 0.54f, liftWpWarm, 1.0f, waterTop, activeFollow);
     col = lerp(col, u_wpPeach, wpWarm * 0.56f);
 
     // Layer 4: Primary window stream #1 (vanguard braided deep into lower-mid water; dips slightly past splitX)
     float outLowWLeft = outLowW * leftLowWidthMul;
     float inLowWLeft  = inLowW * leftLowWidthMul;
     if (outLowWLeft > 0.004f) {
-        float wLowOld = LongStream(uv, tFlow, tDrift, -0.34f + outDriftX * 0.78f, outLowEndX, leftLowBaseY, 0.18f, 0.72f, 1.4f + u_prevSeed, 0.13f, 0.64f, liftWinLow, outLowWLeft, waterTop, outFollow);
-        col = lerp(col, u_prevMid, wLowOld * 0.68f * saturate(outLowWLeft));
+        float wLowOld = LongStream(uv, tFlow, tDrift, -0.34f + outDriftX * 0.78f, outLowEndX, leftLowBaseY, 0.18f, 0.72f, 1.4f + u_prevSeed, 0.13f * winWidthScale, 0.64f, liftWinLow, outLowWLeft, waterTop, outFollow);
+        col = lerp(col, u_prevMid, saturate(wLowOld * 0.68f * winAlphaScale * saturate(outLowWLeft)));
     }
     if (inLowWLeft > 0.004f) {
-        float wLowNew = LongStream(uv, tFlow, tDrift, -0.34f, inLowEndX, leftLowBaseY, 0.18f, 0.72f, 1.4f + u_currSeed, 0.13f, 0.64f, liftWinLow, inLowWLeft, waterTop, kActiveFollow);
-        col = lerp(col, u_nextMid, wLowNew * 0.68f * saturate(inLowWLeft));
+        float wLowNew = LongStream(uv, tFlow, tDrift, -0.34f, inLowEndX, leftLowBaseY, 0.18f, 0.72f, 1.4f + u_currSeed, 0.13f * winWidthScale, 0.64f, liftWinLow, inLowWLeft, waterTop, activeFollow);
+        col = lerp(col, u_nextMid, saturate(wLowNew * 0.68f * winAlphaScale * saturate(inLowWLeft)));
     }
 
     // Layers 5-6: Mid-upper wallpaper interlacing streams (drawn OVER wLow for true braiding across Left/Mid/Right)
-    float wpWeaveL = LongStream(uv, tFlow, tDrift, -0.36f, 1.02f, 0.62f, 0.17f, 0.68f, 3.5f, 0.13f, 0.60f, liftWpWeaveL, 1.0f, waterTop, kActiveFollow);
+    float wpWeaveL = LongStream(uv, tFlow, tDrift, -0.36f, 1.02f, 0.62f, 0.17f, 0.68f, 3.5f, 0.13f, 0.60f, liftWpWeaveL, 1.0f, waterTop, activeFollow);
     col = lerp(col, u_wpSkyMist, wpWeaveL * 0.66f);
 
     float3 wpWeaveRCol = lerp(u_wpLavender, u_wpPeach, 0.35f);
-    float wpWeaveR = LongStream(uv, tFlow, tDrift, 0.22f, 1.42f, 0.56f, 0.16f, 0.64f, 0.9f, 0.12f, 0.58f, liftWpWeaveR, 1.0f, waterTop, kActiveFollow);
+    float wpWeaveR = LongStream(uv, tFlow, tDrift, 0.22f, 1.42f, 0.56f, 0.16f, 0.64f, 0.9f, 0.12f, 0.58f, liftWpWeaveR, 1.0f, waterTop, activeFollow);
     col = lerp(col, wpWeaveRCol, wpWeaveR * 0.58f);
 
     // Layer 7: Primary window stream #2 (mid-upper ribbon; dives into lower-mid right half when dual-split)
     float outMidWLeft = outMidW * leftMidWidthMul;
     float inMidWLeft  = inMidW * leftMidWidthMul;
     if (outMidWLeft > 0.004f) {
-        float wMidOld = LongStream(uv, tFlow, tDrift, -0.32f + outDriftX * 0.92f, outMidEndX, leftMidBaseY, 0.17f, 0.66f, 2.7f + u_prevSeed, 0.13f, 0.68f, liftWinMid, outMidWLeft, waterTop, outFollow);
-        col = lerp(col, prevMidUpper, wMidOld * 0.74f * saturate(outMidWLeft));
+        float wMidOld = LongStream(uv, tFlow, tDrift, -0.32f + outDriftX * 0.92f, outMidEndX, leftMidBaseY, 0.17f, 0.66f, 2.7f + u_prevSeed, 0.13f * winWidthScale, 0.68f, liftWinMid, outMidWLeft, waterTop, outFollow);
+        col = lerp(col, prevMidUpper, saturate(wMidOld * 0.74f * winAlphaScale * saturate(outMidWLeft)));
     }
     if (inMidWLeft > 0.004f) {
-        float wMidNew = LongStream(uv, tFlow, tDrift, -0.32f, inMidEndX, leftMidBaseY, 0.17f, 0.66f, 2.7f + u_currSeed, 0.13f, 0.68f, liftWinMid, inMidWLeft, waterTop, kActiveFollow);
-        col = lerp(col, nextMidUpper, wMidNew * 0.74f * saturate(inMidWLeft));
+        float wMidNew = LongStream(uv, tFlow, tDrift, -0.32f, inMidEndX, leftMidBaseY, 0.17f, 0.66f, 2.7f + u_currSeed, 0.13f * winWidthScale, 0.68f, liftWinMid, inMidWLeft, waterTop, activeFollow);
+        col = lerp(col, nextMidUpper, saturate(wMidNew * 0.74f * winAlphaScale * saturate(inMidWLeft)));
     }
 
     // Layer 8: Slender high-altitude wallpaper guard ribbon (stays compressed right under crest on pure-wallpaper waves)
-    float wpSkyRibbon = LongStream(uv, tFlow, tDrift, -0.28f, 1.34f, 0.78f, 0.13f, 0.78f, 5.2f, 0.10f, 0.62f, liftWpSky, 1.0f, waterTop, kActiveFollow);
+    float wpSkyRibbon = LongStream(uv, tFlow, tDrift, -0.28f, 1.34f, 0.78f, 0.13f, 0.78f, 5.2f, 0.10f, 0.62f, liftWpSky, 1.0f, waterTop, activeFollow);
     col = lerp(col, u_wpSkyMist, wpSkyRibbon * 0.56f);
 
     // Layer 9A: Primary window stream #3 (top anchor on left/single; dives smoothly to y=0.52 past splitX and carries long)
     float outMainWLeft = outMainW * leftMainWidthMul;
     float inMainWLeft  = inMainW * leftMainWidthMul;
     if (outMainWLeft > 0.004f) {
-        float wMainOld = LongStream(uv, tFlow, tDrift, -0.35f + outDriftX, outMainEndX, leftMainBaseY, 0.11f, 0.58f, 4.1f + u_prevSeed, 0.15f, 0.64f, liftWinMain, outMainWLeft, waterTop, outFollow);
-        col = lerp(col, u_prevWin, wMainOld * 0.86f * saturate(outMainWLeft));
+        float wMainOld = LongStream(uv, tFlow, tDrift, -0.35f + outDriftX, outMainEndX, leftMainBaseY, 0.11f, 0.58f, 4.1f + u_prevSeed, 0.15f * winWidthScale, 0.64f, liftWinMain, outMainWLeft, waterTop, outFollow);
+        col = lerp(col, u_prevWin, saturate(wMainOld * 0.86f * winAlphaScale * saturate(outMainWLeft)));
     }
     if (inMainWLeft > 0.004f) {
-        float wMainNew = LongStream(uv, tFlow, tDrift, -0.35f, inMainEndX, leftMainBaseY, 0.11f, 0.58f, 4.1f + u_currSeed, 0.15f, 0.64f, liftWinMain, inMainWLeft, waterTop, kActiveFollow);
-        col = lerp(col, u_nextWin, wMainNew * 0.86f * saturate(inMainWLeft));
+        float wMainNew = LongStream(uv, tFlow, tDrift, -0.35f, inMainEndX, leftMainBaseY, 0.11f, 0.58f, 4.1f + u_currSeed, 0.15f * winWidthScale, 0.64f, liftWinMain, inMainWLeft, waterTop, activeFollow);
+        col = lerp(col, u_nextWin, saturate(wMainNew * 0.86f * winAlphaScale * saturate(inMainWLeft)));
     }
 
     // Layer 9B: Secondary (right split pane) ascending streams crossing OVER diving left streams at splitX
@@ -572,30 +592,30 @@ float4 PSMain(VSOut i) : SV_Target {
         float rightMainBaseY = lerp(0.54f, 0.88f, crossRise);
 
         if (secOutLowW > 0.004f) {
-            float rLowOld = LongStream(uv, tFlow, tDrift, splitX + 0.00f + secOutDriftX * 0.78f, secOutLowEndX, 0.46f, 0.17f, 0.74f, 1.9f + u_secPrevSeed, 0.12f, 0.64f, liftWinLow, secOutLowW, waterTop, secOutFollow);
-            col = lerp(col, u_secPrevMid, rLowOld * 0.68f * saturate(secOutLowW));
+            float rLowOld = LongStream(uv, tFlow, tDrift, splitX + 0.00f + secOutDriftX * 0.78f, secOutLowEndX, 0.46f, 0.17f, 0.74f, 1.9f + u_secPrevSeed, 0.12f * winWidthScale, 0.64f, liftWinLow, secOutLowW, waterTop, secOutFollow);
+            col = lerp(col, u_secPrevMid, saturate(rLowOld * 0.68f * winAlphaScale * saturate(secOutLowW)));
         }
         if (secInLowW > 0.004f) {
-            float rLowNew = LongStream(uv, tFlow, tDrift, splitX + 0.00f, secInLowEndX, 0.46f, 0.17f, 0.74f, 1.9f + u_secCurrSeed, 0.12f, 0.64f, liftWinLow, secInLowW, waterTop, kActiveFollow);
-            col = lerp(col, u_secNextMid, rLowNew * 0.68f * saturate(secInLowW));
+            float rLowNew = LongStream(uv, tFlow, tDrift, splitX + 0.00f, secInLowEndX, 0.46f, 0.17f, 0.74f, 1.9f + u_secCurrSeed, 0.12f * winWidthScale, 0.64f, liftWinLow, secInLowW, waterTop, activeFollow);
+            col = lerp(col, u_secNextMid, saturate(rLowNew * 0.68f * winAlphaScale * saturate(secInLowW)));
         }
 
         if (secOutMidW > 0.004f) {
-            float rMidOld = LongStream(uv, tFlow, tDrift, splitX - 0.05f + secOutDriftX * 0.92f, secOutMidEndX, rightMidBaseY, 0.16f, 0.68f, 3.2f + u_secPrevSeed, 0.13f, 0.68f, liftWinMid, secOutMidW, waterTop, secOutFollow);
-            col = lerp(col, secPrevMidUpper, rMidOld * 0.74f * saturate(secOutMidW));
+            float rMidOld = LongStream(uv, tFlow, tDrift, splitX - 0.05f + secOutDriftX * 0.92f, secOutMidEndX, rightMidBaseY, 0.16f, 0.68f, 3.2f + u_secPrevSeed, 0.13f * winWidthScale, 0.68f, liftWinMid, secOutMidW, waterTop, secOutFollow);
+            col = lerp(col, secPrevMidUpper, saturate(rMidOld * 0.74f * winAlphaScale * saturate(secOutMidW)));
         }
         if (secInMidW > 0.004f) {
-            float rMidNew = LongStream(uv, tFlow, tDrift, splitX - 0.05f, secInMidEndX, rightMidBaseY, 0.16f, 0.68f, 3.2f + u_secCurrSeed, 0.13f, 0.68f, liftWinMid, secInMidW, waterTop, kActiveFollow);
-            col = lerp(col, secNextMidUpper, rMidNew * 0.74f * saturate(secInMidW));
+            float rMidNew = LongStream(uv, tFlow, tDrift, splitX - 0.05f, secInMidEndX, rightMidBaseY, 0.16f, 0.68f, 3.2f + u_secCurrSeed, 0.13f * winWidthScale, 0.68f, liftWinMid, secInMidW, waterTop, activeFollow);
+            col = lerp(col, secNextMidUpper, saturate(rMidNew * 0.74f * winAlphaScale * saturate(secInMidW)));
         }
 
         if (secOutMainW > 0.004f) {
-            float rMainOld = LongStream(uv, tFlow, tDrift, splitX - 0.08f + secOutDriftX, secOutMainEndX, rightMainBaseY, 0.11f, 0.60f, 4.7f + u_secPrevSeed, 0.15f, 0.64f, liftWinMain, secOutMainW, waterTop, secOutFollow);
-            col = lerp(col, u_secPrevWin, rMainOld * 0.86f * saturate(secOutMainW));
+            float rMainOld = LongStream(uv, tFlow, tDrift, splitX - 0.08f + secOutDriftX, secOutMainEndX, rightMainBaseY, 0.11f, 0.60f, 4.7f + u_secPrevSeed, 0.15f * winWidthScale, 0.64f, liftWinMain, secOutMainW, waterTop, secOutFollow);
+            col = lerp(col, u_secPrevWin, saturate(rMainOld * 0.86f * winAlphaScale * saturate(secOutMainW)));
         }
         if (secInMainW > 0.004f) {
-            float rMainNew = LongStream(uv, tFlow, tDrift, splitX - 0.08f, secInMainEndX, rightMainBaseY, 0.11f, 0.60f, 4.7f + u_secCurrSeed, 0.15f, 0.64f, liftWinMain, secInMainW, waterTop, kActiveFollow);
-            col = lerp(col, u_secNextWin, rMainNew * 0.86f * saturate(secInMainW));
+            float rMainNew = LongStream(uv, tFlow, tDrift, splitX - 0.08f, secInMainEndX, rightMainBaseY, 0.11f, 0.60f, 4.7f + u_secCurrSeed, 0.15f * winWidthScale, 0.64f, liftWinMain, secInMainW, waterTop, activeFollow);
+            col = lerp(col, u_secNextWin, saturate(rMainNew * 0.86f * winAlphaScale * saturate(secInMainW)));
         }
     }
 
@@ -614,7 +634,7 @@ float4 PSMain(VSOut i) : SV_Target {
             sideR
         );
         float seamMelt = SafeSmoothstep(0.87f, 1.0f, y) * liftWinMain * attachHere * saturate(seamStrength);
-        col = lerp(col, seamWinCol, seamMelt * 0.62f);
+        col = lerp(col, seamWinCol, saturate(seamMelt * 0.62f * winSeamScale));
     }
 
     // Right-side system tray readability protection (uniform soft-knee clamp/floor)

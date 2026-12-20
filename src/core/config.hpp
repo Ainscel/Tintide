@@ -8,6 +8,8 @@ struct AppConfig {
     float flowSpeed = 0.28f;          // [0.10, 1.00]
     float laziness = 1.0f;            // [0.40, 1.60]
     float tideSlopeWidth = 1.0f;      // [0.30, 2.50] symmetric slope scale (1.0 => 8.0% taskbar width per side)
+    int windowColorPercent = 40;      // [10, 75] window pigment ratio in percent (40 => baseline 4:6)
+    float streamSharpness = 0.50f;    // [0.00, 1.00] 0=soft misty blend, 0.5=balanced default, 1=crisp weave
     bool enableShoreline = true;            // 0~5px flowing micro-river at bottom edge
     bool enableBowWave = true;              // Subtle bow-wave piling when submerged window moves horizontally
     bool enableTrayClamp = true;            // Uniform luminance clamp/floor on right tray area
@@ -17,6 +19,9 @@ struct AppConfig {
     int windowBorderStartPx = 1;              // 0 | 1 (starting row offset from window bottom for border scan)
     int colorDebounceLevel = 4;               // [0, 10] (0 = zero debounce, 4 = balanced default, 10 = heavy)
     std::string colorPreset = "white";        // "white" | "warm" | "dark" | "mint" (fallback / preset mode)
+    float submergedFullDepth = 1.00f;         // [0.50, 1.50] dipped window full-tide depth multiplier of taskbar height
+    float windowPigmentStartTide = 0.45f;     // [0.20, 0.70] tide ratio where fullscreen/snapped window pigment starts
+    float slopeFlowFollow = 0.96f;            // [0.20, 1.00] stream compression/bending conformance along water contour
 };
 
 } // namespace tintide

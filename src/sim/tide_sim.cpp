@@ -135,6 +135,9 @@ TideStats TideSim::Step(
     const float laziness = std::clamp(SanitizeFinite(config.laziness, 1.0f), 0.4f, 1.6f);
     const float flowSpeed = std::clamp(SanitizeFinite(config.flowSpeed, 0.28f), 0.1f, 1.0f);
     const float slopeScale = std::clamp(SanitizeFinite(config.tideSlopeWidth, 1.0f), 0.30f, 2.50f);
+    const float submergedFullDepth = std::clamp(SanitizeFinite(config.submergedFullDepth, 1.0f), 0.50f, 1.50f);
+    const float winStartTide = std::clamp(SanitizeFinite(config.windowPigmentStartTide, 0.45f), 0.20f, 0.70f);
+    const float winFullTide = std::max(winStartTide + 0.12f, 0.96f);
     const float outerSlope = 0.08f * slopeScale;
     constexpr float kInnerShoulder = 0.012f;
     constexpr float kAnchorMargin = 0.08f;
@@ -169,12 +172,13 @@ TideStats TideSim::Step(
             const float tbH = (std::isfinite(win.taskbarHeightPx) && win.taskbarHeightPx > 1.0f)
                 ? win.taskbarHeightPx
                 : defaultTbH;
+            const float fullDepthPx = std::max(1.0f, tbH * submergedFullDepth);
 
             // Win11 snapped windows target full height immediately; floating dipped windows reach
-            // 100% full height only when their bottom edge reaches or passes the screen bottom (penPx >= tbH).
+            // 100% full height when penetration reaches fullDepthPx (default 1.0 * taskbarHeight).
             const float penTarget = win.isSnapped
                 ? 1.0f
-                : Smoothstep(0.0f, tbH, penPx);
+                : Smoothstep(0.0f, fullDepthPx, penPx);
             if (penTarget <= 0.001f) {
                 continue;
             }
@@ -183,7 +187,7 @@ TideStats TideSim::Step(
             item.left = left;
             item.right = right;
             item.penPx = penPx;
-            item.tbH = tbH;
+            item.tbH = fullDepthPx;
             item.winBottomY = win.isSnapped ? 0.0f : Clamp01(1.0f - penPx / tbH);
             item.penTarget = penTarget;
             item.vx = SanitizeFinite(win.vxNormalized, 0.0f);
@@ -446,8 +450,8 @@ TideStats TideSim::Step(
             float rawWin = 0.0f;
 
             if (effectiveMaximized) {
-                // Fullscreen: pure wallpaper up to 45% tide, then height-coupled gradual inflow up to 96%.
-                rawWin = Smoothstep(0.45f, 0.96f, nh);
+                // Fullscreen: pure wallpaper up to winStartTide, then height-coupled gradual inflow up to winFullTide.
+                rawWin = Smoothstep(winStartTide, winFullTide, nh);
             } else {
                 for (std::size_t d = 0; d < dipCount; ++d) {
                     const PreparedDip& w = dips[d];
@@ -464,7 +468,7 @@ TideStats TideSim::Step(
 
                     if (w.isSnapped) {
                         // Win11 snapped window follows the same height-coupled rule as fullscreen.
-                        rawWin = std::max(rawWin, Smoothstep(0.45f, 0.96f, nh) * footprint);
+                        rawWin = std::max(rawWin, Smoothstep(winStartTide, winFullTide, nh) * footprint);
                     } else {
                         // Floating dipped window: zero pigment until water rises above window bottom;
                         // starts with a small trickle and reaches full 1.0 at/below screen bottom (penPx >= tbH).

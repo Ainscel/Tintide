@@ -1,4 +1,6 @@
 #include "app/config_store.hpp"
+#include "app/settings_ui.hpp"
+#include "app/startup_manager.hpp"
 #include "app/tap_bridge.hpp"
 #include "app/tray.hpp"
 #include "core/logger.hpp"
@@ -87,13 +89,17 @@ private:
     HWND hwnd_ = nullptr;
 };
 
-std::filesystem::path GetExecutableDirectory() {
+std::filesystem::path GetExecutablePath() {
     wchar_t buf[MAX_PATH]{};
     const DWORD len = ::GetModuleFileNameW(nullptr, buf, MAX_PATH);
     if (len == 0 || len >= MAX_PATH) {
-        return std::filesystem::current_path();
+        return std::filesystem::current_path() / L"Tintide.exe";
     }
-    return std::filesystem::path(buf).parent_path();
+    return std::filesystem::path(buf);
+}
+
+std::filesystem::path GetExecutableDirectory() {
+    return GetExecutablePath().parent_path();
 }
 
 std::filesystem::path ResolveDevLogDirectory(const std::filesystem::path& exeDir) {
@@ -162,18 +168,20 @@ void OpenLogDirectoryInExplorer(const std::filesystem::path& logDir) {
 }
 
 struct HostContext {
+    std::filesystem::path exePath;
     std::filesystem::path exeDir;
     std::filesystem::path configPath;
     std::filesystem::path logDir;
     UINT taskbarCreatedMsg = 0;
 
-    // UI-thread-owned sensors, tray & suppression state
+    // UI-thread-owned sensors, tray, settings window & suppression state
     tintide::TaskbarTracker taskbarTracker;
     tintide::sensors::ThemeSensor themeSensor;
     tintide::sensors::WindowSensor windowSensor;
     tintide::sensors::ColorSampler colorSampler;
     tintide::ConfigStore* configStore = nullptr;
     tintide::TrayIcon trayIcon;
+    tintide::SettingsWindow settingsWindow;
     tintide::sensors::DesktopClassification latestClassification{};
     tintide::SuppressionFlags suppression{};
     bool qunsRecheckTimerArmed = false;
@@ -373,6 +381,9 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
 
     if (msg == kMsgThemeChanged) {
+        const bool isLight = ctx->themeSensor.IsLightTheme();
+        ctx->trayIcon.SetLightTheme(isLight);
+        ctx->settingsWindow.SetLightTheme(isLight);
         PublishCurrentSnapshot(*ctx);
         return 0;
     }
@@ -384,6 +395,9 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
     if (msg == kMsgConfigChanged) {
         SyncColorSamplerRequest(*ctx);
+        if (ctx->configStore != nullptr) {
+            ctx->settingsWindow.SyncExternalConfig(ctx->configStore->CurrentConfig());
+        }
         return 0;
     }
 
@@ -436,6 +450,9 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
     if (msg == WM_SETTINGCHANGE) {
         if (ctx->themeSensor.RefreshNow()) {
+            const bool isLight = ctx->themeSensor.IsLightTheme();
+            ctx->trayIcon.SetLightTheme(isLight);
+            ctx->settingsWindow.SetLightTheme(isLight);
             PublishCurrentSnapshot(*ctx);
         }
         if (wParam == SPI_SETWORKAREA) {
@@ -566,7 +583,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         ::freopen_s(&dummyOut, "CONOUT$", "w", stdout);
     }
 
-    const std::filesystem::path exeDir = GetExecutableDirectory();
+    const std::filesystem::path exePath = GetExecutablePath();
+    const std::filesystem::path exeDir = exePath.parent_path();
     const std::filesystem::path preferredLogDir = ResolveDevLogDirectory(exeDir);
     tintide::Logger::Instance().Initialize(preferredLogDir);
     const std::filesystem::path actualLogDir = tintide::Logger::Instance().LogFilePath().parent_path();
@@ -577,7 +595,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     } else if (launchMode == LaunchMode::ProbeWallpaper) {
         tintide::LogInfo("Main", "Tintide started in --probe-wallpaper (Step 2A Build 26300 read-only probe) mode.");
     } else {
-        tintide::LogInfo("Main", "Tintide started in Step 2A-1 live color sampling + silent tray mode.");
+        tintide::LogInfo("Main", "Tintide started in Step 2B (live sampling + Direct2D settings UI + styled tray).");
     }
     tintide::LogInfo("Main", "Executable dir: " + tintide::Logger::WideToUtf8(exeDir.wstring()));
     tintide::LogInfo("Main", "Host log file : " + tintide::Logger::WideToUtf8(tintide::Logger::Instance().LogFilePath().wstring()));
@@ -615,10 +633,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     }
 
     HostContext ctx{};
+    ctx.exePath = exePath;
     ctx.exeDir = exeDir;
     ctx.configPath = exeDir / L"config.json";
     ctx.logDir = actualLogDir;
     ctx.taskbarCreatedMsg = ::RegisterWindowMessageW(L"TaskbarCreated");
+
+    tintide::StartupManager::ReconcilePathIfMoved(ctx.exePath);
 
     if (!ctx.framePacer.Initialize()) {
         tintide::LogError("Main", "FramePacer::Initialize failed; aborting.");
@@ -824,12 +845,37 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     });
     SyncColorSamplerRequest(ctx, true, true);
 
-    // Install minimal native system tray icon (left-click -> primary action, right-click -> 4-item menu).
-    tintide::TrayCallbacks trayCallbacks{};
-    trayCallbacks.onPrimaryAction = [&ctx]() {
-        // Stage 1: open config.json; Stage 2 will swap this callback to open Settings UI.
-        OpenConfigFileInEditor(ctx.configPath);
+    // Install minimal native system tray icon (left-click -> Settings UI, right-click -> 3-item styled Direct2D menu).
+    auto openSettingsUi = [hostHwnd, &ctx, &configStore]() {
+        tintide::SettingsUiCallbacks uiCallbacks{};
+        uiCallbacks.onLivePreview = [&configStore](const tintide::AppConfig& cfg) {
+            configStore.UpdateInMemory(cfg);
+        };
+        uiCallbacks.onCommitSave = [&configStore](const tintide::AppConfig& cfg) {
+            configStore.SaveToDisk(cfg);
+        };
+        uiCallbacks.onQueryAutoStart = [&ctx]() {
+            return tintide::StartupManager::QueryEnabled(ctx.exePath);
+        };
+        uiCallbacks.onSetAutoStart = [&ctx](bool enabled) {
+            return tintide::StartupManager::SetEnabled(enabled, ctx.exePath);
+        };
+        uiCallbacks.onOpenConfigFile = [&ctx]() {
+            OpenConfigFileInEditor(ctx.configPath);
+        };
+        uiCallbacks.onOpenLogDir = [&ctx]() {
+            OpenLogDirectoryInExplorer(ctx.logDir);
+        };
+        ctx.settingsWindow.ShowOrFocus(
+            hostHwnd,
+            configStore.CurrentConfig(),
+            ctx.themeSensor.IsLightTheme(),
+            std::move(uiCallbacks)
+        );
     };
+
+    tintide::TrayCallbacks trayCallbacks{};
+    trayCallbacks.onOpenSettings = openSettingsUi;
     trayCallbacks.onTogglePause = [hostHwnd, &ctx]() {
         tintide::SuppressionFlags next = ctx.suppression;
         next.userPaused = !next.userPaused;
@@ -837,17 +883,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         tintide::LogInfo("Main", next.userPaused ? "User paused Tintide from tray menu." : "User resumed Tintide from tray menu.");
         ApplySuppressionUpdate(hostHwnd, ctx, next, !next.userPaused);
     };
-    trayCallbacks.onOpenConfig = [&ctx]() {
-        OpenConfigFileInEditor(ctx.configPath);
-    };
-    trayCallbacks.onOpenLogs = [&ctx]() {
-        OpenLogDirectoryInExplorer(ctx.logDir);
-    };
     trayCallbacks.onExit = []() {
         tintide::LogInfo("Main", "User clicked Exit from tray menu.");
         ::PostQuitMessage(0);
     };
-    ctx.trayIcon.Initialize(hostHwnd, kMsgTrayIcon, initialMetrics.dpi, std::move(trayCallbacks));
+    ctx.trayIcon.Initialize(
+        hostHwnd,
+        kMsgTrayIcon,
+        initialMetrics.dpi,
+        ctx.themeSensor.IsLightTheme(),
+        std::move(trayCallbacks)
+    );
 
     tintide::render::ShaderWatcher shaderWatcher;
     shaderWatcher.Start(
@@ -1043,6 +1089,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         ctx.qunsRecheckTimerArmed = false;
     }
 
+    ctx.settingsWindow.Close();
     ctx.trayIcon.Shutdown();
     ctx.colorSampler.Stop();
     ctx.windowSensor.Stop();
@@ -1067,7 +1114,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     ::DestroyWindow(hostHwnd);
     ::UnregisterClassW(kHostWindowClass, hInstance);
 
-    tintide::LogInfo("Main", "Tintide Step 2A-2 exited cleanly.");
+    tintide::LogInfo("Main", "Tintide Step 2B exited cleanly.");
     tintide::Logger::Instance().Shutdown();
     return 0;
 }

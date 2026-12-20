@@ -31,6 +31,8 @@ void TestDefaultRoundTrip() {
     Check(Near(res.config.flowSpeed, defaults.flowSpeed), "RoundTrip: flowSpeed mismatch.");
     Check(Near(res.config.laziness, defaults.laziness), "RoundTrip: laziness mismatch.");
     Check(Near(res.config.tideSlopeWidth, defaults.tideSlopeWidth), "RoundTrip: tideSlopeWidth mismatch.");
+    Check(res.config.windowColorPercent == defaults.windowColorPercent, "RoundTrip: windowColorPercent mismatch.");
+    Check(Near(res.config.streamSharpness, defaults.streamSharpness), "RoundTrip: streamSharpness mismatch.");
     Check(res.config.enableShoreline == defaults.enableShoreline, "RoundTrip: enableShoreline mismatch.");
     Check(res.config.enableBowWave == defaults.enableBowWave, "RoundTrip: enableBowWave mismatch.");
     Check(res.config.enableTrayClamp == defaults.enableTrayClamp, "RoundTrip: enableTrayClamp mismatch.");
@@ -43,6 +45,9 @@ void TestDefaultRoundTrip() {
     Check(res.config.windowBorderStartPx == defaults.windowBorderStartPx, "RoundTrip: windowBorderStartPx mismatch.");
     Check(res.config.colorDebounceLevel == defaults.colorDebounceLevel, "RoundTrip: colorDebounceLevel mismatch.");
     Check(res.config.colorPreset == defaults.colorPreset, "RoundTrip: colorPreset mismatch.");
+    Check(Near(res.config.submergedFullDepth, defaults.submergedFullDepth), "RoundTrip: submergedFullDepth mismatch.");
+    Check(Near(res.config.windowPigmentStartTide, defaults.windowPigmentStartTide), "RoundTrip: windowPigmentStartTide mismatch.");
+    Check(Near(res.config.slopeFlowFollow, defaults.slopeFlowFollow), "RoundTrip: slopeFlowFollow mismatch.");
 }
 
 void TestBomPartialAndLegacyPreviewIgnored() {
@@ -76,26 +81,36 @@ void TestRangeClampingAndWarnings() {
         "flowSpeed": 9.5,
         "laziness": 0.05,
         "tideSlopeWidth": 5.0,
+        "windowColorPercent": 99,
+        "streamSharpness": -0.5,
         "colorMode": "rainbow",
         "wallpaperSampleAboveTaskbar": false,
         "windowSampleMode": "invalidMode",
         "windowBorderStartPx": 5,
         "colorDebounceLevel": 99,
-        "colorPreset": "neon"
+        "colorPreset": "neon",
+        "submergedFullDepth": 0.10,
+        "windowPigmentStartTide": 0.95,
+        "slopeFlowFollow": 1.80
     })JSON";
 
     const tintide::ConfigParseResult res = tintide::ParseConfigJson(outOfRangeJson);
     Check(res.ok, "RangeClamp: structurally valid JSON should parse with warnings: " + res.error);
-    Check(res.warnings.size() == 8, "RangeClamp: expected exactly 8 warnings for clamped/unknown values.");
+    Check(res.warnings.size() == 13, "RangeClamp: expected exactly 13 warnings for clamped/unknown values.");
     Check(Near(res.config.flowSpeed, 1.00f), "RangeClamp: flowSpeed should clamp to 1.00.");
     Check(Near(res.config.laziness, 0.40f), "RangeClamp: laziness should clamp to 0.40.");
     Check(Near(res.config.tideSlopeWidth, 2.50f), "RangeClamp: tideSlopeWidth should clamp to 2.50.");
+    Check(res.config.windowColorPercent == 75, "RangeClamp: windowColorPercent should clamp to 75.");
+    Check(Near(res.config.streamSharpness, 0.00f), "RangeClamp: streamSharpness should clamp to 0.00.");
     Check(res.config.colorMode == "live", "RangeClamp: unknown colorMode should fall back to default 'live'.");
     Check(!res.config.wallpaperSampleAboveTaskbar, "RangeClamp: wallpaperSampleAboveTaskbar should parse false.");
     Check(res.config.windowSampleMode == "hybrid", "RangeClamp: unknown windowSampleMode should fall back to 'hybrid'.");
     Check(res.config.windowBorderStartPx == 1, "RangeClamp: windowBorderStartPx=5 should clamp to 1.");
     Check(res.config.colorDebounceLevel == 10, "RangeClamp: colorDebounceLevel=99 should clamp to 10.");
     Check(res.config.colorPreset == "white", "RangeClamp: unknown colorPreset should fall back to default 'white'.");
+    Check(Near(res.config.submergedFullDepth, 0.50f), "RangeClamp: submergedFullDepth should clamp to 0.50.");
+    Check(Near(res.config.windowPigmentStartTide, 0.70f), "RangeClamp: windowPigmentStartTide should clamp to 0.70.");
+    Check(Near(res.config.slopeFlowFollow, 1.00f), "RangeClamp: slopeFlowFollow should clamp to 1.00.");
 }
 
 void TestMalformedAndTypeErrorsRejected() {

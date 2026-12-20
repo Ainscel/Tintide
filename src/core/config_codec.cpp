@@ -416,6 +416,8 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
     bool seenFlowSpeed = false;
     bool seenLaziness = false;
     bool seenTideSlopeWidth = false;
+    bool seenWindowColorPercent = false;
+    bool seenStreamSharpness = false;
     bool seenEnableShoreline = false;
     bool seenEnableBowWave = false;
     bool seenEnableTrayClamp = false;
@@ -425,6 +427,9 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
     bool seenWindowBorderStartPx = false;
     bool seenColorDebounceLevel = false;
     bool seenColorPreset = false;
+    bool seenSubmergedFullDepth = false;
+    bool seenWindowPigmentStartTide = false;
+    bool seenSlopeFlowFollow = false;
 
     reader.SkipWhitespace();
     if (!reader.AtEnd() && reader.Peek() == '}') {
@@ -465,6 +470,22 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
                     return result;
                 }
                 result.config.tideSlopeWidth = ClampWithWarning(val, 0.30f, 2.50f, "tideSlopeWidth", result.warnings);
+            } else if (key == "windowColorPercent") {
+                seenWindowColorPercent = true;
+                float val = 40.0f;
+                if (!reader.ParseNumber(val)) {
+                    result.error = reader.Error();
+                    return result;
+                }
+                result.config.windowColorPercent = ClampIntWithWarning(val, 10, 75, "windowColorPercent", result.warnings);
+            } else if (key == "streamSharpness") {
+                seenStreamSharpness = true;
+                float val = 0.50f;
+                if (!reader.ParseNumber(val)) {
+                    result.error = reader.Error();
+                    return result;
+                }
+                result.config.streamSharpness = ClampWithWarning(val, 0.00f, 1.00f, "streamSharpness", result.warnings);
             } else if (key == "enableShoreline") {
                 seenEnableShoreline = true;
                 bool val = true;
@@ -555,6 +576,30 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
                         "Unknown colorPreset '" + val + "', falling back to '" + result.config.colorPreset + "'."
                     );
                 }
+            } else if (key == "submergedFullDepth") {
+                seenSubmergedFullDepth = true;
+                float val = 1.00f;
+                if (!reader.ParseNumber(val)) {
+                    result.error = reader.Error();
+                    return result;
+                }
+                result.config.submergedFullDepth = ClampWithWarning(val, 0.50f, 1.50f, "submergedFullDepth", result.warnings);
+            } else if (key == "windowPigmentStartTide") {
+                seenWindowPigmentStartTide = true;
+                float val = 0.45f;
+                if (!reader.ParseNumber(val)) {
+                    result.error = reader.Error();
+                    return result;
+                }
+                result.config.windowPigmentStartTide = ClampWithWarning(val, 0.20f, 0.70f, "windowPigmentStartTide", result.warnings);
+            } else if (key == "slopeFlowFollow") {
+                seenSlopeFlowFollow = true;
+                float val = 0.96f;
+                if (!reader.ParseNumber(val)) {
+                    result.error = reader.Error();
+                    return result;
+                }
+                result.config.slopeFlowFollow = ClampWithWarning(val, 0.20f, 1.00f, "slopeFlowFollow", result.warnings);
             } else {
                 // Unknown keys (including legacy Step 1B "preview" objects) are skipped silently.
                 if (!reader.SkipValue(1)) {
@@ -589,6 +634,8 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
         seenFlowSpeed &&
         seenLaziness &&
         seenTideSlopeWidth &&
+        seenWindowColorPercent &&
+        seenStreamSharpness &&
         seenEnableShoreline &&
         seenEnableBowWave &&
         seenEnableTrayClamp &&
@@ -597,7 +644,10 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
         seenWindowSampleMode &&
         seenWindowBorderStartPx &&
         seenColorDebounceLevel &&
-        seenColorPreset
+        seenColorPreset &&
+        seenSubmergedFullDepth &&
+        seenWindowPigmentStartTide &&
+        seenSlopeFlowFollow
     );
     result.ok = true;
     return result;
@@ -610,6 +660,8 @@ std::string SerializeConfigJson(const AppConfig& config) {
     oss << "  \"flowSpeed\": " << config.flowSpeed << ",\n";
     oss << "  \"laziness\": " << config.laziness << ",\n";
     oss << "  \"tideSlopeWidth\": " << config.tideSlopeWidth << ",\n";
+    oss << "  \"windowColorPercent\": " << config.windowColorPercent << ",\n";
+    oss << "  \"streamSharpness\": " << config.streamSharpness << ",\n";
     oss << "  \"enableShoreline\": " << (config.enableShoreline ? "true" : "false") << ",\n";
     oss << "  \"enableBowWave\": " << (config.enableBowWave ? "true" : "false") << ",\n";
     oss << "  \"enableTrayClamp\": " << (config.enableTrayClamp ? "true" : "false") << ",\n";
@@ -618,7 +670,10 @@ std::string SerializeConfigJson(const AppConfig& config) {
     oss << "  \"windowSampleMode\": " << EscapeJsonString(config.windowSampleMode) << ",\n";
     oss << "  \"windowBorderStartPx\": " << config.windowBorderStartPx << ",\n";
     oss << "  \"colorDebounceLevel\": " << config.colorDebounceLevel << ",\n";
-    oss << "  \"colorPreset\": " << EscapeJsonString(config.colorPreset) << "\n";
+    oss << "  \"colorPreset\": " << EscapeJsonString(config.colorPreset) << ",\n";
+    oss << "  \"submergedFullDepth\": " << config.submergedFullDepth << ",\n";
+    oss << "  \"windowPigmentStartTide\": " << config.windowPigmentStartTide << ",\n";
+    oss << "  \"slopeFlowFollow\": " << config.slopeFlowFollow << "\n";
     oss << "}\n";
     return oss.str();
 }

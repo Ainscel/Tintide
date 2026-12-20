@@ -17,6 +17,8 @@ std::string SummarizeConfig(const AppConfig& cfg) {
         << "flowSpeed=" << cfg.flowSpeed
         << ", laziness=" << cfg.laziness
         << ", slopeWidth=" << cfg.tideSlopeWidth
+        << ", winPct=" << cfg.windowColorPercent << "%"
+        << ", sharp=" << cfg.streamSharpness
         << ", shoreline=" << (cfg.enableShoreline ? "on" : "off")
         << ", bowWave=" << (cfg.enableBowWave ? "on" : "off")
         << ", trayClamp=" << (cfg.enableTrayClamp ? "on" : "off")
@@ -25,7 +27,10 @@ std::string SummarizeConfig(const AppConfig& cfg) {
         << ", winSample=" << cfg.windowSampleMode
         << ", borderStartPx=" << cfg.windowBorderStartPx
         << ", debounceLvl=" << cfg.colorDebounceLevel
-        << ", preset=" << cfg.colorPreset;
+        << ", preset=" << cfg.colorPreset
+        << ", fullDepth=" << cfg.submergedFullDepth
+        << ", startTide=" << cfg.windowPigmentStartTide
+        << ", follow=" << cfg.slopeFlowFollow;
     return oss.str();
 }
 
@@ -97,6 +102,42 @@ void ConfigStore::Stop() {
     watcher_.Stop();
 }
 
+void ConfigStore::UpdateInMemory(const AppConfig& config) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        config_ = config;
+    }
+    generation_.fetch_add(1, std::memory_order_release);
+    NotifyConfigChanged();
+}
+
+bool ConfigStore::SaveToDisk(const AppConfig& config) {
+    const std::string serialized = SerializeConfigJson(config);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        config_ = config;
+        lastSelfWrittenJson_ = serialized;
+        lastSelfWriteTime_ = std::chrono::steady_clock::now();
+    }
+    generation_.fetch_add(1, std::memory_order_release);
+    NotifyConfigChanged();
+
+    const std::string displayPath = Logger::WideToUtf8(configPath_.wstring());
+    std::ofstream out(configPath_, std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+        LogError("ConfigStore", "SaveToDisk failed to open '" + displayPath + "' for writing.");
+        return false;
+    }
+    out.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
+    out.flush();
+    if (!out.good()) {
+        LogError("ConfigStore", "SaveToDisk encountered stream write error for '" + displayPath + "'.");
+        return false;
+    }
+    LogInfo("ConfigStore", "Saved config from UI: " + SummarizeConfig(config));
+    return true;
+}
+
 void ConfigStore::NotifyConfigChanged() const {
     std::function<void()> cb;
     {
@@ -109,6 +150,18 @@ void ConfigStore::NotifyConfigChanged() const {
 }
 
 bool ConfigStore::ApplyJsonText(std::string_view jsonText, bool isHotReload) {
+    if (isHotReload) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!lastSelfWrittenJson_.empty() && jsonText == lastSelfWrittenJson_) {
+            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - lastSelfWriteTime_
+            ).count();
+            if (elapsedMs >= 0 && elapsedMs <= 800) {
+                return true;
+            }
+        }
+    }
+
     const std::string displayPath = Logger::WideToUtf8(configPath_.wstring());
     const ConfigParseResult parsed = ParseConfigJson(jsonText);
     if (!parsed.ok) {

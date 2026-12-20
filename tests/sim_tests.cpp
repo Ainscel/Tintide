@@ -1048,6 +1048,53 @@ void TestDualSplitSecondaryPigmentSlotIndependenceAndTransitions() {
     AssertFrameFiniteAndBounded(frame);
 }
 
+void TestAdvancedSubmergedDepthAndPigmentStartTide() {
+    // 1. Lower submergedFullDepth (0.50x) reaches higher tide than higher submergedFullDepth (1.50x) at identical penetration.
+    tintide::sim::TideSim simShallow(7701u);
+    tintide::sim::TideSim simDeep(7701u);
+    tintide::AppConfig cfgShallow{};
+    cfgShallow.submergedFullDepth = 0.50f;
+    tintide::AppConfig cfgDeep{};
+    cfgDeep.submergedFullDepth = 1.50f;
+
+    tintide::DesktopSnapshot dipSnap{};
+    tintide::DippedWindow w{};
+    w.left = 0.30f;
+    w.right = 0.70f;
+    w.penetrationPx = 24.0f; // 0.50 * taskbarHeight
+    w.taskbarHeightPx = 48.0f;
+    dipSnap.dippedWindows.push_back(w);
+
+    tintide::RenderFrame fShallow{};
+    tintide::RenderFrame fDeep{};
+    for (int i = 0; i < 240; ++i) {
+        simShallow.Step(1.0f / 60.0f, dipSnap, cfgShallow, fShallow);
+        simDeep.Step(1.0f / 60.0f, dipSnap, cfgDeep, fDeep);
+    }
+    TINTIDE_EXPECT(simShallow.SampleTideAt(0.50f) > 0.92f);
+    TINTIDE_EXPECT(simDeep.SampleTideAt(0.50f) < 0.45f);
+
+    // 2. Lower windowPigmentStartTide (0.20) starts window pigment inflow earlier during rise than higher threshold (0.70).
+    tintide::sim::TideSim simEarly(7702u);
+    tintide::sim::TideSim simLate(7702u);
+    tintide::AppConfig cfgEarly{};
+    cfgEarly.windowPigmentStartTide = 0.20f;
+    tintide::AppConfig cfgLate{};
+    cfgLate.windowPigmentStartTide = 0.70f;
+
+    tintide::DesktopSnapshot maxSnap{};
+    maxSnap.hasMaximizedWindow = true;
+    tintide::RenderFrame fEarly{};
+    tintide::RenderFrame fLate{};
+    for (int i = 0; i < 45; ++i) {
+        simEarly.Step(1.0f / 60.0f, maxSnap, cfgEarly, fEarly);
+        simLate.Step(1.0f / 60.0f, maxSnap, cfgLate, fLate);
+    }
+    TINTIDE_EXPECT(fEarly.windowPigmentPresence > fLate.windowPigmentPresence + 0.05f);
+    AssertFrameFiniteAndBounded(fEarly);
+    AssertFrameFiniteAndBounded(fLate);
+}
+
 } // namespace
 
 int main() {
@@ -1069,9 +1116,10 @@ int main() {
     TestUserPauseGracefulDrainAndResume();
     TestWallpaperPaletteLowPassSmoothingAndTauClamping();
     TestDualSplitSecondaryPigmentSlotIndependenceAndTransitions();
+    TestAdvancedSubmergedDepthAndPigmentStartTide();
 
     if (gFailures == 0) {
-        std::cout << "[PASS] All tintide_sim unit tests passed (18 suites).\n";
+        std::cout << "[PASS] All tintide_sim unit tests passed (19 suites).\n";
         return 0;
     }
     std::cerr << "[FAIL] " << gFailures << " assertion(s) failed.\n";
