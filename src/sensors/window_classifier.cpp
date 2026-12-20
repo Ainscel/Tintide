@@ -27,6 +27,41 @@ float Clamp01(float v) noexcept {
 
 } // namespace
 
+const char* UserNotificationStateName(UserNotificationState state) noexcept {
+    switch (state) {
+        case UserNotificationState::NotPresent: return "QUNS_NOT_PRESENT(1)";
+        case UserNotificationState::Busy: return "QUNS_BUSY(2)";
+        case UserNotificationState::RunningD3DFullScreen: return "QUNS_RUNNING_D3D_FULL_SCREEN(3)";
+        case UserNotificationState::PresentationMode: return "QUNS_PRESENTATION_MODE(4)";
+        case UserNotificationState::AcceptsNotifications: return "QUNS_ACCEPTS_NOTIFICATIONS(5)";
+        case UserNotificationState::QuietTime: return "QUNS_QUIET_TIME(6)";
+        case UserNotificationState::App: return "QUNS_APP(7)";
+        case UserNotificationState::Unknown:
+        default:
+            return "QUNS_UNKNOWN(0)";
+    }
+}
+
+bool ShouldSuppressForUserNotification(
+    UserNotificationState state,
+    bool foregroundIsRealAppWindow
+) noexcept {
+    switch (state) {
+        case UserNotificationState::NotPresent:
+            return true;
+        case UserNotificationState::RunningD3DFullScreen:
+            return foregroundIsRealAppWindow;
+        case UserNotificationState::Busy:
+        case UserNotificationState::PresentationMode:
+        case UserNotificationState::AcceptsNotifications:
+        case UserNotificationState::QuietTime:
+        case UserNotificationState::App:
+        case UserNotificationState::Unknown:
+        default:
+            return false;
+    }
+}
+
 void WindowVelocityTracker::Clear() noexcept {
     entries_.clear();
 }
@@ -170,6 +205,9 @@ DesktopClassification EvaluateDesktopWindows(
             win.bounds.bottom >= geom.monitorRect.bottom - 2;
         if (coversEntireMonitor) {
             result.isSuppressed = true;
+            if (result.fullscreenCoverWindowId == 0) {
+                result.fullscreenCoverWindowId = win.id;
+            }
             continue;
         }
 

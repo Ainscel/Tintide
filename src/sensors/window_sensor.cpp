@@ -59,15 +59,104 @@ bool IsDesktopShellHost(HWND hwnd, std::wstring_view className) noexcept {
     return ::FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr;
 }
 
-bool IsFullscreenUserNotificationActive() noexcept {
-    QUERY_USER_NOTIFICATION_STATE state = QUNS_ACCEPTS_NOTIFICATIONS;
-    const HRESULT hr = ::SHQueryUserNotificationState(&state);
-    if (FAILED(hr)) {
+UserNotificationState QueryUserNotificationStateSafe(HRESULT& outHr) noexcept {
+    QUERY_USER_NOTIFICATION_STATE rawState = QUNS_ACCEPTS_NOTIFICATIONS;
+    outHr = ::SHQueryUserNotificationState(&rawState);
+    if (FAILED(outHr)) {
+        return UserNotificationState::Unknown;
+    }
+    switch (rawState) {
+        case QUNS_NOT_PRESENT: return UserNotificationState::NotPresent;
+        case QUNS_BUSY: return UserNotificationState::Busy;
+        case QUNS_RUNNING_D3D_FULL_SCREEN: return UserNotificationState::RunningD3DFullScreen;
+        case QUNS_PRESENTATION_MODE: return UserNotificationState::PresentationMode;
+        case QUNS_ACCEPTS_NOTIFICATIONS: return UserNotificationState::AcceptsNotifications;
+        case QUNS_QUIET_TIME: return UserNotificationState::QuietTime;
+        case QUNS_APP: return UserNotificationState::App;
+        default: return UserNotificationState::Unknown;
+    }
+}
+
+std::string QueryWindowClassUtf8(HWND hwnd) {
+    if (hwnd == nullptr || !::IsWindow(hwnd)) {
+        return {};
+    }
+    wchar_t classBuf[128]{};
+    const int classLen = ::GetClassNameW(hwnd, classBuf, static_cast<int>(std::size(classBuf)));
+    if (classLen <= 0) {
+        return {};
+    }
+    return Logger::WideToUtf8(std::wstring_view(classBuf, static_cast<std::size_t>(classLen)));
+}
+
+bool IsRealForegroundAppWindow(HWND hwnd, HWND hostHwnd, DWORD ownPid) noexcept {
+    if (hwnd == nullptr || hwnd == hostHwnd || !::IsWindow(hwnd)) {
         return false;
     }
-    return state == QUNS_RUNNING_D3D_FULL_SCREEN ||
-           state == QUNS_BUSY ||
-           state == QUNS_NOT_PRESENT;
+    if (hwnd == ::GetDesktopWindow() || hwnd == ::GetShellWindow()) {
+        return false;
+    }
+
+    DWORD pid = 0;
+    ::GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0 || pid == ownPid) {
+        return false;
+    }
+
+    wchar_t classBuf[128]{};
+    const int classLen = ::GetClassNameW(hwnd, classBuf, static_cast<int>(std::size(classBuf)));
+    const std::wstring_view className(classBuf, classLen > 0 ? static_cast<std::size_t>(classLen) : 0u);
+    if (className == L"Progman" || className == L"WorkerW" || IsIgnoredShellOrOverlayClass(className)) {
+        return false;
+    }
+
+    if (!::IsWindowVisible(hwnd) || ::IsIconic(hwnd)) {
+        return false;
+    }
+
+    DWORD cloaked = 0;
+    const HRESULT hrCloak = ::DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+    if (SUCCEEDED(hrCloak) && cloaked != 0) {
+        return false;
+    }
+
+    const LONG_PTR exStyle = ::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ((exStyle & WS_EX_TOOLWINDOW) != 0 || (exStyle & WS_EX_NOACTIVATE) != 0) {
+        return false;
+    }
+    if ((exStyle & WS_EX_LAYERED) != 0) {
+        if ((exStyle & WS_EX_TRANSPARENT) != 0) {
+            return false;
+        }
+        BYTE alpha = 255;
+        DWORD flags = 0;
+        if (::GetLayeredWindowAttributes(hwnd, nullptr, &alpha, &flags) &&
+            (flags & LWA_ALPHA) != 0 && alpha == 0) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+std::string FormatSuppressionDiagnostic(
+    UserNotificationState qunsState,
+    bool qunsSuppress,
+    HWND fgHwnd,
+    bool fgIsRealApp,
+    std::uint64_t coverWindowId
+) {
+    std::ostringstream oss;
+    oss << "quns=" << UserNotificationStateName(qunsState)
+        << " qunsSuppress=" << (qunsSuppress ? 1 : 0)
+        << " fg=0x" << std::hex << reinterpret_cast<std::uintptr_t>(fgHwnd) << std::dec
+        << "('" << QueryWindowClassUtf8(fgHwnd) << "',realApp=" << (fgIsRealApp ? 1 : 0) << ")";
+    if (coverWindowId != 0) {
+        const HWND coverHwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(coverWindowId));
+        oss << " coverHwnd=0x" << std::hex << coverWindowId << std::dec
+            << "('" << QueryWindowClassUtf8(coverHwnd) << "')";
+    }
+    return oss.str();
 }
 
 struct EnumWindowsContext {
@@ -302,6 +391,9 @@ bool WindowSensor::Start(
     velocityTracker_.Clear();
     stabilizer_.Reset();
     hasPublishedOnce_ = false;
+    lastQunsQueryFailed_ = false;
+    loggedIgnoredQuns_ = false;
+    lastIgnoredQunsState_ = UserNotificationState::Unknown;
     movingHwnd_ = nullptr;
     pendingDropDiag_.clear();
 
@@ -377,6 +469,9 @@ void WindowSensor::Stop() {
 
     velocityTracker_.Clear();
     stabilizer_.Reset();
+    lastQunsQueryFailed_ = false;
+    loggedIgnoredQuns_ = false;
+    lastIgnoredQunsState_ = UserNotificationState::Unknown;
     movingHwnd_ = nullptr;
     pendingDropDiag_.clear();
     hostHwnd_ = nullptr;
@@ -592,7 +687,22 @@ void WindowSensor::ScanNow(const char* trigger) {
 
     ::EnumWindows(&EnumTopLevelWindowsProc, reinterpret_cast<LPARAM>(&enumCtx));
 
-    const bool qunsFullscreen = IsFullscreenUserNotificationActive();
+    HRESULT hrQuns = S_OK;
+    const UserNotificationState qunsState = QueryUserNotificationStateSafe(hrQuns);
+    if (FAILED(hrQuns)) {
+        if (!lastQunsQueryFailed_) {
+            LogWarn(
+                "WindowSensor",
+                "SHQueryUserNotificationState failed: " + Logger::FormatHResult(hrQuns)
+            );
+            lastQunsQueryFailed_ = true;
+        }
+    } else {
+        lastQunsQueryFailed_ = false;
+    }
+
+    const bool fgIsRealApp = IsRealForegroundAppWindow(enumCtx.foregroundHwnd, hostHwnd_, ownPid_);
+    const bool qunsFullscreen = ShouldSuppressForUserNotification(qunsState, fgIsRealApp);
     const double nowSec = NowSeconds();
     const DesktopClassification raw = EvaluateDesktopWindows(
         observed,
@@ -601,6 +711,24 @@ void WindowSensor::ScanNow(const char* trigger) {
         nowSec,
         qunsFullscreen
     );
+
+    const bool ignoredPotentiallyFalseQuns =
+        !raw.isSuppressed &&
+        (qunsState == UserNotificationState::Busy || qunsState == UserNotificationState::RunningD3DFullScreen);
+    if (ignoredPotentiallyFalseQuns) {
+        if (!loggedIgnoredQuns_ || lastIgnoredQunsState_ != qunsState) {
+            LogInfo(
+                "WindowSensor",
+                "Ignored non-authoritative " +
+                    FormatSuppressionDiagnostic(qunsState, qunsFullscreen, enumCtx.foregroundHwnd, fgIsRealApp, 0)
+            );
+            loggedIgnoredQuns_ = true;
+            lastIgnoredQunsState_ = qunsState;
+        }
+    } else {
+        loggedIgnoredQuns_ = false;
+        lastIgnoredQunsState_ = UserNotificationState::Unknown;
+    }
 
     UpdateDecayTimer(raw.hasActiveVelocity);
 
@@ -639,6 +767,16 @@ void WindowSensor::ScanNow(const char* trigger) {
         msg += DescribeClassification(current);
         msg += " (trigger=";
         msg += safeTrigger;
+        if (current.isSuppressed || (hasPublishedOnce_ && lastClassification_.isSuppressed)) {
+            msg += ", ";
+            msg += FormatSuppressionDiagnostic(
+                qunsState,
+                qunsFullscreen,
+                enumCtx.foregroundHwnd,
+                fgIsRealApp,
+                current.fullscreenCoverWindowId
+            );
+        }
         if (hasPublishedOnce_ && lastClassification_.hasMaximizedWindow && !current.hasMaximizedWindow &&
             !current.isSuppressed && prevMaxHwnd != nullptr) {
             msg += ", ";

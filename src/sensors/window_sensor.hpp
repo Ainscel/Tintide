@@ -79,6 +79,9 @@ private:
     ClassificationStabilizer stabilizer_;
     DesktopClassification lastClassification_{};
     bool hasPublishedOnce_ = false;
+    bool lastQunsQueryFailed_ = false;
+    bool loggedIgnoredQuns_ = false;
+    UserNotificationState lastIgnoredQunsState_ = UserNotificationState::Unknown;
     std::string pendingDropDiag_;
 
     std::chrono::steady_clock::time_point startTime_{};

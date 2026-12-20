@@ -40,12 +40,39 @@ struct ObservedWindow {
     bool isDesktopShell = false; // Progman / WorkerW owning SHELLDLL_DefView
 };
 
+// Platform-agnostic mirror of Win32 QUERY_USER_NOTIFICATION_STATE values for pure C++20 unit testing.
+enum class UserNotificationState : std::uint8_t {
+    Unknown = 0,
+    NotPresent = 1,            // QUNS_NOT_PRESENT (lock screen / screensaver / fast user switch)
+    Busy = 2,                  // QUNS_BUSY (broad; prone to post-game desktop/overlay false positives)
+    RunningD3DFullScreen = 3,  // QUNS_RUNNING_D3D_FULL_SCREEN (exclusive Direct3D fullscreen)
+    PresentationMode = 4,      // QUNS_PRESENTATION_MODE
+    AcceptsNotifications = 5,  // QUNS_ACCEPTS_NOTIFICATIONS
+    QuietTime = 6,             // QUNS_QUIET_TIME
+    App = 7                    // QUNS_APP
+};
+
+[[nodiscard]] const char* UserNotificationStateName(UserNotificationState state) noexcept;
+
+// Pure C++20 QUNS suppression policy:
+// - NotPresent: always suppress (lock screen / screensaver / fast user switching).
+// - RunningD3DFullScreen: suppress only when foreground is a real, visible, non-shell,
+//   non-ignored-overlay application window (blocks post-game stuck QUNS on desktop).
+// - Busy: never trusted standalone because Win11 can report QUNS_BUSY when Progman (Desktop)
+//   is foreground after exiting a game; real borderless fullscreen / F11 video is caught by
+//   EvaluateDesktopWindows's coversEntireMonitor check.
+[[nodiscard]] bool ShouldSuppressForUserNotification(
+    UserNotificationState state,
+    bool foregroundIsRealAppWindow
+) noexcept;
+
 struct DesktopClassification {
     bool hasMaximizedWindow = false;
     bool isSuppressed = false;
     bool hasActiveVelocity = false;
     std::size_t snappedSpanCount = 0;
     std::uint64_t primaryMaximizedWindowId = 0;
+    std::uint64_t fullscreenCoverWindowId = 0;
     std::vector<DippedWindow> dippedWindows;
 };
 

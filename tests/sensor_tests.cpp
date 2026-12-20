@@ -225,6 +225,7 @@ void TestFullscreenSuppressionAndEndToEndSimIntegration() {
         };
         const auto res = tintide::sensors::EvaluateDesktopWindows(windows, geom, vel, 1.0, false);
         SENSOR_EXPECT(res.isSuppressed);
+        SENSOR_EXPECT(res.fullscreenCoverWindowId == 7001);
     }
 
     // 2. External SHQueryUserNotificationState fullscreen flag
@@ -339,6 +340,44 @@ void TestSteadyExitAndImmediateNonDesktopTransitions() {
     SENSOR_EXPECT(locEnter.published.dippedWindows.size() == 1);
 }
 
+void TestQunsSuppressionPolicyAndFalsePositiveRejection() {
+    using tintide::sensors::ShouldSuppressForUserNotification;
+    using tintide::sensors::UserNotificationState;
+
+    // 1. QUNS_BUSY(2) must NEVER suppress standalone (exact post-game Progman desktop false positive)
+    SENSOR_EXPECT(!ShouldSuppressForUserNotification(UserNotificationState::Busy, false));
+    SENSOR_EXPECT(!ShouldSuppressForUserNotification(UserNotificationState::Busy, true));
+
+    // 2. QUNS_RUNNING_D3D_FULL_SCREEN(3) suppresses ONLY when foreground is a real app window
+    SENSOR_EXPECT(!ShouldSuppressForUserNotification(UserNotificationState::RunningD3DFullScreen, false));
+    SENSOR_EXPECT(ShouldSuppressForUserNotification(UserNotificationState::RunningD3DFullScreen, true));
+
+    // 3. QUNS_NOT_PRESENT(1) (lock screen / screensaver) always suppresses
+    SENSOR_EXPECT(ShouldSuppressForUserNotification(UserNotificationState::NotPresent, false));
+    SENSOR_EXPECT(ShouldSuppressForUserNotification(UserNotificationState::NotPresent, true));
+
+    // 4. Normal desktop / quiet / UWP / presentation states do not suppress standalone
+    SENSOR_EXPECT(!ShouldSuppressForUserNotification(UserNotificationState::AcceptsNotifications, true));
+    SENSOR_EXPECT(!ShouldSuppressForUserNotification(UserNotificationState::AcceptsNotifications, false));
+    SENSOR_EXPECT(!ShouldSuppressForUserNotification(UserNotificationState::PresentationMode, true));
+    SENSOR_EXPECT(!ShouldSuppressForUserNotification(UserNotificationState::QuietTime, true));
+    SENSOR_EXPECT(!ShouldSuppressForUserNotification(UserNotificationState::App, true));
+    SENSOR_EXPECT(!ShouldSuppressForUserNotification(UserNotificationState::Unknown, true));
+
+    // 5. End-to-end: post-game desktop with QUNS_BUSY(2) and only Progman shell marker -> pure Desktop (not suppressed!)
+    const auto geom = Make125DpiGeometry();
+    tintide::sensors::WindowVelocityTracker vel;
+    std::vector<tintide::sensors::ObservedWindow> desktopOnly = {
+        {9000, {0, 0, 1920, 1080}, false, true, false, true}
+    };
+    const bool qunsSuppress = ShouldSuppressForUserNotification(UserNotificationState::Busy, false);
+    const auto res = tintide::sensors::EvaluateDesktopWindows(desktopOnly, geom, vel, 10.0, qunsSuppress);
+    SENSOR_EXPECT(!res.isSuppressed);
+    SENSOR_EXPECT(!res.hasMaximizedWindow);
+    SENSOR_EXPECT(res.fullscreenCoverWindowId == 0);
+    SENSOR_EXPECT(res.dippedWindows.empty());
+}
+
 } // namespace
 
 int main() {
@@ -350,9 +389,10 @@ int main() {
     TestFullscreenSuppressionAndEndToEndSimIntegration();
     TestPostMaximizeTransientGlitchAbsorption();
     TestSteadyExitAndImmediateNonDesktopTransitions();
+    TestQunsSuppressionPolicyAndFalsePositiveRejection();
 
     if (gFailures == 0) {
-        std::cout << "[PASS] All sensor_tests passed (8 suites).\n";
+        std::cout << "[PASS] All sensor_tests passed (9 suites).\n";
         return 0;
     }
     std::cerr << "[FAIL] sensor_tests failed with " << gFailures << " failure(s).\n";
