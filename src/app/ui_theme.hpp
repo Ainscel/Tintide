@@ -17,32 +17,35 @@
 
 namespace tintide::ui {
 
+// Clean Pure-White + Restrained Bright-Blue palette shared by SettingsWindow & TrayPopupMenu.
 struct UiThemePalette {
-    D2D1_COLOR_F windowBg{};
-    D2D1_COLOR_F cardBg{};
-    D2D1_COLOR_F cardHeaderHover{};
-    D2D1_COLOR_F border{};
-    D2D1_COLOR_F divider{};
-    D2D1_COLOR_F itemHover{};
-    D2D1_COLOR_F itemPressed{};
-    D2D1_COLOR_F textPrimary{};
-    D2D1_COLOR_F textSecondary{};
-    D2D1_COLOR_F textMuted{};
-    D2D1_COLOR_F accent{};
-    D2D1_COLOR_F accentHover{};
-    D2D1_COLOR_F accentText{};
-    D2D1_COLOR_F trackBg{};
-    D2D1_COLOR_F switchOffBg{};
-    D2D1_COLOR_F switchThumb{};
-    D2D1_COLOR_F segBg{};
-    D2D1_COLOR_F segActiveBg{};
-    D2D1_COLOR_F resetActive{};
-    D2D1_COLOR_F resetMuted{};
-    D2D1_COLOR_F dangerHoverBg{};
-    D2D1_COLOR_F dangerText{};
-    D2D1_COLOR_F scrollbarThumb{};
-    COLORREF dwmCaptionColor = RGB(28, 32, 39);
-    COLORREF dwmBorderColor = RGB(52, 58, 68);
+    D2D1_COLOR_F windowBg{};        // Airy crisp white canvas
+    D2D1_COLOR_F headerBg{};        // Pure white header/footer surface
+    D2D1_COLOR_F cardBg{};          // Pure white card surface
+    D2D1_COLOR_F cardHeaderHover{}; // Whisper-light bright blue hover tint
+    D2D1_COLOR_F border{};          // Crisp restrained bright-blue fine outline
+    D2D1_COLOR_F divider{};         // Fine bright-blue hairline divider
+    D2D1_COLOR_F itemHover{};       // Soft bright-blue hover wash
+    D2D1_COLOR_F itemPressed{};     // Slightly deeper bright-blue press wash
+    D2D1_COLOR_F textPrimary{};     // Deep ink text
+    D2D1_COLOR_F textSecondary{};   // Cool slate secondary text
+    D2D1_COLOR_F textMuted{};       // Muted cool gray-blue hint text
+    D2D1_COLOR_F accent{};          // Crisp bright blue primary accent
+    D2D1_COLOR_F accentHover{};     // Deeper bright blue hover accent
+    D2D1_COLOR_F accentSoftBg{};    // Soft bright-blue chip/pill fill
+    D2D1_COLOR_F accentText{};      // Pure white text on bright-blue fill
+    D2D1_COLOR_F trackBg{};         // Subtle bright-blue tinted slider track
+    D2D1_COLOR_F switchOffBg{};     // Pure white / pale blue switch off track
+    D2D1_COLOR_F switchThumb{};     // Pure white thumb
+    D2D1_COLOR_F segBg{};           // Pure white segmented container
+    D2D1_COLOR_F segActiveBg{};     // Bright-blue active segment fill
+    D2D1_COLOR_F resetActive{};     // Bright-blue active reset icon
+    D2D1_COLOR_F resetMuted{};      // Very faint blue-gray disabled reset icon
+    D2D1_COLOR_F dangerHoverBg{};   // Soft coral hover wash for Exit
+    D2D1_COLOR_F dangerText{};      // Clean red text for Exit hover
+    D2D1_COLOR_F scrollbarThumb{};  // Restrained translucent bright-blue scrollbar
+    COLORREF dwmCaptionColor = RGB(255, 255, 255);
+    COLORREF dwmBorderColor = RGB(78, 174, 255);
 };
 
 inline D2D1_COLOR_F Rgba(std::uint8_t r, std::uint8_t g, std::uint8_t b, float a = 1.0f) noexcept {
@@ -54,63 +57,35 @@ inline D2D1_COLOR_F Rgba(std::uint8_t r, std::uint8_t g, std::uint8_t b, float a
     );
 }
 
-inline UiThemePalette GetThemePalette(bool lightTheme) noexcept {
-    if (!lightTheme) {
-        UiThemePalette p{};
-        p.windowBg        = Rgba(24, 27, 33);
-        p.cardBg          = Rgba(33, 37, 45);
-        p.cardHeaderHover = Rgba(41, 46, 56);
-        p.border          = Rgba(255, 255, 255, 0.085f);
-        p.divider         = Rgba(255, 255, 255, 0.075f);
-        p.itemHover       = Rgba(255, 255, 255, 0.075f);
-        p.itemPressed     = Rgba(255, 255, 255, 0.12f);
-        p.textPrimary     = Rgba(242, 245, 249);
-        p.textSecondary   = Rgba(168, 177, 192);
-        p.textMuted       = Rgba(118, 127, 142);
-        p.accent          = Rgba(88, 166, 238);
-        p.accentHover     = Rgba(108, 179, 244);
-        p.accentText      = Rgba(14, 20, 28);
-        p.trackBg         = Rgba(255, 255, 255, 0.14f);
-        p.switchOffBg     = Rgba(255, 255, 255, 0.14f);
-        p.switchThumb     = Rgba(246, 248, 252);
-        p.segBg           = Rgba(22, 25, 31);
-        p.segActiveBg     = Rgba(62, 128, 192, 0.92f);
-        p.resetActive     = Rgba(122, 186, 244);
-        p.resetMuted      = Rgba(255, 255, 255, 0.16f);
-        p.dangerHoverBg   = Rgba(226, 86, 86, 0.18f);
-        p.dangerText      = Rgba(246, 132, 132);
-        p.scrollbarThumb  = Rgba(255, 255, 255, 0.22f);
-        p.dwmCaptionColor = RGB(24, 27, 33);
-        p.dwmBorderColor  = RGB(54, 60, 72);
-        return p;
-    }
-
+inline UiThemePalette GetThemePalette(bool /*lightTheme*/) noexcept {
     UiThemePalette p{};
-    p.windowBg        = Rgba(243, 245, 248);
+    p.windowBg        = Rgba(249, 252, 255);
+    p.headerBg        = Rgba(255, 255, 255);
     p.cardBg          = Rgba(255, 255, 255);
-    p.cardHeaderHover = Rgba(246, 248, 251);
-    p.border          = Rgba(15, 23, 42, 0.09f);
-    p.divider         = Rgba(15, 23, 42, 0.08f);
-    p.itemHover       = Rgba(15, 23, 42, 0.055f);
-    p.itemPressed     = Rgba(15, 23, 42, 0.10f);
-    p.textPrimary     = Rgba(24, 30, 40);
-    p.textSecondary   = Rgba(92, 102, 118);
-    p.textMuted       = Rgba(142, 152, 168);
-    p.accent          = Rgba(32, 116, 204);
-    p.accentHover     = Rgba(24, 100, 182);
+    p.cardHeaderHover = Rgba(30, 152, 255, 0.055f);
+    p.border          = Rgba(42, 158, 255, 0.34f);
+    p.divider         = Rgba(42, 158, 255, 0.18f);
+    p.itemHover       = Rgba(30, 152, 255, 0.085f);
+    p.itemPressed     = Rgba(30, 152, 255, 0.145f);
+    p.textPrimary     = Rgba(20, 30, 44);
+    p.textSecondary   = Rgba(92, 108, 128);
+    p.textMuted       = Rgba(136, 152, 172);
+    p.accent          = Rgba(24, 144, 255);
+    p.accentHover     = Rgba(12, 126, 238);
+    p.accentSoftBg    = Rgba(24, 144, 255, 0.10f);
     p.accentText      = Rgba(255, 255, 255);
-    p.trackBg         = Rgba(15, 23, 42, 0.12f);
-    p.switchOffBg     = Rgba(15, 23, 42, 0.16f);
+    p.trackBg         = Rgba(24, 144, 255, 0.16f);
+    p.switchOffBg     = Rgba(240, 247, 255);
     p.switchThumb     = Rgba(255, 255, 255);
-    p.segBg           = Rgba(236, 240, 245);
-    p.segActiveBg     = Rgba(32, 116, 204);
-    p.resetActive     = Rgba(32, 116, 204);
-    p.resetMuted      = Rgba(15, 23, 42, 0.16f);
-    p.dangerHoverBg   = Rgba(212, 54, 54, 0.11f);
-    p.dangerText      = Rgba(196, 48, 48);
-    p.scrollbarThumb  = Rgba(15, 23, 42, 0.22f);
-    p.dwmCaptionColor = RGB(243, 245, 248);
-    p.dwmBorderColor  = RGB(208, 214, 224);
+    p.segBg           = Rgba(248, 251, 255);
+    p.segActiveBg     = Rgba(24, 144, 255);
+    p.resetActive     = Rgba(24, 144, 255);
+    p.resetMuted      = Rgba(24, 144, 255, 0.20f);
+    p.dangerHoverBg   = Rgba(229, 72, 77, 0.10f);
+    p.dangerText      = Rgba(214, 52, 58);
+    p.scrollbarThumb  = Rgba(24, 144, 255, 0.28f);
+    p.dwmCaptionColor = RGB(255, 255, 255);
+    p.dwmBorderColor  = RGB(88, 178, 255);
     return p;
 }
 
@@ -119,7 +94,7 @@ inline void ApplyWin11WindowChrome(HWND hwnd, bool lightTheme, bool isPopup) noe
         return;
     }
     const UiThemePalette pal = GetThemePalette(lightTheme);
-    const BOOL darkMode = lightTheme ? FALSE : TRUE;
+    const BOOL darkMode = FALSE; // Pure-white theme always uses light titlebar & dark caption glyphs
     constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
     constexpr DWORD kDwmwaWindowCornerPreference = 33;
     constexpr DWORD kDwmwaBorderColor = 34;
@@ -136,6 +111,55 @@ inline void ApplyWin11WindowChrome(HWND hwnd, bool lightTheme, bool isPopup) noe
         const COLORREF captionColor = pal.dwmCaptionColor;
         ::DwmSetWindowAttribute(hwnd, kDwmwaCaptionColor, &captionColor, sizeof(captionColor));
     }
+}
+
+// Minimalist Tintide flowing wave brand mark (3 fine curved lines in bright blue).
+inline void DrawBrandWaveMark(
+    ID2D1RenderTarget* rt,
+    ID2D1Factory* factory,
+    ID2D1SolidColorBrush* brush,
+    float left,
+    float top,
+    float size
+) {
+    if (rt == nullptr || factory == nullptr || brush == nullptr) {
+        return;
+    }
+
+    const D2D1_RECT_F badge = D2D1::RectF(left, top, left + size, top + size);
+    brush->SetColor(Rgba(24, 144, 255, 0.09f));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(badge, 8.0f, 8.0f), brush);
+    brush->SetColor(Rgba(24, 144, 255, 0.42f));
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(badge, 8.0f, 8.0f), brush, 1.0f);
+
+    auto drawWave = [&](float yFrac, float amp, float alpha, float strokeW) {
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> geo;
+        if (FAILED(factory->CreatePathGeometry(geo.GetAddressOf())) || !geo) {
+            return;
+        }
+        Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+        if (FAILED(geo->Open(sink.GetAddressOf())) || !sink) {
+            return;
+        }
+        const float x0 = left + size * 0.18f;
+        const float x3 = left + size * 0.82f;
+        const float yMid = top + size * yFrac;
+        sink->BeginFigure(D2D1::Point2F(x0, yMid), D2D1_FIGURE_BEGIN_HOLLOW);
+        sink->AddBezier(D2D1::BezierSegment(
+            D2D1::Point2F(left + size * 0.38f, yMid - amp),
+            D2D1::Point2F(left + size * 0.62f, yMid + amp),
+            D2D1::Point2F(x3, yMid)
+        ));
+        sink->EndFigure(D2D1_FIGURE_END_OPEN);
+        sink->Close();
+
+        brush->SetColor(Rgba(24, 144, 255, alpha));
+        rt->DrawGeometry(geo.Get(), brush, strokeW);
+    };
+
+    drawWave(0.36f, size * 0.14f, 0.45f, 1.5f);
+    drawWave(0.52f, size * 0.16f, 0.85f, 1.8f);
+    drawWave(0.68f, size * 0.13f, 0.60f, 1.5f);
 }
 
 // Draws a crisp counter-clockwise reset/undo arrow icon centered at (cx, cy).
@@ -160,7 +184,6 @@ inline void DrawResetIcon(
         return;
     }
 
-    // Arc from ~210 deg clockwise to ~130 deg (leaving a clean top-left gap for the arrowhead).
     constexpr float kDegToRad = 3.14159265f / 180.0f;
     const float startAngle = -140.0f * kDegToRad;
     const float endAngle = 140.0f * kDegToRad;
@@ -180,7 +203,6 @@ inline void DrawResetIcon(
 
     rt->DrawGeometry(geo.Get(), brush, 1.45f);
 
-    // Small crisp arrowhead pointing counter-clockwise at startPt (upper-left).
     const float arrowLen = radius * 0.62f;
     const D2D1_POINT_2F tip = D2D1::Point2F(startPt.x - 0.5f, startPt.y + 0.5f);
     rt->DrawLine(tip, D2D1::Point2F(tip.x + arrowLen, tip.y - 0.3f), brush, 1.45f);
@@ -220,7 +242,6 @@ inline void DrawPauseOrPlayIcon(
         return;
     }
     if (!isPaused) {
-        // Twin vertical pause bars
         const float barW = halfSize * 0.42f;
         const float gap = halfSize * 0.34f;
         rt->FillRoundedRectangle(
@@ -281,7 +302,6 @@ inline void DrawExitIcon(
     if (rt == nullptr || brush == nullptr) {
         return;
     }
-    // Left open door bracket
     const float l = cx - halfSize;
     const float t = cy - halfSize * 0.9f;
     const float b = cy + halfSize * 0.9f;
@@ -290,7 +310,6 @@ inline void DrawExitIcon(
     rt->DrawLine(D2D1::Point2F(l, t), D2D1::Point2F(l, b), brush, 1.4f);
     rt->DrawLine(D2D1::Point2F(l, b), D2D1::Point2F(m, b), brush, 1.4f);
 
-    // Rightward arrow
     const float r = cx + halfSize;
     rt->DrawLine(D2D1::Point2F(cx - halfSize * 0.25f, cy), D2D1::Point2F(r, cy), brush, 1.4f);
     rt->DrawLine(D2D1::Point2F(r - halfSize * 0.55f, cy - halfSize * 0.50f), D2D1::Point2F(r, cy), brush, 1.4f);

@@ -145,8 +145,8 @@ private:
 
     HWND hwnd_ = nullptr;
     UINT dpi_ = 96;
-    float clientWidthDip_ = 540.0f;
-    float clientHeightDip_ = 680.0f;
+    float clientWidthDip_ = 640.0f;
+    float clientHeightDip_ = 740.0f;
     bool lightTheme_ = false;
     bool advancedExpanded_ = false;
 

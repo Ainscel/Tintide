@@ -469,7 +469,7 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
                     result.error = reader.Error();
                     return result;
                 }
-                result.config.tideSlopeWidth = ClampWithWarning(val, 0.30f, 2.50f, "tideSlopeWidth", result.warnings);
+                result.config.tideSlopeWidth = ClampWithWarning(val, 0.30f, 5.00f, "tideSlopeWidth", result.warnings);
             } else if (key == "windowColorPercent") {
                 seenWindowColorPercent = true;
                 float val = 40.0f;

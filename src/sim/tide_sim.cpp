@@ -134,7 +134,7 @@ TideStats TideSim::Step(
     const float clampedDt = std::clamp(SanitizeFinite(dt, 0.0f), 0.0f, kMaxDt);
     const float laziness = std::clamp(SanitizeFinite(config.laziness, 1.0f), 0.4f, 1.6f);
     const float flowSpeed = std::clamp(SanitizeFinite(config.flowSpeed, 0.28f), 0.1f, 1.0f);
-    const float slopeScale = std::clamp(SanitizeFinite(config.tideSlopeWidth, 1.0f), 0.30f, 2.50f);
+    const float slopeScale = std::clamp(SanitizeFinite(config.tideSlopeWidth, 1.0f), 0.30f, 5.00f);
     const float submergedFullDepth = std::clamp(SanitizeFinite(config.submergedFullDepth, 1.0f), 0.50f, 1.50f);
     const float winStartTide = std::clamp(SanitizeFinite(config.windowPigmentStartTide, 0.45f), 0.20f, 0.70f);
     const float winFullTide = std::max(winStartTide + 0.12f, 0.96f);

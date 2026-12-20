@@ -96,9 +96,10 @@ void TrayPopupMenu::Show(
 
     const int widthPx = DipToPx(kMenuWidthDip, dpi_);
     const int heightPx = DipToPx(kMenuHeightDip, dpi_);
-    const int marginPx = DipToPx(8.0f, dpi_);
+    const int marginPx = DipToPx(6.0f, dpi_);
 
-    int x = anchorScreenPt.x - widthPx / 2;
+    // Position popup to the top-right of the mouse cursor (clamped to monitor work area).
+    int x = anchorScreenPt.x + DipToPx(2.0f, dpi_);
     int y = anchorScreenPt.y - heightPx - marginPx;
 
     if (x + widthPx > workArea.right - marginPx) {
@@ -285,9 +286,14 @@ void TrayPopupMenu::Render() {
                 renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(r, 6.0f, 6.0f), brush.Get());
             }
 
-            const D2D1_COLOR_F fg = (isExit && isHovered) ? pal.dangerText : pal.textPrimary;
-            brush->SetColor(fg);
+            const D2D1_COLOR_F iconFg = isExit
+                ? (isHovered ? pal.dangerText : pal.textSecondary)
+                : (isHovered ? pal.accent : pal.accent);
+            const D2D1_COLOR_F textFg = isExit
+                ? (isHovered ? pal.dangerText : pal.textPrimary)
+                : (isHovered ? pal.accent : pal.textPrimary);
 
+            brush->SetColor(iconFg);
             const float iconCx = r.left + 18.0f;
             const float iconCy = (r.top + r.bottom) * 0.5f;
             if (i == 0) {
@@ -298,6 +304,7 @@ void TrayPopupMenu::Render() {
                 ui::DrawExitIcon(renderTarget_.Get(), brush.Get(), iconCx, iconCy, 5.6f);
             }
 
+            brush->SetColor(textFg);
             const D2D1_RECT_F textRect = D2D1::RectF(r.left + 34.0f, r.top, r.right - 10.0f, r.bottom);
             renderTarget_->DrawTextW(
                 labels[i],

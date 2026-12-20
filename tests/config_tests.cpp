@@ -80,7 +80,7 @@ void TestRangeClampingAndWarnings() {
     const std::string outOfRangeJson = R"JSON({
         "flowSpeed": 9.5,
         "laziness": 0.05,
-        "tideSlopeWidth": 5.0,
+        "tideSlopeWidth": 8.0,
         "windowColorPercent": 99,
         "streamSharpness": -0.5,
         "colorMode": "rainbow",
@@ -99,7 +99,7 @@ void TestRangeClampingAndWarnings() {
     Check(res.warnings.size() == 13, "RangeClamp: expected exactly 13 warnings for clamped/unknown values.");
     Check(Near(res.config.flowSpeed, 1.00f), "RangeClamp: flowSpeed should clamp to 1.00.");
     Check(Near(res.config.laziness, 0.40f), "RangeClamp: laziness should clamp to 0.40.");
-    Check(Near(res.config.tideSlopeWidth, 2.50f), "RangeClamp: tideSlopeWidth should clamp to 2.50.");
+    Check(Near(res.config.tideSlopeWidth, 5.00f), "RangeClamp: tideSlopeWidth should clamp to 5.00.");
     Check(res.config.windowColorPercent == 75, "RangeClamp: windowColorPercent should clamp to 75.");
     Check(Near(res.config.streamSharpness, 0.00f), "RangeClamp: streamSharpness should clamp to 0.00.");
     Check(res.config.colorMode == "live", "RangeClamp: unknown colorMode should fall back to default 'live'.");
