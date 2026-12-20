@@ -21,6 +21,9 @@ std::string SummarizeConfig(const AppConfig& cfg) {
         << ", trayClamp=" << (cfg.enableTrayClamp ? "on" : "off")
         << ", colorMode=" << cfg.colorMode
         << ", wpAbove=" << (cfg.wallpaperSampleAboveTaskbar ? "on" : "off")
+        << ", winSample=" << cfg.windowSampleMode
+        << ", borderStartPx=" << cfg.windowBorderStartPx
+        << ", debounceLvl=" << cfg.colorDebounceLevel
         << ", preset=" << cfg.colorPreset;
     return oss.str();
 }

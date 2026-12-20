@@ -45,8 +45,6 @@ using Clock = std::chrono::steady_clock;
 
 constexpr auto kDynamicWallpaperInterval = std::chrono::milliseconds(1000);
 constexpr auto kWallpaperModeRedetectInterval = std::chrono::milliseconds(5000);
-constexpr auto kWindowRecheckInterval = std::chrono::milliseconds(350);
-constexpr auto kWindowPendingConfirmInterval = std::chrono::milliseconds(160);
 constexpr DWORD kWgcFrameTimeoutMs = 450;
 
 constexpr float kAboveTaskbarHeightRatio = 0.65f;
@@ -594,6 +592,111 @@ public:
         }
     }
 
+    template <typename RoiBuilderFn>
+    CaptureStatus CaptureWindowRows(
+        HWND targetHwnd,
+        RoiBuilderFn&& buildRoi,
+        int denseBottomRows,
+        std::vector<WindowStripRow>& outRows,
+        std::string& outError
+    ) {
+        outRows.clear();
+        if (!IsReady() || targetHwnd == nullptr || !::IsWindow(targetHwnd)) {
+            outError = "WGC not ready or invalid HWND";
+            return CaptureStatus::Failed;
+        }
+
+        try {
+            auto interop = winrt::get_activation_factory<
+                winrt::Windows::Graphics::Capture::GraphicsCaptureItem,
+                IGraphicsCaptureItemInterop>();
+
+            winrt::Windows::Graphics::Capture::GraphicsCaptureItem item{nullptr};
+            const HRESULT hrCreate = interop->CreateForWindow(
+                targetHwnd,
+                winrt::guid_of<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem>(),
+                winrt::put_abi(item)
+            );
+            if (FAILED(hrCreate) || !item) {
+                outError = "CreateForWindow(" + FormatHwnd(targetHwnd) + ") failed: " + Logger::FormatHResult(hrCreate);
+                return CaptureStatus::Failed;
+            }
+
+            const auto itemSize = item.Size();
+            if (itemSize.Width <= 4 || itemSize.Height <= 4) {
+                outError = "Capture item size too small (" + std::to_string(itemSize.Width) + "x" +
+                           std::to_string(itemSize.Height) + ")";
+                return CaptureStatus::Failed;
+            }
+
+            auto framePool = winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
+                winrtDevice_,
+                winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                1,
+                itemSize
+            );
+            auto session = framePool.CreateCaptureSession(item);
+
+            if (borderApiPresent_) {
+                try {
+                    session.IsBorderRequired(false);
+                } catch (const winrt::hresult_error& ex) {
+                    if (!loggedBorderWarn_) {
+                        loggedBorderWarn_ = true;
+                        LogWarn(
+                            "ColorSampler",
+                            "IsBorderRequired(false) failed: " + Logger::FormatHResult(ex.code())
+                        );
+                    }
+                }
+            }
+            if (cursorApiPresent_) {
+                try {
+                    session.IsCursorCaptureEnabled(false);
+                } catch (...) {
+                }
+            }
+
+            ::ResetEvent(frameEvent_.Get());
+            std::atomic<bool> gotFrame{false};
+            winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame capturedFrame{nullptr};
+
+            auto token = framePool.FrameArrived(
+                [&](const winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool& sender,
+                    const winrt::Windows::Foundation::IInspectable&) {
+                    if (auto frame = sender.TryGetNextFrame()) {
+                        if (!gotFrame.exchange(true)) {
+                            capturedFrame = std::move(frame);
+                            ::SetEvent(frameEvent_.Get());
+                        } else {
+                            frame.Close();
+                        }
+                    }
+                }
+            );
+
+            session.StartCapture();
+            const DWORD waitRes = ::WaitForSingleObject(frameEvent_.Get(), kWgcFrameTimeoutMs);
+            framePool.FrameArrived(token);
+            session.Close();
+
+            if (waitRes != WAIT_OBJECT_0 || !capturedFrame) {
+                framePool.Close();
+                outError = "WGC frame timeout (" + std::to_string(kWgcFrameTimeoutMs) + "ms) for " + FormatHwnd(targetHwnd);
+                return CaptureStatus::Failed;
+            }
+
+            const CaptureStatus readStatus = ReadRoiRows(capturedFrame, buildRoi, denseBottomRows, outRows, outError);
+            capturedFrame.Close();
+            framePool.Close();
+            return readStatus;
+        } catch (const winrt::hresult_error& ex) {
+            outError = "WinRT WGC exception " + Logger::FormatHResult(ex.code()) +
+                       " (" + Logger::WideToUtf8(ex.message().c_str()) + ")";
+            return CaptureStatus::Failed;
+        }
+    }
+
 private:
     template <typename RoiBuilderFn>
     CaptureStatus ReadRoiSamples(
@@ -693,6 +796,114 @@ private:
         return CaptureStatus::Ok;
     }
 
+    template <typename RoiBuilderFn>
+    CaptureStatus ReadRoiRows(
+        const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame,
+        RoiBuilderFn&& buildRoi,
+        int denseBottomRows,
+        std::vector<WindowStripRow>& outRows,
+        std::string& outError
+    ) {
+        auto surface = frame.Surface();
+        auto access = surface.as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+        ComPtr<ID3D11Texture2D> srcTex;
+        const HRESULT hrTex = access->GetInterface(IID_PPV_ARGS(&srcTex));
+        if (FAILED(hrTex) || !srcTex) {
+            outError = "IDirect3DDxgiInterfaceAccess::GetInterface failed: " + Logger::FormatHResult(hrTex);
+            return CaptureStatus::Failed;
+        }
+
+        D3D11_TEXTURE2D_DESC srcDesc{};
+        srcTex->GetDesc(&srcDesc);
+        const auto contentSize = frame.ContentSize();
+        const UINT frameW = std::min<UINT>(srcDesc.Width, static_cast<UINT>(std::max<int>(1, contentSize.Width)));
+        const UINT frameH = std::min<UINT>(srcDesc.Height, static_cast<UINT>(std::max<int>(1, contentSize.Height)));
+        if (frameW <= 2 || frameH <= 2) {
+            outError = "Frame content size too small.";
+            return CaptureStatus::Failed;
+        }
+
+        RoiRectPx roi = buildRoi(frameW, frameH);
+        roi.left = std::min(roi.left, frameW - 1u);
+        roi.right = std::clamp(roi.right, roi.left + 1u, frameW);
+        roi.top = std::min(roi.top, frameH - 1u);
+        roi.bottom = std::clamp(roi.bottom, roi.top + 1u, frameH);
+
+        const UINT roiW = roi.right - roi.left;
+        const UINT roiH = roi.bottom - roi.top;
+
+        if (!EnsureStagingTexture(roiW, roiH, srcDesc.Format)) {
+            outError = "EnsureStagingTexture failed.";
+            return CaptureStatus::Failed;
+        }
+
+        D3D11_BOX box{};
+        box.left = roi.left;
+        box.top = roi.top;
+        box.front = 0;
+        box.right = roi.right;
+        box.bottom = roi.bottom;
+        box.back = 1;
+        d3dContext_->CopySubresourceRegion(stagingTex_.Get(), 0, 0, 0, 0, srcTex.Get(), 0, &box);
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        const HRESULT hrMap = d3dContext_->Map(stagingTex_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+        if (FAILED(hrMap)) {
+            outError = "ID3D11DeviceContext::Map failed: " + Logger::FormatHResult(hrMap);
+            return CaptureStatus::Failed;
+        }
+
+        const UINT stepX = std::max<UINT>(1u, roiW / 48u);
+        outRows.reserve(roiH);
+
+        std::uint64_t totalSamples = 0;
+        std::uint64_t zeroAlphaAndZeroRgb = 0;
+        const auto* basePtr = static_cast<const std::uint8_t*>(mapped.pData);
+
+        // Iterate bottom-up so distFromBottomPx = 0 is the physical bottommost window row.
+        for (UINT dist = 0; dist < roiH; ++dist) {
+            if (static_cast<int>(dist) > denseBottomRows && (dist % 2u) != 0u) {
+                continue;
+            }
+            const UINT y = (roiH - 1u) - dist;
+            const auto* rowPtr = basePtr + static_cast<std::size_t>(y) * mapped.RowPitch;
+
+            WindowStripRow rowOut{};
+            rowOut.distFromBottomPx = static_cast<int>(dist);
+            rowOut.pixels.reserve(52);
+
+            for (UINT x = 0; x < roiW; x += stepX) {
+                const std::uint8_t b = rowPtr[static_cast<std::size_t>(x) * 4u + 0u];
+                const std::uint8_t g = rowPtr[static_cast<std::size_t>(x) * 4u + 1u];
+                const std::uint8_t r = rowPtr[static_cast<std::size_t>(x) * 4u + 2u];
+                const std::uint8_t a = rowPtr[static_cast<std::size_t>(x) * 4u + 3u];
+                ++totalSamples;
+                if (a == 0u && r == 0u && g == 0u && b == 0u) {
+                    ++zeroAlphaAndZeroRgb;
+                    continue;
+                }
+                rowOut.pixels.push_back(SamplePixel{
+                    static_cast<float>(r) / 255.0f,
+                    static_cast<float>(g) / 255.0f,
+                    static_cast<float>(b) / 255.0f,
+                    1.0f
+                });
+            }
+
+            if (!rowOut.pixels.empty()) {
+                outRows.push_back(std::move(rowOut));
+            }
+        }
+
+        d3dContext_->Unmap(stagingTex_.Get(), 0);
+
+        if (totalSamples == 0 || outRows.empty() || zeroAlphaAndZeroRgb == totalSamples) {
+            outError = "Captured window rows were completely transparent/blank (DRM or empty surface).";
+            return CaptureStatus::BlankOrDrm;
+        }
+        return CaptureStatus::Ok;
+    }
+
     bool EnsureStagingTexture(UINT width, UINT height, DXGI_FORMAT format) {
         if (stagingTex_ && stagingW_ >= width && stagingH_ >= height && stagingFmt_ == format) {
             return true;
@@ -757,6 +968,28 @@ RoiRectPx BuildWallpaperRoi(
     roi.bottom = static_cast<UINT>(std::clamp(static_cast<int>(std::ceil(static_cast<float>(tbBotRel) * scaleY)), static_cast<int>(roi.top) + 1, static_cast<int>(frameH)));
     roi.taskbarSplitY = static_cast<UINT>(std::clamp(static_cast<int>(std::floor(static_cast<float>(tbTopRel) * scaleY)), static_cast<int>(roi.top), static_cast<int>(roi.bottom)));
     roi.useSplitWeighting = sampleAboveTaskbar;
+    return roi;
+}
+
+RoiRectPx BuildWindowAdaptiveStripRoi(
+    UINT frameW,
+    UINT frameH,
+    const TaskbarGeometry& geom
+) noexcept {
+    RoiRectPx roi{};
+    const UINT edgeSkipX = std::min<UINT>(12u, frameW / 12u);
+    // Capture all the way down to physical row 0 (frameH - 1) so borderStartPx (0 or 1)
+    // and upward adaptive border detection (up to ~10px logical) have pixel-accurate bottom rows,
+    // plus ~34px logical of content rows above any detected border.
+    const UINT stripH = static_cast<UINT>(std::clamp(
+        static_cast<int>(std::lround(44.0f * std::max(1.0f, geom.dpiScale))),
+        36,
+        68
+    ));
+    roi.left = edgeSkipX;
+    roi.right = (frameW > edgeSkipX * 2u) ? (frameW - edgeSkipX) : frameW;
+    roi.top = (frameH > stripH) ? (frameH - stripH) : 0u;
+    roi.bottom = frameH;
     return roi;
 }
 
@@ -875,6 +1108,10 @@ void ColorSampler::UpdateRequest(
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const bool aboveChanged = (request_.sampleAboveTaskbar != request.sampleAboveTaskbar);
+        const bool winSamplingChanged =
+            (request_.windowSampleMode != request.windowSampleMode) ||
+            (request_.windowBorderStartPx != request.windowBorderStartPx) ||
+            (request_.colorDebounceLevel != request.colorDebounceLevel);
         const bool targetChanged = (request_.primaryWindow.id != request.primaryWindow.id) ||
                                    (request_.primaryWindow.isDippedSmallWindow != request.primaryWindow.isDippedSmallWindow);
         const bool dipMoved = request.primaryWindow.isDippedSmallWindow &&
@@ -884,9 +1121,9 @@ void ColorSampler::UpdateRequest(
                                  (request_.isSleeping && !request.isSleeping);
 
         request_ = request;
-        if (forceImmediateWindow || targetChanged || dipMoved || wokeFromOff) {
+        if (forceImmediateWindow || targetChanged || dipMoved || winSamplingChanged || wokeFromOff) {
             forceImmediateWindow_ = true;
-            if (dipMoved || targetChanged) {
+            if (dipMoved || targetChanged || winSamplingChanged) {
                 agileWindowCommit_ = true;
             }
         }
@@ -963,6 +1200,8 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
 
     std::vector<SamplePixel> pixelScratch;
     pixelScratch.reserve(1280);
+    std::vector<WindowStripRow> rowScratch;
+    rowScratch.reserve(68);
 
     while (!stopToken.stop_requested()) {
         ColorSamplerRequest req{};
@@ -1095,22 +1334,68 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
         }
 
         // 3. Active window sampling (only when a maximized/snapped/dipped target window is present)
+        debouncer.SetLevel(req.colorDebounceLevel);
+        const DebounceProfile debounceProfile = debouncer.Profile();
+
         if (req.primaryWindow.id != 0 && wgcReady) {
             if (immediateWin || now >= nextWindowSampleAt) {
                 const HWND targetHwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(req.primaryWindow.id));
                 std::string err;
-                const auto status = wgc.CaptureRegion(
-                    targetHwnd,
-                    [&req](UINT fw, UINT fh) {
-                        return BuildWindowRoi(fw, fh, req.primaryWindow, req.taskbarGeom);
-                    },
-                    pixelScratch,
-                    err
-                );
-
+                CaptureStatus status = CaptureStatus::Failed;
                 WindowPalette candidate{};
+                std::string modeTag;
+
+                if (req.primaryWindow.isDippedSmallWindow) {
+                    status = wgc.CaptureRegion(
+                        targetHwnd,
+                        [&req](UINT fw, UINT fh) {
+                            return BuildWindowRoi(fw, fh, req.primaryWindow, req.taskbarGeom);
+                        },
+                        pixelScratch,
+                        err
+                    );
+                    if (status == CaptureStatus::Ok) {
+                        candidate = ExtractWindowPalette(pixelScratch, currentWallpaper);
+                        modeTag = " [dipped-slice]";
+                    }
+                } else {
+                    const int maxBorderScanPx = std::clamp(
+                        static_cast<int>(std::lround(10.0f * std::max(1.0f, req.taskbarGeom.dpiScale))),
+                        10,
+                        20
+                    );
+                    const int denseRows = req.windowBorderStartPx + maxBorderScanPx + 2;
+                    status = wgc.CaptureWindowRows(
+                        targetHwnd,
+                        [&req](UINT fw, UINT fh) {
+                            return BuildWindowAdaptiveStripRoi(fw, fh, req.taskbarGeom);
+                        },
+                        denseRows,
+                        rowScratch,
+                        err
+                    );
+                    if (status == CaptureStatus::Ok) {
+                        const auto adaptive = ExtractWindowPaletteAdaptive(
+                            rowScratch,
+                            currentWallpaper,
+                            req.windowSampleMode,
+                            req.windowBorderStartPx,
+                            maxBorderScanPx
+                        );
+                        candidate = adaptive.palette;
+                        const char* modeName = (req.windowSampleMode == WindowSampleMode::EdgeOnly) ? "edge" : "hybrid";
+                        if (adaptive.detectedDistinctBorder) {
+                            modeTag = " [adaptive:" + std::string(modeName) +
+                                      " start=" + std::to_string(req.windowBorderStartPx) +
+                                      "px border=" + std::to_string(adaptive.detectedBorderHeightPx) + "px]";
+                        } else {
+                            modeTag = " [adaptive:" + std::string(modeName) +
+                                      " start=" + std::to_string(req.windowBorderStartPx) + "px uniform]";
+                        }
+                    }
+                }
+
                 if (status == CaptureStatus::Ok) {
-                    candidate = ExtractWindowPalette(pixelScratch, currentWallpaper);
                     lastFailedWindowId = 0;
                 } else {
                     if (lastFailedWindowId != req.primaryWindow.id) {
@@ -1122,6 +1407,7 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                         );
                     }
                     candidate = MakeWallpaperFallbackWindowPalette(currentWallpaper);
+                    modeTag = " [fallback]";
                 }
 
                 const DebounceOutcome outcome = debouncer.Observe(
@@ -1135,18 +1421,18 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                     windowChanged = true;
                     LogInfo(
                         "ColorSampler",
-                        "Committed live window palette for " + FormatHwnd(targetHwnd) +
-                            (req.primaryWindow.isDippedSmallWindow ? " [dipped-slice]" : " [bottom-strip]") +
+                        "Committed live window palette for " + FormatHwnd(targetHwnd) + modeTag +
                             ": win=" + FormatRgb(currentWindow.winRgb) +
                             " mid=" + FormatRgb(currentWindow.midRgb) +
-                            " (dE=" + std::to_string(outcome.deltaE).substr(0, 5) + ")"
+                            " (dE=" + std::to_string(outcome.deltaE).substr(0, 5) +
+                            " lvl=" + std::to_string(req.colorDebounceLevel) + ")"
                     );
                 }
 
-                // When a same-HWND change is pending confirmation, re-verify quickly (~160ms)
-                // instead of waiting another full steady-state poll interval.
-                nextWindowSampleAt = Clock::now() +
-                    (debouncer.HasPending() ? kWindowPendingConfirmInterval : kWindowRecheckInterval);
+                const int intervalMs = debouncer.HasPending()
+                    ? debounceProfile.pendingConfirmIntervalMs
+                    : debounceProfile.recheckIntervalMs;
+                nextWindowSampleAt = Clock::now() + std::chrono::milliseconds(intervalMs);
             }
         } else {
             lastFailedWindowId = 0;

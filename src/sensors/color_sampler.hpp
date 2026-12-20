@@ -18,6 +18,9 @@ struct ColorSamplerRequest {
     bool liveEnabled = true;
     bool isSleeping = false;
     bool sampleAboveTaskbar = true;
+    WindowSampleMode windowSampleMode = WindowSampleMode::Hybrid;
+    int windowBorderStartPx = 1;
+    int colorDebounceLevel = 4;
     TaskbarGeometry taskbarGeom{};
     PigmentTargetWindow primaryWindow{};
 };

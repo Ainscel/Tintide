@@ -235,6 +235,11 @@ void SyncColorSamplerRequest(HostContext& ctx, bool forceImmediateWindow = false
     req.liveEnabled = (cfg.colorMode == "live");
     req.isSleeping = ctx.suppression.IsDisplayFrozen() || ctx.suppression.IsUserPaused();
     req.sampleAboveTaskbar = cfg.wallpaperSampleAboveTaskbar;
+    req.windowSampleMode = (cfg.windowSampleMode == "edge")
+        ? tintide::sensors::WindowSampleMode::EdgeOnly
+        : tintide::sensors::WindowSampleMode::Hybrid;
+    req.windowBorderStartPx = cfg.windowBorderStartPx;
+    req.colorDebounceLevel = cfg.colorDebounceLevel;
     req.taskbarGeom = tintide::TaskbarTracker::ToGeometry(ctx.taskbarTracker.CurrentMetrics());
     req.primaryWindow = ctx.latestClassification.primaryPigmentTarget;
     ctx.colorSampler.UpdateRequest(req, forceImmediateWindow, forceImmediateWallpaper);

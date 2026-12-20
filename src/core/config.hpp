@@ -10,9 +10,12 @@ struct AppConfig {
     bool enableShoreline = true;            // 0~5px flowing micro-river at bottom edge
     bool enableBowWave = true;              // Subtle bow-wave piling when submerged window moves horizontally
     bool enableTrayClamp = true;            // Uniform luminance clamp/floor on right tray area
-    std::string colorMode = "live";         // "live" | "preset"
-    bool wallpaperSampleAboveTaskbar = true; // true = taskbar + 0.65xH above; false = taskbar area only
-    std::string colorPreset = "white";      // "white" | "warm" | "dark" | "mint" (fallback / preset mode)
+    std::string colorMode = "live";           // "live" | "preset"
+    bool wallpaperSampleAboveTaskbar = true;  // true = taskbar + 0.65xH above; false = taskbar area only
+    std::string windowSampleMode = "hybrid";  // "hybrid" (border + content) | "edge" (border adjacent only)
+    int windowBorderStartPx = 1;              // 0 | 1 (starting row offset from window bottom for border scan)
+    int colorDebounceLevel = 4;               // [0, 10] (0 = zero debounce, 4 = balanced default, 10 = heavy)
+    std::string colorPreset = "white";        // "white" | "warm" | "dark" | "mint" (fallback / preset mode)
 };
 
 } // namespace tintide

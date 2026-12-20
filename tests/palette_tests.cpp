@@ -190,6 +190,128 @@ void TestDualThresholdOklabDebouncer() {
     Check(debouncer.CommittedWindowId() == 200, "Debouncer: committedWindowId must update to 200.");
 }
 
+void TestAdaptiveBorderDetectionHybridVsEdgeAndStartOffset() {
+    const tintide::WallpaperPalette wp{};
+
+    // Synthetic Edge-like window:
+    // dist=0       : 1px dark gray DWM outline (0.25, 0.25, 0.25)
+    // dist=1..7    : 7px uniform light-gray Edge rounded bottom bezel (0.91, 0.92, 0.93)
+    // dist=8..36   : dark Steam webpage (0.11, 0.16, 0.22) + small 3-pixel light left sidebar (should be ignored by median!)
+    std::vector<tintide::sensors::WindowStripRow> edgeRows;
+    for (int d = 0; d <= 36; ++d) {
+        tintide::sensors::WindowStripRow row{};
+        row.distFromBottomPx = d;
+        if (d == 0) {
+            AppendPixels(row.pixels, 32, 0.25f, 0.25f, 0.25f, 1.0f);
+        } else if (d <= 7) {
+            AppendPixels(row.pixels, 32, 0.91f, 0.92f, 0.93f, 1.0f);
+        } else {
+            AppendPixels(row.pixels, 3, 0.92f, 0.92f, 0.94f, 1.0f);  // narrow left sidebar
+            AppendPixels(row.pixels, 29, 0.11f, 0.16f, 0.22f, 1.0f); // dark Steam page
+        }
+        edgeRows.push_back(std::move(row));
+    }
+
+    // 1. startPx=1 + Hybrid mode: detects 7px white bezel, winRgb=white bezel, midRgb=dark Steam blue!
+    const auto hybridRes = tintide::sensors::ExtractWindowPaletteAdaptive(
+        edgeRows,
+        wp,
+        tintide::sensors::WindowSampleMode::Hybrid,
+        1,
+        12
+    );
+    Check(hybridRes.detectedDistinctBorder, "Adaptive(hybrid,start=1): must detect distinct Edge bottom border.");
+    Check(hybridRes.detectedBorderHeightPx == 7, "Adaptive(hybrid,start=1): expected border height 7px.");
+    Check(hybridRes.contentStartDistPx == 8, "Adaptive(hybrid,start=1): expected contentStartDistPx=8.");
+    Check(tintide::sensors::SrgbToOklab(hybridRes.palette.winRgb).L > 0.85f,
+          "Adaptive(hybrid): winRgb must faithfully match light Edge border for seamless top melt.");
+    Check(tintide::sensors::SrgbToOklab(hybridRes.palette.midRgb).L < 0.35f &&
+          hybridRes.palette.midRgb.b > hybridRes.palette.midRgb.r,
+          "Adaptive(hybrid): midRgb must capture dark blue Steam content after skipping border.");
+
+    // 2. startPx=1 + EdgeOnly mode: both winRgb and midRgb stay light border-family (no dark page bleed)
+    const auto edgeOnlyRes = tintide::sensors::ExtractWindowPaletteAdaptive(
+        edgeRows,
+        wp,
+        tintide::sensors::WindowSampleMode::EdgeOnly,
+        1,
+        12
+    );
+    Check(edgeOnlyRes.detectedDistinctBorder && edgeOnlyRes.detectedBorderHeightPx == 7,
+          "Adaptive(edge,start=1): must detect same 7px border.");
+    Check(tintide::sensors::SrgbToOklab(edgeOnlyRes.palette.winRgb).L > 0.85f &&
+          tintide::sensors::SrgbToOklab(edgeOnlyRes.palette.midRgb).L > 0.72f,
+          "Adaptive(edge): both winRgb and midRgb must stay light border-adjacent tones.");
+
+    // 3. startPx=0: starts at row 0 (dark 1px DWM outline) and immediately sees jump at row 1
+    const auto start0Res = tintide::sensors::ExtractWindowPaletteAdaptive(
+        edgeRows,
+        wp,
+        tintide::sensors::WindowSampleMode::EdgeOnly,
+        0,
+        12
+    );
+    Check(start0Res.detectedDistinctBorder && start0Res.detectedBorderHeightPx == 1,
+          "Adaptive(start=0): row 0 dark outline should be detected as 1px border.");
+    Check(tintide::sensors::SrgbToOklab(start0Res.palette.winRgb).L < 0.45f,
+          "Adaptive(start=0): winRgb must reflect row 0 dark outline.");
+
+    // 4. Uniform borderless dark window: no jump within 12px -> detectedDistinctBorder=false, Hybrid == EdgeOnly
+    std::vector<tintide::sensors::WindowStripRow> uniformRows;
+    for (int d = 0; d <= 36; ++d) {
+        tintide::sensors::WindowStripRow row{};
+        row.distFromBottomPx = d;
+        AppendPixels(row.pixels, 24, 0.12f, 0.14f, 0.18f, 1.0f);
+        uniformRows.push_back(std::move(row));
+    }
+    const auto uHybrid = tintide::sensors::ExtractWindowPaletteAdaptive(
+        uniformRows, wp, tintide::sensors::WindowSampleMode::Hybrid, 1, 12
+    );
+    const auto uEdge = tintide::sensors::ExtractWindowPaletteAdaptive(
+        uniformRows, wp, tintide::sensors::WindowSampleMode::EdgeOnly, 1, 12
+    );
+    Check(!uHybrid.detectedDistinctBorder && !uEdge.detectedDistinctBorder,
+          "Adaptive(uniform): borderless window must report detectedDistinctBorder=false.");
+    Check(tintide::sensors::OklabDistance(uHybrid.palette.winRgb, uEdge.palette.winRgb) < 0.005f &&
+          tintide::sensors::OklabDistance(uHybrid.palette.midRgb, uEdge.palette.midRgb) < 0.005f,
+          "Adaptive(uniform): Hybrid and EdgeOnly must match when no distinct border exists.");
+}
+
+void TestDebounceLevel0To10MonotonicityAndBehavior() {
+    // 1. Profile parameters must be strictly monotonically non-decreasing from level 0 to level 10
+    auto prev = tintide::sensors::ResolveDebounceProfile(0);
+    Check(prev.requiredStableSamples == 1, "Debounce level 0 must commit on 1 sample.");
+    for (int lvl = 1; lvl <= 10; ++lvl) {
+        const auto cur = tintide::sensors::ResolveDebounceProfile(lvl);
+        Check(cur.crossWindowThreshold >= prev.crossWindowThreshold, "crossWindowThreshold must be monotonic.");
+        Check(cur.sameWindowThreshold >= prev.sameWindowThreshold, "sameWindowThreshold must be monotonic.");
+        Check(cur.requiredStableSamples >= prev.requiredStableSamples, "requiredStableSamples must be monotonic.");
+        Check(cur.recheckIntervalMs >= prev.recheckIntervalMs, "recheckIntervalMs must be monotonic.");
+        Check(cur.pendingConfirmIntervalMs >= prev.pendingConfirmIntervalMs, "pendingConfirmIntervalMs must be monotonic.");
+        prev = cur;
+    }
+    Check(prev.requiredStableSamples == 4, "Debounce level 10 must require 4 consecutive stable confirmations.");
+
+    const tintide::WindowPalette whitePal{{0.98f, 0.98f, 0.99f}, {0.82f, 0.88f, 0.95f}};
+    const tintide::WindowPalette darkPal{{0.12f, 0.15f, 0.22f}, {0.26f, 0.34f, 0.50f}};
+
+    // 2. Level 0 (no debounce): same-HWND color change commits immediately on 1st sample
+    tintide::sensors::WindowPaletteDebouncer d0;
+    d0.SetLevel(0);
+    (void)d0.Observe(100, whitePal);
+    const auto r0 = d0.Observe(100, darkPal);
+    Check(r0.shouldCommit && !d0.HasPending(), "Level 0: same-HWND change must commit immediately on 1st sample.");
+
+    // 3. Level 10 (heavy debounce): same-HWND change waits through 3 samples and commits on 4th
+    tintide::sensors::WindowPaletteDebouncer d10;
+    d10.SetLevel(10);
+    (void)d10.Observe(100, whitePal);
+    Check(!d10.Observe(100, darkPal).shouldCommit && d10.HasPending(), "Level 10: sample 1 must remain pending.");
+    Check(!d10.Observe(100, darkPal).shouldCommit && d10.HasPending(), "Level 10: sample 2 must remain pending.");
+    Check(!d10.Observe(100, darkPal).shouldCommit && d10.HasPending(), "Level 10: sample 3 must remain pending.");
+    Check(d10.Observe(100, darkPal).shouldCommit && !d10.HasPending(), "Level 10: sample 4 must commit.");
+}
+
 } // namespace
 
 int main() {
@@ -199,9 +321,11 @@ int main() {
     TestMonochromeDarkAndNeonWallpaperProtection();
     TestWindowHighFidelityAndMidRgbSynthesis();
     TestDualThresholdOklabDebouncer();
+    TestAdaptiveBorderDetectionHybridVsEdgeAndStartOffset();
+    TestDebounceLevel0To10MonotonicityAndBehavior();
 
     if (gFailures == 0) {
-        std::cout << "[PASS] All palette_tests passed (6 suites).\n";
+        std::cout << "[PASS] All palette_tests passed (8 suites).\n";
         return 0;
     }
     std::cerr << "[FAIL] palette_tests failed with " << gFailures << " failure(s).\n";

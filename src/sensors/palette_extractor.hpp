@@ -34,6 +34,23 @@ struct OklabColor {
 // - Accent cluster C3 (>= 10% share) populates peach; otherwise highlight derivation from C2/C1.
 [[nodiscard]] WallpaperPalette ExtractWallpaperPalette(const std::vector<SamplePixel>& pixels);
 
+enum class WindowSampleMode : std::uint8_t {
+    Hybrid = 0,   // winRgb from adjacent bottom border, midRgb from post-border content
+    EdgeOnly = 1  // both winRgb & midRgb from adjacent bottom border
+};
+
+struct WindowStripRow {
+    int distFromBottomPx = 0;         // 0 = bottommost window pixel row, 1 = 1px above bottom, ...
+    std::vector<SamplePixel> pixels;  // horizontal samples along this row
+};
+
+struct AdaptiveWindowExtractionResult {
+    WindowPalette palette{};
+    bool detectedDistinctBorder = false;
+    int detectedBorderHeightPx = 0;
+    int contentStartDistPx = 0;
+};
+
 // Extracts a 2-slot WindowPalette:
 // - winRgb keeps high fidelity to the dominant bottom-strip / dipped-slice color for seamless edge melting.
 // - midRgb uses a significant secondary tone or synthesizes a wallpaper-harmonized bridge tone.
@@ -42,9 +59,39 @@ struct OklabColor {
     const WallpaperPalette& currentWallpaper
 );
 
+// Row-by-row upward adaptive border-height detector for maximized & snapped windows:
+// - Starts at borderStartPx (0 or 1) and scans upward up to maxBorderScanPx (~10px logical).
+// - Rows matching the bottom anchor color form the border band; the first sharp jump (or 2 consecutive
+//   diverging rows) marks contentStartDistPx.
+// - In EdgeOnly mode: extracts strictly from the border band for zero-seam melting.
+// - In Hybrid mode: winRgb comes from the border band, midRgb comes from the pure post-border content band.
+// - When no color jump occurs within maxBorderScanPx (uniform borderless window), behaves identically in both modes.
+[[nodiscard]] AdaptiveWindowExtractionResult ExtractWindowPaletteAdaptive(
+    const std::vector<WindowStripRow>& rowsFromBottom,
+    const WallpaperPalette& currentWallpaper,
+    WindowSampleMode mode,
+    int borderStartPx,
+    int maxBorderScanPx
+);
+
 // Graceful fallback palette when a window cannot be sampled (e.g., elevated UAC window or unreadable frame):
 // derives a calm wallpaper-harmonized neutral transition palette rather than leaking an unrelated old window color.
 [[nodiscard]] WindowPalette MakeWallpaperFallbackWindowPalette(const WallpaperPalette& currentWallpaper) noexcept;
+
+struct DebounceProfile {
+    float crossWindowThreshold = 0.035f;
+    float sameWindowThreshold = 0.055f;
+    float pendingConsistencyEps = 0.050f;
+    int requiredStableSamples = 2;
+    int recheckIntervalMs = 350;
+    int pendingConfirmIntervalMs = 160;
+};
+
+// Maps user-facing debounce level [0..10] -> perceptual thresholds & polling cadence:
+// - 0  : zero debounce (1-sample immediate response, minimal threshold)
+// - 4  : balanced default (~0.25-0.5s same-window response, rejects <150ms flashes)
+// - 10 : heavy debounce (4 consecutive confirmations, high deadzone)
+[[nodiscard]] DebounceProfile ResolveDebounceProfile(int level) noexcept;
 
 struct DebounceOutcome {
     bool shouldCommit = false;
@@ -52,11 +99,11 @@ struct DebounceOutcome {
     float deltaE = 0.0f;
 };
 
-// Dual-threshold OKLab debouncer:
+// Dual-threshold OKLab debouncer parameterized by level [0..10]:
 // - Cross-HWND or explicit agileCommit (e.g., user actively dragging a dipped small window):
-//   commits immediately once perceptual delta >= kCrossWindowThreshold.
-// - Same-HWND steady state: requires perceptual delta >= kSameWindowThreshold AND >= 2 consecutive
-//   consistent samples (confirmed quickly ~160ms later) so brief flashes/scroll blips never flicker.
+//   commits immediately once perceptual delta >= profile.crossWindowThreshold.
+// - Same-HWND steady state: requires perceptual delta >= profile.sameWindowThreshold AND
+//   profile.requiredStableSamples consecutive consistent samples.
 class WindowPaletteDebouncer {
 public:
     static constexpr float kCrossWindowThreshold = 0.035f;
@@ -65,6 +112,7 @@ public:
     static constexpr int kSameWindowRequiredStableSamples = 2;
 
     void Reset() noexcept;
+    void SetLevel(int level) noexcept;
     void ForceCommit(std::uint64_t windowId, const WindowPalette& palette) noexcept;
 
     [[nodiscard]] DebounceOutcome Observe(
@@ -73,12 +121,17 @@ public:
         bool agileCommit = false
     ) noexcept;
 
+    [[nodiscard]] int Level() const noexcept { return level_; }
+    [[nodiscard]] const DebounceProfile& Profile() const noexcept { return profile_; }
     [[nodiscard]] bool HasCommitted() const noexcept { return hasCommitted_; }
     [[nodiscard]] bool HasPending() const noexcept { return hasPending_; }
     [[nodiscard]] std::uint64_t CommittedWindowId() const noexcept { return committedWindowId_; }
     [[nodiscard]] const WindowPalette& CommittedPalette() const noexcept { return committedPalette_; }
 
 private:
+    int level_ = 4;
+    DebounceProfile profile_{};
+
     bool hasCommitted_ = false;
     std::uint64_t committedWindowId_ = 0;
     WindowPalette committedPalette_{};

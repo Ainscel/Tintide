@@ -363,6 +363,25 @@ float ClampWithWarning(
     return value;
 }
 
+int ClampIntWithWarning(
+    float rawValue,
+    int minVal,
+    int maxVal,
+    std::string_view fieldName,
+    std::vector<std::string>& warnings
+) {
+    const int rounded = static_cast<int>(std::lround(rawValue));
+    if (rounded < minVal || rounded > maxVal) {
+        const int clamped = std::clamp(rounded, minVal, maxVal);
+        std::ostringstream oss;
+        oss << "Field '" << fieldName << "' value " << rounded
+            << " out of range [" << minVal << ", " << maxVal << "], clamped to " << clamped << ".";
+        warnings.push_back(oss.str());
+        return clamped;
+    }
+    return rounded;
+}
+
 std::string EscapeJsonString(std::string_view input) {
     std::string out;
     out.reserve(input.size() + 2);
@@ -401,6 +420,9 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
     bool seenEnableTrayClamp = false;
     bool seenColorMode = false;
     bool seenWallpaperSampleAboveTaskbar = false;
+    bool seenWindowSampleMode = false;
+    bool seenWindowBorderStartPx = false;
+    bool seenColorDebounceLevel = false;
     bool seenColorPreset = false;
 
     reader.SkipWhitespace();
@@ -480,6 +502,36 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
                     return result;
                 }
                 result.config.wallpaperSampleAboveTaskbar = val;
+            } else if (key == "windowSampleMode") {
+                seenWindowSampleMode = true;
+                std::string val;
+                if (!reader.ParseString(val)) {
+                    result.error = reader.Error();
+                    return result;
+                }
+                if (val == "hybrid" || val == "edge") {
+                    result.config.windowSampleMode = val;
+                } else {
+                    result.warnings.push_back(
+                        "Unknown windowSampleMode '" + val + "', falling back to '" + result.config.windowSampleMode + "'."
+                    );
+                }
+            } else if (key == "windowBorderStartPx") {
+                seenWindowBorderStartPx = true;
+                float val = 1.0f;
+                if (!reader.ParseNumber(val)) {
+                    result.error = reader.Error();
+                    return result;
+                }
+                result.config.windowBorderStartPx = ClampIntWithWarning(val, 0, 1, "windowBorderStartPx", result.warnings);
+            } else if (key == "colorDebounceLevel") {
+                seenColorDebounceLevel = true;
+                float val = 4.0f;
+                if (!reader.ParseNumber(val)) {
+                    result.error = reader.Error();
+                    return result;
+                }
+                result.config.colorDebounceLevel = ClampIntWithWarning(val, 0, 10, "colorDebounceLevel", result.warnings);
             } else if (key == "colorPreset") {
                 seenColorPreset = true;
                 std::string val;
@@ -532,6 +584,9 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
         seenEnableTrayClamp &&
         seenColorMode &&
         seenWallpaperSampleAboveTaskbar &&
+        seenWindowSampleMode &&
+        seenWindowBorderStartPx &&
+        seenColorDebounceLevel &&
         seenColorPreset
     );
     result.ok = true;
@@ -549,6 +604,9 @@ std::string SerializeConfigJson(const AppConfig& config) {
     oss << "  \"enableTrayClamp\": " << (config.enableTrayClamp ? "true" : "false") << ",\n";
     oss << "  \"colorMode\": " << EscapeJsonString(config.colorMode) << ",\n";
     oss << "  \"wallpaperSampleAboveTaskbar\": " << (config.wallpaperSampleAboveTaskbar ? "true" : "false") << ",\n";
+    oss << "  \"windowSampleMode\": " << EscapeJsonString(config.windowSampleMode) << ",\n";
+    oss << "  \"windowBorderStartPx\": " << config.windowBorderStartPx << ",\n";
+    oss << "  \"colorDebounceLevel\": " << config.colorDebounceLevel << ",\n";
     oss << "  \"colorPreset\": " << EscapeJsonString(config.colorPreset) << "\n";
     oss << "}\n";
     return oss.str();

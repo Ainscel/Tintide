@@ -322,6 +322,51 @@ float PaletteDeltaE(const WindowPalette& a, const WindowPalette& b) noexcept {
     return std::max(dWin, 0.45f * dMid);
 }
 
+// Robust per-row representative OKLab color via component-wise median (immune to narrow sidebars/scrollbars).
+OklabColor ComputeRowMedianOklab(const std::vector<SamplePixel>& rowPixels) {
+    std::vector<float> ls;
+    std::vector<float> as;
+    std::vector<float> bs;
+    ls.reserve(rowPixels.size());
+    as.reserve(rowPixels.size());
+    bs.reserve(rowPixels.size());
+
+    for (const auto& p : rowPixels) {
+        if (p.weight > 0.0f && std::isfinite(p.weight)) {
+            const OklabColor lab = SrgbToOklab(RgbColor{p.r, p.g, p.b});
+            ls.push_back(lab.L);
+            as.push_back(lab.a);
+            bs.push_back(lab.b);
+        }
+    }
+    if (ls.empty()) {
+        return OklabColor{};
+    }
+    const std::size_t mid = ls.size() / 2u;
+    std::nth_element(ls.begin(), ls.begin() + static_cast<std::ptrdiff_t>(mid), ls.end());
+    std::nth_element(as.begin(), as.begin() + static_cast<std::ptrdiff_t>(mid), as.end());
+    std::nth_element(bs.begin(), bs.begin() + static_cast<std::ptrdiff_t>(mid), bs.end());
+    return OklabColor{ls[mid], as[mid], bs[mid]};
+}
+
+OklabColor ExtractDominantOklab(const std::vector<SamplePixel>& pixels, const OklabColor& fallback) {
+    std::vector<LabSample> samples;
+    samples.reserve(pixels.size());
+    for (const auto& p : pixels) {
+        if (p.weight > 0.0f && std::isfinite(p.weight)) {
+            samples.push_back(LabSample{SrgbToOklab(RgbColor{p.r, p.g, p.b}), p.weight});
+        }
+    }
+    if (samples.empty()) {
+        return fallback;
+    }
+    const auto clusters = ClusterLabSamples(samples);
+    if (clusters.empty()) {
+        return fallback;
+    }
+    return clusters[0].center;
+}
+
 } // namespace
 
 OklabColor SrgbToOklab(const RgbColor& srgb) noexcept {
@@ -589,6 +634,159 @@ WindowPalette ExtractWindowPalette(
     };
 }
 
+AdaptiveWindowExtractionResult ExtractWindowPaletteAdaptive(
+    const std::vector<WindowStripRow>& rowsFromBottom,
+    const WallpaperPalette& currentWallpaper,
+    WindowSampleMode mode,
+    int borderStartPx,
+    int maxBorderScanPx
+) {
+    AdaptiveWindowExtractionResult result{};
+    const int safeStartPx = std::clamp(borderStartPx, 0, 4);
+    const int safeMaxScanPx = std::clamp(maxBorderScanPx, 2, 32);
+
+    // Filter rows at or above borderStartPx and sort bottom-up (ascending distFromBottomPx).
+    std::vector<const WindowStripRow*> validRows;
+    validRows.reserve(rowsFromBottom.size());
+    for (const auto& row : rowsFromBottom) {
+        if (row.distFromBottomPx >= safeStartPx && !row.pixels.empty()) {
+            validRows.push_back(&row);
+        }
+    }
+    if (validRows.empty()) {
+        result.palette = MakeWallpaperFallbackWindowPalette(currentWallpaper);
+        return result;
+    }
+
+    std::sort(validRows.begin(), validRows.end(), [](const WindowStripRow* a, const WindowStripRow* b) {
+        return a->distFromBottomPx < b->distFromBottomPx;
+    });
+
+    std::vector<OklabColor> rowMedians;
+    rowMedians.reserve(validRows.size());
+    for (const auto* row : validRows) {
+        rowMedians.push_back(ComputeRowMedianOklab(row->pixels));
+    }
+
+    // Scan upward from the bottom anchor row up to (safeStartPx + safeMaxScanPx) to detect
+    // where a uniform bottom frame/border abruptly transitions into real window content.
+    constexpr float kBorderRowContinuityEps = 0.055f;
+    constexpr float kBorderSharpJumpEps = 0.095f;
+
+    const OklabColor anchorLab = rowMedians.front();
+    const int scanCeilingDist = validRows.front()->distFromBottomPx + safeMaxScanPx;
+
+    std::size_t contentStartIdx = validRows.size();
+    int divergeStreak = 0;
+    std::size_t divergeFirstIdx = 0;
+
+    for (std::size_t i = 1; i < validRows.size(); ++i) {
+        if (validRows[i]->distFromBottomPx > scanCeilingDist) {
+            break;
+        }
+        const float d = LabDist(rowMedians[i], anchorLab);
+        if (d <= kBorderRowContinuityEps) {
+            divergeStreak = 0;
+            continue;
+        }
+        if (d >= kBorderSharpJumpEps) {
+            contentStartIdx = (divergeStreak > 0) ? divergeFirstIdx : i;
+            break;
+        }
+        if (divergeStreak == 0) {
+            divergeFirstIdx = i;
+        }
+        ++divergeStreak;
+        if (divergeStreak >= 2) {
+            contentStartIdx = divergeFirstIdx;
+            break;
+        }
+    }
+
+    const bool hasDistinctBorder = (contentStartIdx > 0 && contentStartIdx < validRows.size());
+    if (!hasDistinctBorder) {
+        // Uniform borderless bottom (or thick status bar >= maxBorderScanPx): extract cleanly across all rows.
+        std::vector<SamplePixel> allPixels;
+        for (const auto* row : validRows) {
+            allPixels.insert(allPixels.end(), row->pixels.begin(), row->pixels.end());
+        }
+        result.palette = ExtractWindowPalette(allPixels, currentWallpaper);
+        result.detectedDistinctBorder = false;
+        result.detectedBorderHeightPx = 0;
+        result.contentStartDistPx = validRows.front()->distFromBottomPx;
+        return result;
+    }
+
+    result.detectedDistinctBorder = true;
+    result.contentStartDistPx = validRows[contentStartIdx]->distFromBottomPx;
+    result.detectedBorderHeightPx = std::max(
+        1,
+        result.contentStartDistPx - validRows.front()->distFromBottomPx
+    );
+
+    std::vector<SamplePixel> borderPixels;
+    for (std::size_t i = 0; i < contentStartIdx; ++i) {
+        borderPixels.insert(borderPixels.end(), validRows[i]->pixels.begin(), validRows[i]->pixels.end());
+    }
+
+    if (mode == WindowSampleMode::EdgeOnly) {
+        result.palette = ExtractWindowPalette(borderPixels, currentWallpaper);
+        return result;
+    }
+
+    // Hybrid mode: winRgb melts seamlessly with the pure adjacent border;
+    // midRgb brings the pure post-border content color into the mid/lower river streams.
+    const std::size_t contentPixelStartIdx =
+        (contentStartIdx + 1 < validRows.size() && (validRows.size() - contentStartIdx) >= 5)
+            ? (contentStartIdx + 1) // skip 1px anti-aliased seam row when plenty of content rows exist
+            : contentStartIdx;
+
+    std::vector<SamplePixel> contentPixels;
+    for (std::size_t i = contentPixelStartIdx; i < validRows.size(); ++i) {
+        contentPixels.insert(contentPixels.end(), validRows[i]->pixels.begin(), validRows[i]->pixels.end());
+    }
+
+    const OklabColor borderWinLab = SoftClampChroma(ExtractDominantOklab(borderPixels, anchorLab), 0.24f);
+    OklabColor contentLab = ExtractDominantOklab(contentPixels, borderWinLab);
+    contentLab = SoftClampChroma(contentLab, 0.19f);
+    contentLab.L = std::clamp(contentLab.L, 0.22f, 0.90f);
+
+    result.palette = WindowPalette{
+        OklabToSrgb(borderWinLab),
+        OklabToSrgb(contentLab)
+    };
+    return result;
+}
+
+DebounceProfile ResolveDebounceProfile(int level) noexcept {
+    static constexpr std::array<DebounceProfile, 11> kProfiles = {{
+        // 0: zero debounce (immediate 1-sample response)
+        {0.010f, 0.012f, 0.045f, 1, 200, 100},
+        // 1: ultra-light deadzone, 1-sample commit
+        {0.018f, 0.028f, 0.048f, 1, 240, 110},
+        // 2: very light 2-sample confirm
+        {0.024f, 0.038f, 0.048f, 2, 270, 120},
+        // 3: light-balanced
+        {0.030f, 0.047f, 0.050f, 2, 310, 140},
+        // 4: default balanced (~0.25-0.5s same-window response)
+        {0.035f, 0.055f, 0.050f, 2, 350, 160},
+        // 5: moderate
+        {0.042f, 0.066f, 0.050f, 2, 400, 195},
+        // 6: calm
+        {0.048f, 0.078f, 0.050f, 2, 450, 230},
+        // 7: steady (3 consecutive confirmations)
+        {0.055f, 0.090f, 0.052f, 3, 500, 265},
+        // 8: strong
+        {0.062f, 0.102f, 0.052f, 3, 550, 300},
+        // 9: very strong (4 consecutive confirmations)
+        {0.068f, 0.114f, 0.055f, 4, 600, 340},
+        // 10: heavy debounce
+        {0.075f, 0.125f, 0.055f, 4, 650, 380}
+    }};
+    const int clamped = std::clamp(level, 0, 10);
+    return kProfiles[static_cast<std::size_t>(clamped)];
+}
+
 WindowPalette MakeWallpaperFallbackWindowPalette(const WallpaperPalette& currentWallpaper) noexcept {
     const OklabColor blueLab = SrgbToOklab(currentWallpaper.blue);
     const OklabColor skyLab = SrgbToOklab(currentWallpaper.skyMist);
@@ -618,6 +816,16 @@ void WindowPaletteDebouncer::Reset() noexcept {
     pendingStableCount_ = 0;
 }
 
+void WindowPaletteDebouncer::SetLevel(int level) noexcept {
+    const int clamped = std::clamp(level, 0, 10);
+    level_ = clamped;
+    profile_ = ResolveDebounceProfile(clamped);
+    if (profile_.requiredStableSamples <= 1) {
+        hasPending_ = false;
+        pendingStableCount_ = 0;
+    }
+}
+
 void WindowPaletteDebouncer::ForceCommit(std::uint64_t windowId, const WindowPalette& palette) noexcept {
     hasCommitted_ = true;
     committedWindowId_ = windowId;
@@ -645,12 +853,12 @@ DebounceOutcome WindowPaletteDebouncer::Observe(
     const float delta = PaletteDeltaE(candidate, committedPalette_);
     out.deltaE = delta;
 
-    // Cross-HWND transition or deliberate dipped-window drag: agile 1-sample commit
+    // Cross-HWND transition or deliberate dipped-window drag (or level 0): agile 1-sample commit
     if (windowId != committedWindowId_ || agileCommit) {
         hasPending_ = false;
         pendingStableCount_ = 0;
         committedWindowId_ = windowId;
-        if (delta >= kCrossWindowThreshold) {
+        if (delta >= profile_.crossWindowThreshold) {
             committedPalette_ = candidate;
             out.shouldCommit = true;
             out.committedPalette = candidate;
@@ -660,17 +868,24 @@ DebounceOutcome WindowPaletteDebouncer::Observe(
         return out;
     }
 
-    // Same-HWND transition: higher perceptual threshold + consecutive stability confirmation
-    if (delta < kSameWindowThreshold) {
+    // Same-HWND transition: parameterized by debounce level [0..10]
+    if (delta < profile_.sameWindowThreshold) {
         hasPending_ = false;
         pendingStableCount_ = 0;
         out.committedPalette = committedPalette_;
         return out;
     }
 
+    if (profile_.requiredStableSamples <= 1) {
+        ForceCommit(windowId, candidate);
+        out.shouldCommit = true;
+        out.committedPalette = candidate;
+        return out;
+    }
+
     if (hasPending_ &&
         pendingWindowId_ == windowId &&
-        PaletteDeltaE(candidate, pendingPalette_) <= kPendingConsistencyEps) {
+        PaletteDeltaE(candidate, pendingPalette_) <= profile_.pendingConsistencyEps) {
         ++pendingStableCount_;
         pendingPalette_ = candidate;
     } else {
@@ -680,7 +895,7 @@ DebounceOutcome WindowPaletteDebouncer::Observe(
         pendingStableCount_ = 1;
     }
 
-    if (pendingStableCount_ >= kSameWindowRequiredStableSamples) {
+    if (pendingStableCount_ >= profile_.requiredStableSamples) {
         ForceCommit(windowId, candidate);
         out.shouldCommit = true;
         out.committedPalette = candidate;
