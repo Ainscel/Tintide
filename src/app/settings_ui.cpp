@@ -1,5 +1,6 @@
 #include "app/settings_ui.hpp"
 
+#include "app/resource.h"
 #include "app/ui_theme.hpp"
 #include "core/logger.hpp"
 
@@ -60,6 +61,25 @@ bool SettingsWindow::EnsureClassRegistered(HINSTANCE hInst) {
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = &SettingsWindow::SettingsWndProc;
     wc.hInstance = hInst;
+    wc.hIcon = static_cast<HICON>(::LoadImageW(
+        hInst,
+        MAKEINTRESOURCEW(IDI_TINTIDE_APP),
+        IMAGE_ICON,
+        ::GetSystemMetrics(SM_CXICON),
+        ::GetSystemMetrics(SM_CYICON),
+        LR_DEFAULTCOLOR | LR_SHARED
+    ));
+    wc.hIconSm = static_cast<HICON>(::LoadImageW(
+        hInst,
+        MAKEINTRESOURCEW(IDI_TINTIDE_APP),
+        IMAGE_ICON,
+        ::GetSystemMetrics(SM_CXSMICON),
+        ::GetSystemMetrics(SM_CYSMICON),
+        LR_DEFAULTCOLOR | LR_SHARED
+    ));
+    if (wc.hIcon == nullptr || wc.hIconSm == nullptr) {
+        LogWarn("SettingsUI", "LoadImageW(IDI_TINTIDE_APP) returned null: " + Logger::FormatWin32Error(::GetLastError()));
+    }
     wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = kSettingsWindowClass;
     if (::RegisterClassExW(&wc) == 0 && ::GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {

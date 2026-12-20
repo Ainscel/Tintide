@@ -138,6 +138,7 @@ add_executable(Tintide WIN32
   src/sensors/wallpaper_probe.cpp
   src/sensors/window_sensor.cpp
   src/app/tintide.manifest
+  src/app/tintide.rc
 )
 target_link_libraries(Tintide PRIVATE
   tintide_sim

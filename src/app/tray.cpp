@@ -1,5 +1,6 @@
 #include "app/tray.hpp"
 
+#include "app/resource.h"
 #include "core/logger.hpp"
 
 #include <shellapi.h>
@@ -44,81 +45,95 @@ struct RgbaF {
     float a = 0.0f;
 };
 
-void BlendOver(RgbaF& dst, float sr, float sg, float sb, float sa) noexcept {
+// Porter-Duff source-over in straight alpha
+RgbaF CompositeOver(const RgbaF& dst, float sr, float sg, float sb, float sa) noexcept {
     const float a = Clamp01(sa);
-    dst.r = dst.r * (1.0f - a) + sr * a;
-    dst.g = dst.g * (1.0f - a) + sg * a;
-    dst.b = dst.b * (1.0f - a) + sb * a;
+    const float outA = a + dst.a * (1.0f - a);
+    if (outA <= 1e-5f) {
+        return RgbaF{};
+    }
+    RgbaF out{};
+    out.r = (sr * a + dst.r * dst.a * (1.0f - a)) / outA;
+    out.g = (sg * a + dst.g * dst.a * (1.0f - a)) / outA;
+    out.b = (sb * a + dst.b * dst.a * (1.0f - a)) / outA;
+    out.a = outA;
+    return out;
 }
 
-RgbaF SampleBrandIconPixel(float u, float v, bool paused) noexcept {
-    // u, v in [-1, 1], with +v pointing downward in bitmap coordinates
-    const float badgeSdf = RoundedBoxSdf(u, v, 0.88f, 0.88f, 0.34f);
-    const float aaWidth = 0.09f;
-    const float badgeAlpha = 1.0f - Smoothstep(-aaWidth, aaWidth, badgeSdf);
+UniqueIcon LoadAppIconForSize(int sizePx) {
+    const int size = std::clamp(sizePx, 16, 64);
+    HINSTANCE hInst = ::GetModuleHandleW(nullptr);
+    HICON raw = static_cast<HICON>(::LoadImageW(
+        hInst,
+        MAKEINTRESOURCEW(IDI_TINTIDE_APP),
+        IMAGE_ICON,
+        size,
+        size,
+        LR_DEFAULTCOLOR
+    ));
+    if (raw == nullptr) {
+        LogError(
+            "Tray",
+            "LoadImageW(IDI_TINTIDE_APP, " + std::to_string(size) + "px) failed: " +
+                Logger::FormatWin32Error(::GetLastError())
+        );
+        return {};
+    }
+    return UniqueIcon(raw);
+}
+
+// Samples a compact circular pause badge in the bottom-right corner of the icon.
+RgbaF SamplePauseBadgePixel(float u, float v) noexcept {
+    // u, v in [-1, 1]; badge centered near bottom-right corner
+    constexpr float kCx = 0.48f;
+    constexpr float kCy = 0.48f;
+    constexpr float kRadius = 0.46f;
+    const float dx = u - kCx;
+    const float dy = v - kCy;
+    const float dist = std::sqrt(dx * dx + dy * dy);
+    const float aa = 0.09f;
+
+    const float badgeAlpha = 1.0f - Smoothstep(kRadius - aa, kRadius + aa, dist);
     if (badgeAlpha <= 0.001f) {
         return RgbaF{};
     }
 
-    const float gradT = Clamp01(0.5f - v * 0.5f); // 0 at bottom, 1 at top
-    RgbaF col{};
-    col.a = badgeAlpha;
+    // Dark slate circular badge with subtle light rim for contrast on both light/dark taskbars
+    RgbaF col{0.19f, 0.25f, 0.34f, badgeAlpha};
+    const float rim = Smoothstep(kRadius - 0.14f, kRadius - 0.05f, dist) *
+                      (1.0f - Smoothstep(kRadius - 0.02f, kRadius + 0.04f, dist));
+    col.r = col.r * (1.0f - rim * 0.45f) + 0.90f * (rim * 0.45f);
+    col.g = col.g * (1.0f - rim * 0.45f) + 0.94f * (rim * 0.45f);
+    col.b = col.b * (1.0f - rim * 0.45f) + 0.98f * (rim * 0.45f);
 
-    if (!paused) {
-        // Deep ocean blue -> vibrant azure base
-        col.r = 0.11f + 0.12f * gradT;
-        col.g = 0.23f + 0.22f * gradT;
-        col.b = 0.42f + 0.26f * gradT;
-
-        // Lower sky-mist wave ribbon
-        const float wave1Y = 0.24f + 0.18f * std::sin(u * 2.55f + 0.55f);
-        const float d1 = std::abs(v - wave1Y);
-        const float ribbon1 = 1.0f - Smoothstep(0.11f, 0.32f, d1);
-        BlendOver(col, 0.44f, 0.76f, 0.94f, ribbon1 * 0.82f);
-
-        // Warm peach accent along right swell
-        const float peachX = Smoothstep(-0.15f, 0.75f, u);
-        const float wavePeachY = 0.02f + 0.16f * std::sin(u * 2.2f - 0.85f);
-        const float dPeach = std::abs(v - wavePeachY);
-        const float ribbonPeach = (1.0f - Smoothstep(0.08f, 0.28f, dPeach)) * peachX;
-        BlendOver(col, 0.94f, 0.72f, 0.63f, ribbonPeach * 0.78f);
-
-        // Luminous pearl-white upper S-wave ribbon
-        const float wave2Y = -0.22f + 0.20f * std::sin(u * 2.75f - 0.65f);
-        const float d2 = std::abs(v - wave2Y);
-        const float ribbon2 = 1.0f - Smoothstep(0.08f, 0.24f, d2);
-        BlendOver(col, 0.97f, 0.985f, 1.0f, ribbon2 * 0.95f);
-
-        // Crisp subtle border ring for readability on both dark and light taskbars
-        const float rim = Smoothstep(-0.20f, -0.04f, badgeSdf) * (1.0f - Smoothstep(-0.02f, 0.06f, badgeSdf));
-        BlendOver(col, 0.85f, 0.94f, 1.0f, rim * 0.38f);
-    } else {
-        // Muted slate-grey base when paused
-        col.r = 0.24f + 0.08f * gradT;
-        col.g = 0.28f + 0.09f * gradT;
-        col.b = 0.34f + 0.10f * gradT;
-
-        // Subtle muted wave hint in background
-        const float waveY = 0.12f + 0.16f * std::sin(u * 2.6f);
-        const float waveMask = 1.0f - Smoothstep(0.09f, 0.26f, std::abs(v - waveY));
-        BlendOver(col, 0.48f, 0.56f, 0.66f, waveMask * 0.45f);
-
-        // Crisp twin vertical pause bars
-        const float leftBarSdf = RoundedBoxSdf(u + 0.24f, v, 0.13f, 0.42f, 0.06f);
-        const float rightBarSdf = RoundedBoxSdf(u - 0.24f, v, 0.13f, 0.42f, 0.06f);
-        const float pauseSdf = std::min(leftBarSdf, rightBarSdf);
-        const float pauseMask = 1.0f - Smoothstep(-0.07f, 0.07f, pauseSdf);
-        BlendOver(col, 0.92f, 0.95f, 0.98f, pauseMask * 0.96f);
-
-        const float rim = Smoothstep(-0.20f, -0.04f, badgeSdf) * (1.0f - Smoothstep(-0.02f, 0.06f, badgeSdf));
-        BlendOver(col, 0.80f, 0.85f, 0.90f, rim * 0.30f);
-    }
-
+    // Crisp twin vertical pause bars inside the badge
+    const float leftBar = RoundedBoxSdf(dx + 0.115f, dy, 0.062f, 0.20f, 0.03f);
+    const float rightBar = RoundedBoxSdf(dx - 0.115f, dy, 0.062f, 0.20f, 0.03f);
+    const float pauseMask = 1.0f - Smoothstep(-0.055f, 0.055f, std::min(leftBar, rightBar));
+    col.r = col.r * (1.0f - pauseMask) + 0.98f * pauseMask;
+    col.g = col.g * (1.0f - pauseMask) + 0.99f * pauseMask;
+    col.b = col.b * (1.0f - pauseMask) + 1.00f * pauseMask;
     return col;
 }
 
-UniqueIcon CreateProgrammaticTrayIcon(int sizePx, bool paused) {
+UniqueIcon CreatePausedTrayIconFromBase(HICON baseIcon, int sizePx) {
+    if (baseIcon == nullptr) {
+        return {};
+    }
+
     const int size = std::clamp(sizePx, 16, 64);
+
+    ICONINFO srcInfo{};
+    if (!::GetIconInfo(baseIcon, &srcInfo)) {
+        LogError("Tray", "GetIconInfo(baseIcon) failed: " + Logger::FormatWin32Error(::GetLastError()));
+        return {};
+    }
+    UniqueGdiObject srcColorBmp(srcInfo.hbmColor);
+    UniqueGdiObject srcMaskBmp(srcInfo.hbmMask);
+    if (!srcColorBmp) {
+        LogError("Tray", "GetIconInfo returned null hbmColor for base tray icon.");
+        return {};
+    }
 
     BITMAPV5HEADER bi{};
     bi.bV5Size = sizeof(bi);
@@ -142,55 +157,93 @@ UniqueIcon CreateProgrammaticTrayIcon(int sizePx, bool paused) {
         nullptr,
         0
     );
+
+    BITMAPINFOHEADER readHdr{};
+    readHdr.biSize = sizeof(readHdr);
+    readHdr.biWidth = size;
+    readHdr.biHeight = -size; // top-down
+    readHdr.biPlanes = 1;
+    readHdr.biBitCount = 32;
+    readHdr.biCompression = BI_RGB;
+
+    const int copiedLines = (rawColorBmp != nullptr && bits != nullptr && screenDc != nullptr)
+        ? ::GetDIBits(
+              screenDc,
+              static_cast<HBITMAP>(srcColorBmp.Get()),
+              0,
+              static_cast<UINT>(size),
+              bits,
+              reinterpret_cast<BITMAPINFO*>(&readHdr),
+              DIB_RGB_COLORS
+          )
+        : 0;
+
     if (screenDc != nullptr) {
         ::ReleaseDC(nullptr, screenDc);
     }
+
     UniqueGdiObject colorBmp(rawColorBmp);
     if (!colorBmp || bits == nullptr) {
         LogError("Tray", "CreateDIBSection failed: " + Logger::FormatWin32Error(::GetLastError()));
         return {};
     }
+    if (copiedLines == 0) {
+        LogError("Tray", "GetDIBits(srcColorBmp) failed: " + Logger::FormatWin32Error(::GetLastError()));
+        return {};
+    }
 
     auto* pixels = static_cast<std::uint32_t*>(bits);
     const float invSize = 1.0f / static_cast<float>(size);
-
-    // 2x2 supersampling for crisp icons at 16/20/24/32 px
     constexpr float kSubOffsets[2] = {0.25f, 0.75f};
+
     for (int y = 0; y < size; ++y) {
         for (int x = 0; x < size; ++x) {
+            const std::uint32_t px = pixels[y * size + x];
+            const float b = static_cast<float>(px & 0xFFu) / 255.0f;
+            const float g = static_cast<float>((px >> 8u) & 0xFFu) / 255.0f;
+            const float r = static_cast<float>((px >> 16u) & 0xFFu) / 255.0f;
+            const float a = static_cast<float>((px >> 24u) & 0xFFu) / 255.0f;
+
+            // Desaturate and gently dim the brand mark to signal paused state
+            const float luma = 0.299f * r + 0.587f * g + 0.114f * b;
+            RgbaF dst{};
+            dst.r = Clamp01(luma * 0.75f + r * 0.25f);
+            dst.g = Clamp01(luma * 0.75f + g * 0.25f);
+            dst.b = Clamp01(luma * 0.75f + b * 0.25f);
+            dst.a = Clamp01(a * 0.78f);
+
+            // 2x2 supersampled corner pause badge
             float sumR = 0.0f;
             float sumG = 0.0f;
             float sumB = 0.0f;
             float sumA = 0.0f;
-
             for (float sy : kSubOffsets) {
                 for (float sx : kSubOffsets) {
                     const float u = ((static_cast<float>(x) + sx) * invSize) * 2.0f - 1.0f;
                     const float v = ((static_cast<float>(y) + sy) * invSize) * 2.0f - 1.0f;
-                    const RgbaF sample = SampleBrandIconPixel(u, v, paused);
-                    sumR += sample.r * sample.a;
-                    sumG += sample.g * sample.a;
-                    sumB += sample.b * sample.a;
-                    sumA += sample.a;
+                    const RgbaF badge = SamplePauseBadgePixel(u, v);
+                    sumR += badge.r * badge.a;
+                    sumG += badge.g * badge.a;
+                    sumB += badge.b * badge.a;
+                    sumA += badge.a;
                 }
             }
-
-            const float alpha = Clamp01(sumA * 0.25f);
-            float outR = 0.0f;
-            float outG = 0.0f;
-            float outB = 0.0f;
-            if (sumA > 1e-4f) {
-                outR = Clamp01(sumR / sumA);
-                outG = Clamp01(sumG / sumA);
-                outB = Clamp01(sumB / sumA);
+            const float badgeA = Clamp01(sumA * 0.25f);
+            if (badgeA > 1e-4f) {
+                dst = CompositeOver(
+                    dst,
+                    Clamp01(sumR / sumA),
+                    Clamp01(sumG / sumA),
+                    Clamp01(sumB / sumA),
+                    badgeA
+                );
             }
 
-            // Straight BGRA bytes in 32-bit DIB for CreateIconIndirect alpha icon
-            const auto b = static_cast<std::uint32_t>(std::lround(outB * 255.0f));
-            const auto g = static_cast<std::uint32_t>(std::lround(outG * 255.0f));
-            const auto r = static_cast<std::uint32_t>(std::lround(outR * 255.0f));
-            const auto a = static_cast<std::uint32_t>(std::lround(alpha * 255.0f));
-            pixels[y * size + x] = (a << 24u) | (r << 16u) | (g << 8u) | b;
+            const auto outB = static_cast<std::uint32_t>(std::lround(dst.b * 255.0f));
+            const auto outG = static_cast<std::uint32_t>(std::lround(dst.g * 255.0f));
+            const auto outR = static_cast<std::uint32_t>(std::lround(dst.r * 255.0f));
+            const auto outA = static_cast<std::uint32_t>(std::lround(dst.a * 255.0f));
+            pixels[y * size + x] = (outA << 24u) | (outR << 16u) | (outG << 8u) | outB;
         }
     }
 
@@ -207,7 +260,7 @@ UniqueIcon CreateProgrammaticTrayIcon(int sizePx, bool paused) {
 
     UniqueIcon icon(::CreateIconIndirect(&iconInfo));
     if (!icon) {
-        LogError("Tray", "CreateIconIndirect failed: " + Logger::FormatWin32Error(::GetLastError()));
+        LogError("Tray", "CreateIconIndirect(paused) failed: " + Logger::FormatWin32Error(::GetLastError()));
     }
     return icon;
 }
@@ -278,8 +331,10 @@ void TrayIcon::Shutdown() {
 
 void TrayIcon::RebuildIconsForDpi(UINT dpi) {
     const int iconSize = QuerySmallIconSizeForDpi(dpi);
-    UniqueIcon freshActive = CreateProgrammaticTrayIcon(iconSize, false);
-    UniqueIcon freshPaused = CreateProgrammaticTrayIcon(iconSize, true);
+    UniqueIcon freshActive = LoadAppIconForSize(iconSize);
+    UniqueIcon freshPaused = freshActive
+        ? CreatePausedTrayIconFromBase(freshActive.Get(), iconSize)
+        : UniqueIcon{};
 
     if (freshActive) {
         activeIcon_ = std::move(freshActive);

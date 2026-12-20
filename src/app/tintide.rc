@@ -1,0 +1,4 @@
+#include "resource.h"
+
+// Primary application icon (used by Explorer, shortcuts, taskbar, windows, and tray)
+IDI_TINTIDE_APP ICON "../../assets/tintide.ico"

@@ -1,4 +1,5 @@
 #include "app/config_store.hpp"
+#include "app/resource.h"
 #include "app/settings_ui.hpp"
 #include "app/startup_manager.hpp"
 #include "app/tap_bridge.hpp"
@@ -682,6 +683,25 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = HostWndProc;
     wc.hInstance = hInstance;
+    wc.hIcon = static_cast<HICON>(::LoadImageW(
+        hInstance,
+        MAKEINTRESOURCEW(IDI_TINTIDE_APP),
+        IMAGE_ICON,
+        ::GetSystemMetrics(SM_CXICON),
+        ::GetSystemMetrics(SM_CYICON),
+        LR_DEFAULTCOLOR | LR_SHARED
+    ));
+    wc.hIconSm = static_cast<HICON>(::LoadImageW(
+        hInstance,
+        MAKEINTRESOURCEW(IDI_TINTIDE_APP),
+        IMAGE_ICON,
+        ::GetSystemMetrics(SM_CXSMICON),
+        ::GetSystemMetrics(SM_CYSMICON),
+        LR_DEFAULTCOLOR | LR_SHARED
+    ));
+    if (wc.hIcon == nullptr || wc.hIconSm == nullptr) {
+        tintide::LogWarn("Main", "LoadImageW(IDI_TINTIDE_APP) returned null: " + tintide::Logger::FormatWin32Error(::GetLastError()));
+    }
     wc.lpszClassName = kHostWindowClass;
     if (::RegisterClassExW(&wc) == 0) {
         tintide::LogError("Main", "RegisterClassExW failed: " + tintide::Logger::FormatWin32Error(::GetLastError()));

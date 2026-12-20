@@ -15,8 +15,9 @@ struct TrayCallbacks {
     std::function<void()> onExit;         // "退出"
 };
 
-// Minimal native Win32 system tray icon (NOTIFYICON_VERSION_4) with programmatic
-// DPI-aware anti-aliased icons, TaskbarCreated auto-rebuild, and Direct2D Win11 popup menu.
+// Minimal native Win32 system tray icon (NOTIFYICON_VERSION_4) with DPI-aware
+// resource-backed icons, paused-state badge derivation, TaskbarCreated auto-rebuild,
+// and Direct2D Win11 popup menu.
 class TrayIcon {
 public:
     TrayIcon() = default;
