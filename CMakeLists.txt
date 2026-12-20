@@ -109,14 +109,16 @@ target_link_libraries(Tintide.TaskbarTap PRIVATE
 tintide_apply_warnings(Tintide.TaskbarTap)
 
 # ---------------------------------------------------------------------------
-# 5. Main host process: Tintide.exe
+# 5. Main host process: Tintide.exe (WIN32 GUI subsystem — zero console window)
 # ---------------------------------------------------------------------------
-add_executable(Tintide
+add_executable(Tintide WIN32
   src/app/main.cpp
   src/app/config_store.cpp
   src/app/tap_bridge.cpp
+  src/app/tray.cpp
   src/core/file_watcher.cpp
   src/render/d3d_renderer.cpp
+  src/render/frame_pacer.cpp
   src/render/shader_watcher.cpp
   src/sensors/taskbar_tracker.cpp
   src/sensors/theme_sensor.cpp
@@ -134,10 +136,12 @@ target_link_libraries(Tintide PRIVATE
   dcomp.lib
   dwmapi.lib
   dxgi.lib
+  gdi32.lib
   ole32.lib
   oleaut32.lib
   shell32.lib
   user32.lib
+  wtsapi32.lib
 )
 target_compile_definitions(Tintide PRIVATE
   WIN32_LEAN_AND_MEAN
@@ -188,3 +192,21 @@ target_link_libraries(sensor_tests PRIVATE
 tintide_apply_warnings(sensor_tests)
 
 add_test(NAME sensor_tests COMMAND sensor_tests)
+
+add_executable(pacer_tests
+  tests/pacer_tests.cpp
+  src/render/frame_pacer.cpp
+)
+target_link_libraries(pacer_tests PRIVATE
+  tintide_logger
+  dwmapi.lib
+)
+target_compile_definitions(pacer_tests PRIVATE
+  WIN32_LEAN_AND_MEAN
+  NOMINMAX
+  UNICODE
+  _UNICODE
+)
+tintide_apply_warnings(pacer_tests)
+
+add_test(NAME pacer_tests COMMAND pacer_tests)

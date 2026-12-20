@@ -82,8 +82,24 @@ bool ConfigStore::Initialize(const std::filesystem::path& configPath) {
     return true;
 }
 
+void ConfigStore::SetOnConfigChanged(std::function<void()> callback) {
+    std::lock_guard<std::mutex> lock(callbackMutex_);
+    onConfigChanged_ = std::move(callback);
+}
+
 void ConfigStore::Stop() {
     watcher_.Stop();
+}
+
+void ConfigStore::NotifyConfigChanged() const {
+    std::function<void()> cb;
+    {
+        std::lock_guard<std::mutex> lock(callbackMutex_);
+        cb = onConfigChanged_;
+    }
+    if (cb) {
+        cb();
+    }
 }
 
 bool ConfigStore::ApplyJsonText(std::string_view jsonText, bool isHotReload) {
@@ -108,6 +124,9 @@ bool ConfigStore::ApplyJsonText(std::string_view jsonText, bool isHotReload) {
         config_ = parsed.config;
     }
     generation_.fetch_add(1, std::memory_order_release);
+    if (isHotReload) {
+        NotifyConfigChanged();
+    }
 
     LogInfo(
         "ConfigStore",

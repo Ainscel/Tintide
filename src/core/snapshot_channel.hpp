@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <utility>
 
@@ -27,12 +28,18 @@ public:
     SnapshotChannel(const SnapshotChannel&) = delete;
     SnapshotChannel& operator=(const SnapshotChannel&) = delete;
 
+    void SetWakeCallback(std::function<void()> callback) {
+        std::lock_guard<std::mutex> lock(wakeMutex_);
+        wakeCallback_ = std::move(callback);
+    }
+
     void PublishSnapshot(DesktopSnapshot snapshot) {
         {
             std::lock_guard<std::mutex> lock(snapshotMutex_);
             latestSnapshot_ = std::move(snapshot);
         }
         snapshotGen_.fetch_add(1, std::memory_order_release);
+        NotifyWake();
     }
 
     bool PollSnapshot(std::uint64_t& inOutGeneration, DesktopSnapshot& outSnapshot) const {
@@ -59,6 +66,7 @@ public:
             latestSurface_ = spec;
         }
         surfaceGen_.fetch_add(1, std::memory_order_release);
+        NotifyWake();
     }
 
     bool PollSurfaceSpec(std::uint64_t& inOutGeneration, SurfaceSpec& outSpec) const {
@@ -75,6 +83,17 @@ public:
     }
 
 private:
+    void NotifyWake() const {
+        std::function<void()> cb;
+        {
+            std::lock_guard<std::mutex> lock(wakeMutex_);
+            cb = wakeCallback_;
+        }
+        if (cb) {
+            cb();
+        }
+    }
+
     mutable std::mutex snapshotMutex_;
     DesktopSnapshot latestSnapshot_{};
     std::atomic<std::uint64_t> snapshotGen_{0};
@@ -82,6 +101,9 @@ private:
     mutable std::mutex surfaceMutex_;
     SurfaceSpec latestSurface_{};
     std::atomic<std::uint64_t> surfaceGen_{0};
+
+    mutable std::mutex wakeMutex_;
+    std::function<void()> wakeCallback_;
 };
 
 } // namespace tintide

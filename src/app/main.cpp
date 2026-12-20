@@ -1,9 +1,12 @@
 #include "app/config_store.hpp"
 #include "app/tap_bridge.hpp"
+#include "app/tray.hpp"
 #include "core/logger.hpp"
 #include "core/raii.hpp"
 #include "core/snapshot_channel.hpp"
+#include "core/suppression.hpp"
 #include "render/d3d_renderer.hpp"
+#include "render/frame_pacer.hpp"
 #include "render/shader_watcher.hpp"
 #include "sensors/taskbar_tracker.hpp"
 #include "sensors/theme_sensor.hpp"
@@ -13,12 +16,17 @@
 
 #include <Windows.h>
 #include <dwmapi.h>
+#include <shellapi.h>
+#include <wtsapi32.h>
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <mutex>
+#include <stop_token>
 #include <string>
 #include <thread>
 
@@ -28,29 +36,51 @@ constexpr wchar_t kHostWindowClass[] = L"TintideHostMessageWindow";
 constexpr wchar_t kSingleInstanceMutex[] = L"Local\\Tintide_SingleInstance_Mutex";
 
 constexpr UINT kMsgThemeChanged = WM_APP + 1;
+constexpr UINT kMsgTrayIcon = WM_APP + 2;
+
 constexpr UINT_PTR kTimerRemount = 1;
 constexpr UINT_PTR kTimerSensorCoalesce = 2;
 constexpr UINT_PTR kTimerVelocityDecay = 3;
+constexpr UINT_PTR kTimerQunsRecheck = 4;
+
 constexpr int kMaxRemountAttempts = 25;
+constexpr UINT kQunsRecheckIntervalMs = 1000;
 
-std::atomic<DWORD> gMainThreadId{0};
+// Official Windows SDK GUID_CONSOLE_DISPLAY_STATE {6fe69556-704a-47a0-8f24-c28d936fda47}
+constexpr GUID kGuidConsoleDisplayState = {
+    0x6FE69556u,
+    0x704Au,
+    0x47A0u,
+    {0x8Fu, 0x24u, 0xC2u, 0x8Du, 0x93u, 0x6Fu, 0xDAu, 0x47u}
+};
 
-BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
-    switch (ctrlType) {
-        case CTRL_C_EVENT:
-        case CTRL_BREAK_EVENT:
-        case CTRL_CLOSE_EVENT:
-        case CTRL_SHUTDOWN_EVENT: {
-            const DWORD tid = gMainThreadId.load();
-            if (tid != 0) {
-                ::PostThreadMessageW(tid, WM_QUIT, 0, 0);
-            }
-            return TRUE;
+class UniqueWtsSessionNotify {
+public:
+    UniqueWtsSessionNotify() noexcept = default;
+    ~UniqueWtsSessionNotify() noexcept { Reset(); }
+
+    UniqueWtsSessionNotify(const UniqueWtsSessionNotify&) = delete;
+    UniqueWtsSessionNotify& operator=(const UniqueWtsSessionNotify&) = delete;
+
+    bool Register(HWND hwnd) noexcept {
+        Reset();
+        if (hwnd != nullptr && ::WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION)) {
+            hwnd_ = hwnd;
+            return true;
         }
-        default:
-            return FALSE;
+        return false;
     }
-}
+
+    void Reset() noexcept {
+        if (hwnd_ != nullptr) {
+            ::WTSUnRegisterSessionNotification(hwnd_);
+            hwnd_ = nullptr;
+        }
+    }
+
+private:
+    HWND hwnd_ = nullptr;
+};
 
 std::filesystem::path GetExecutableDirectory() {
     wchar_t buf[MAX_PATH]{};
@@ -84,19 +114,71 @@ std::filesystem::path ResolveRiverShaderPath(const std::filesystem::path& exeDir
     return exeDir / L"shaders" / L"river.hlsl";
 }
 
+void OpenConfigFileInEditor(const std::filesystem::path& configPath) {
+    const std::wstring pathStr = configPath.wstring();
+    const auto res = reinterpret_cast<std::intptr_t>(
+        ::ShellExecuteW(nullptr, L"open", pathStr.c_str(), nullptr, nullptr, SW_SHOWNORMAL)
+    );
+    if (res > 32) {
+        tintide::LogInfo("Main", "Opened config file: " + tintide::Logger::WideToUtf8(pathStr));
+        return;
+    }
+
+    tintide::LogWarn(
+        "Main",
+        "ShellExecuteW(open config.json) returned " + std::to_string(res) + "; falling back to notepad.exe."
+    );
+    const std::wstring quoted = L"\"" + pathStr + L"\"";
+    const auto fallback = reinterpret_cast<std::intptr_t>(
+        ::ShellExecuteW(nullptr, L"open", L"notepad.exe", quoted.c_str(), nullptr, SW_SHOWNORMAL)
+    );
+    if (fallback <= 32) {
+        tintide::LogError(
+            "Main",
+            "Fallback ShellExecuteW(notepad.exe) failed with code " + std::to_string(fallback) + "."
+        );
+    }
+}
+
+void OpenLogDirectoryInExplorer(const std::filesystem::path& logDir) {
+    const std::wstring dirStr = logDir.wstring();
+    const auto res = reinterpret_cast<std::intptr_t>(
+        ::ShellExecuteW(nullptr, L"open", dirStr.c_str(), nullptr, nullptr, SW_SHOWNORMAL)
+    );
+    if (res <= 32) {
+        tintide::LogError(
+            "Main",
+            "Failed to open log directory '" + tintide::Logger::WideToUtf8(dirStr) +
+                "' (ShellExecuteW=" + std::to_string(res) + ")."
+        );
+    } else {
+        tintide::LogInfo("Main", "Opened log directory: " + tintide::Logger::WideToUtf8(dirStr));
+    }
+}
+
 struct HostContext {
     std::filesystem::path exeDir;
+    std::filesystem::path configPath;
+    std::filesystem::path logDir;
     UINT taskbarCreatedMsg = 0;
 
-    // UI-thread-owned sensors & state
+    // UI-thread-owned sensors, tray & suppression state
     tintide::TaskbarTracker taskbarTracker;
     tintide::sensors::ThemeSensor themeSensor;
     tintide::sensors::WindowSensor windowSensor;
+    tintide::TrayIcon trayIcon;
     tintide::sensors::DesktopClassification latestClassification{};
+    tintide::SuppressionFlags suppression{};
+    bool qunsRecheckTimerArmed = false;
     int remountAttemptsRemaining = 0;
 
-    // Thread-safe UI -> Render snapshot bridge (zero contention with GPU Present/DwmFlush)
+    // Thread-safe UI -> Render snapshot bridge & adaptive event-sleep pacer
     tintide::SnapshotChannel snapshotChannel;
+    tintide::render::FramePacer framePacer;
+    std::atomic<std::uint64_t> shaderReloadGen{0};
+
+    mutable std::mutex sleepReasonMutex;
+    std::string activeSleepReason = "none";
 
     // Render / mount lifecycle state (locked only for GPU draw & rare remount/resize)
     std::mutex renderMutex;
@@ -104,13 +186,38 @@ struct HostContext {
     tintide::AppConfig lastConfig{};
     tintide::render::D3DRenderer renderer;
     tintide::TapBridge bridge;
+
+    [[nodiscard]] std::string CurrentSleepReason() const {
+        std::lock_guard<std::mutex> lock(sleepReasonMutex);
+        return activeSleepReason;
+    }
+
+    void SetSleepReason(std::string reason) {
+        std::lock_guard<std::mutex> lock(sleepReasonMutex);
+        activeSleepReason = std::move(reason);
+    }
 };
+
+void UpdateQunsRecheckTimer(HWND hwnd, HostContext& ctx) {
+    if (hwnd == nullptr) {
+        return;
+    }
+    const bool needed = ctx.suppression.NeedsQunsRecheck();
+    if (needed && !ctx.qunsRecheckTimerArmed) {
+        if (::SetTimer(hwnd, kTimerQunsRecheck, kQunsRecheckIntervalMs, nullptr) != 0) {
+            ctx.qunsRecheckTimerArmed = true;
+        }
+    } else if (!needed && ctx.qunsRecheckTimerArmed) {
+        ::KillTimer(hwnd, kTimerQunsRecheck);
+        ctx.qunsRecheckTimerArmed = false;
+    }
+}
 
 void PublishCurrentSnapshot(HostContext& ctx) {
     const tintide::TaskbarMetrics& m = ctx.taskbarTracker.CurrentMetrics();
     tintide::DesktopSnapshot snap{};
     snap.hasMaximizedWindow = ctx.latestClassification.hasMaximizedWindow;
-    snap.isSuppressed = ctx.latestClassification.isSuppressed;
+    snap.isSuppressed = ctx.suppression.Any();
     snap.systemUsesLightTheme = ctx.themeSensor.IsLightTheme();
     snap.taskbarWidthPx = m.widthPx;
     snap.taskbarHeightPx = m.heightPx;
@@ -118,6 +225,36 @@ void PublishCurrentSnapshot(HostContext& ctx) {
     snap.mouseX = 0.5f;
     snap.mouseEnergy = 0.0f;
     ctx.snapshotChannel.PublishSnapshot(std::move(snap));
+}
+
+void ApplySuppressionUpdate(
+    HWND hwnd,
+    HostContext& ctx,
+    const tintide::SuppressionFlags& nextFlags,
+    bool triggerSensorScanOnWake
+) {
+    const tintide::SuppressionFlags prevFlags = ctx.suppression;
+    if (nextFlags == prevFlags) {
+        return;
+    }
+
+    const bool wasSuppressed = prevFlags.Any();
+    const bool nowSuppressed = nextFlags.Any();
+    ctx.suppression = nextFlags;
+    ctx.SetSleepReason("suppressed: " + ctx.suppression.DescribeReasons());
+
+    tintide::LogInfo(
+        "Main",
+        "Suppression state: [" + prevFlags.DescribeReasons() + "] -> [" +
+            ctx.suppression.DescribeReasons() + "] (active=" + (nowSuppressed ? "true" : "false") + ")"
+    );
+
+    UpdateQunsRecheckTimer(hwnd, ctx);
+    PublishCurrentSnapshot(ctx);
+
+    if (wasSuppressed && !nowSuppressed && triggerSensorScanOnWake) {
+        ctx.windowSensor.ScanNow();
+    }
 }
 
 void ScheduleNonBlockingRemount(HWND hwnd, HostContext& ctx, UINT initialDelayMs) {
@@ -147,6 +284,7 @@ void HandleTaskbarGeometryRefresh(HWND hwnd, HostContext& ctx, const char* reaso
             "Main",
             std::string("Taskbar size/DPI changed (") + reason + ") — notifying render thread to resize surface."
         );
+        ctx.trayIcon.UpdateDpi(metrics.dpi);
         ctx.snapshotChannel.PublishSurfaceSpec(tintide::TaskbarTracker::ToSurfaceSpec(metrics));
     }
     ctx.windowSensor.UpdateTaskbarMetrics(metrics);
@@ -165,14 +303,65 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
 
     if (ctx->taskbarCreatedMsg != 0 && msg == ctx->taskbarCreatedMsg) {
-        tintide::LogInfo("Main", "Received TaskbarCreated broadcast (explorer.exe restarted) — scheduling non-blocking re-mount.");
+        tintide::LogInfo(
+            "Main",
+            "Received TaskbarCreated broadcast (explorer.exe restarted) — rebuilding tray icon & scheduling re-mount."
+        );
+        ctx->trayIcon.Rebuild();
         ScheduleNonBlockingRemount(hwnd, *ctx, 600);
+        return 0;
+    }
+
+    if (msg == kMsgTrayIcon) {
+        ctx->trayIcon.HandleCallbackMessage(wParam, lParam);
         return 0;
     }
 
     if (msg == kMsgThemeChanged) {
         PublishCurrentSnapshot(*ctx);
         return 0;
+    }
+
+    if (msg == WM_WTSSESSION_CHANGE) {
+        tintide::SuppressionFlags next = ctx->suppression;
+        switch (wParam) {
+            case WTS_SESSION_LOCK:
+            case WTS_CONSOLE_DISCONNECT:
+            case WTS_REMOTE_DISCONNECT:
+                next.sessionLocked = true;
+                ApplySuppressionUpdate(hwnd, *ctx, next, false);
+                break;
+            case WTS_SESSION_UNLOCK:
+            case WTS_CONSOLE_CONNECT:
+            case WTS_REMOTE_CONNECT:
+                next.sessionLocked = false;
+                ApplySuppressionUpdate(hwnd, *ctx, next, true);
+                break;
+            default:
+                break;
+        }
+        return 0;
+    }
+
+    if (msg == WM_POWERBROADCAST) {
+        tintide::SuppressionFlags next = ctx->suppression;
+        if (wParam == PBT_POWERSETTINGCHANGE && lParam != 0) {
+            const auto* setting = reinterpret_cast<const POWERBROADCAST_SETTING*>(lParam);
+            if (::IsEqualGUID(setting->PowerSetting, kGuidConsoleDisplayState) &&
+                setting->DataLength >= sizeof(DWORD)) {
+                DWORD displayState = 1;
+                std::memcpy(&displayState, setting->Data, sizeof(DWORD));
+                next.displayOff = (displayState == 0);
+                ApplySuppressionUpdate(hwnd, *ctx, next, !next.displayOff);
+            }
+        } else if (wParam == PBT_APMSUSPEND) {
+            next.systemSuspended = true;
+            ApplySuppressionUpdate(hwnd, *ctx, next, false);
+        } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+            next.systemSuspended = false;
+            ApplySuppressionUpdate(hwnd, *ctx, next, true);
+        }
+        return TRUE;
     }
 
     if (msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED) {
@@ -190,9 +379,25 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return 0;
     }
 
+    if (msg == WM_QUERYENDSESSION) {
+        return TRUE;
+    }
+
+    if (msg == WM_ENDSESSION) {
+        if (wParam != FALSE) {
+            tintide::LogInfo("Main", "Received WM_ENDSESSION; requesting clean shutdown.");
+            ::PostQuitMessage(0);
+        }
+        return 0;
+    }
+
     if (msg == WM_TIMER) {
         if (wParam == kTimerSensorCoalesce || wParam == kTimerVelocityDecay) {
             ctx->windowSensor.HandleTimer(wParam);
+            return 0;
+        }
+        if (wParam == kTimerQunsRecheck) {
+            ctx->windowSensor.ScanNow();
             return 0;
         }
         if (wParam == kTimerRemount) {
@@ -215,6 +420,8 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
             ctx->remountAttemptsRemaining = 0;
             const tintide::TaskbarMetrics& metrics = ctx->taskbarTracker.CurrentMetrics();
+            ctx->trayIcon.UpdateDpi(metrics.dpi);
+            ctx->trayIcon.Rebuild();
             ctx->snapshotChannel.PublishSurfaceSpec(tintide::TaskbarTracker::ToSurfaceSpec(metrics));
 
             bool mounted = false;
@@ -226,7 +433,11 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                         metrics.heightPx,
                         metrics.logicalWidth,
                         metrics.logicalHeight)) {
-                    ctx->renderer.RenderRiver(ctx->lastFrame, ctx->lastConfig);
+                    if (ctx->suppression.Any()) {
+                        ctx->renderer.RenderClearTransparent();
+                    } else {
+                        ctx->renderer.RenderRiver(ctx->lastFrame, ctx->lastConfig);
+                    }
                     mounted = ctx->bridge.Mount(ctx->exeDir, ctx->renderer.SharedSurfaceHandle(), metrics);
                 }
             }
@@ -237,6 +448,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 tintide::LogError("Main", "TaskbarCreated automatic re-mount failed during surface recreate or TapBridge::Mount.");
             }
             ctx->windowSensor.UpdateTaskbarMetrics(metrics);
+            ctx->framePacer.Wake();
             return 0;
         }
     }
@@ -244,25 +456,42 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     return ::DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+bool HasProbeFlag() {
+    int argc = 0;
+    LPWSTR* argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
+    tintide::UniqueLocalMem argvGuard(argv);
+    if (argv == nullptr) {
+        return false;
+    }
+    for (int i = 1; i < argc; ++i) {
+        if (std::wstring_view(argv[i]) == L"--probe") {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
-int wmain(int argc, wchar_t* argv[]) {
-    bool probeOnly = false;
-    for (int i = 1; i < argc; ++i) {
-        const std::wstring arg(argv[i]);
-        if (arg == L"--probe") {
-            probeOnly = true;
-        }
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lpCmdLine*/, int /*nCmdShow*/) {
+    const bool probeOnly = HasProbeFlag();
+
+    if (probeOnly && ::AttachConsole(ATTACH_PARENT_PROCESS)) {
+        FILE* dummyOut = nullptr;
+        ::freopen_s(&dummyOut, "CONOUT$", "w", stdout);
     }
 
     const std::filesystem::path exeDir = GetExecutableDirectory();
     const std::filesystem::path preferredLogDir = ResolveDevLogDirectory(exeDir);
     tintide::Logger::Instance().Initialize(preferredLogDir);
+    const std::filesystem::path actualLogDir = tintide::Logger::Instance().LogFilePath().parent_path();
 
     tintide::LogInfo("Main", "================================================================");
     tintide::LogInfo(
         "Main",
-        probeOnly ? "Tintide started in --probe (Step 0A) mode." : "Tintide started in Step 1C live Win11 desktop sensing mode."
+        probeOnly
+            ? "Tintide started in --probe (Step 0A) mode."
+            : "Tintide started in Step 1D silent tray + adaptive sleep mode."
     );
     tintide::LogInfo("Main", "Executable dir: " + tintide::Logger::WideToUtf8(exeDir.wstring()));
     tintide::LogInfo("Main", "Host log file : " + tintide::Logger::WideToUtf8(tintide::Logger::Instance().LogFilePath().wstring()));
@@ -285,21 +514,29 @@ int wmain(int argc, wchar_t* argv[]) {
         return res.injected ? 0 : 1;
     }
 
-    // Single-instance guard for live mode
+    // Single-instance guard for live silent mode
     tintide::UniqueHandle singleInstance(::CreateMutexW(nullptr, TRUE, kSingleInstanceMutex));
     if (!singleInstance || ::GetLastError() == ERROR_ALREADY_EXISTS) {
-        tintide::LogWarn("Main", "Another Tintide instance is already running; exiting.");
-        std::cout << "[Tintide] Another instance is already running.\n";
+        tintide::LogWarn("Main", "Another Tintide instance is already running; exiting silently.");
         tintide::Logger::Instance().Shutdown();
         return 0;
     }
 
-    gMainThreadId.store(::GetCurrentThreadId());
-    ::SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
-
     HostContext ctx{};
     ctx.exeDir = exeDir;
+    ctx.configPath = exeDir / L"config.json";
+    ctx.logDir = actualLogDir;
     ctx.taskbarCreatedMsg = ::RegisterWindowMessageW(L"TaskbarCreated");
+
+    if (!ctx.framePacer.Initialize()) {
+        tintide::LogError("Main", "FramePacer::Initialize failed; aborting.");
+        tintide::Logger::Instance().Shutdown();
+        return 1;
+    }
+
+    ctx.snapshotChannel.SetWakeCallback([&ctx]() {
+        ctx.framePacer.Wake();
+    });
 
     if (!ctx.taskbarTracker.Initialize()) {
         tintide::LogError("Main", "Primary taskbar (Shell_TrayWnd) not found.");
@@ -310,23 +547,30 @@ int wmain(int argc, wchar_t* argv[]) {
     ctx.snapshotChannel.PublishSurfaceSpec(tintide::TaskbarTracker::ToSurfaceSpec(initialMetrics));
 
     const std::filesystem::path shaderPath = ResolveRiverShaderPath(exeDir);
-    const std::filesystem::path configPath = exeDir / L"config.json";
     tintide::LogInfo("Main", "River shader  : " + tintide::Logger::WideToUtf8(shaderPath.wstring()));
-    tintide::LogInfo("Main", "Config file   : " + tintide::Logger::WideToUtf8(configPath.wstring()));
+    tintide::LogInfo("Main", "Config file   : " + tintide::Logger::WideToUtf8(ctx.configPath.wstring()));
 
     tintide::ConfigStore configStore;
-    configStore.Initialize(configPath);
+    configStore.SetOnConfigChanged([&ctx]() {
+        ctx.framePacer.Wake();
+    });
+    configStore.Initialize(ctx.configPath);
     const tintide::AppConfig initialConfig = configStore.CurrentConfig();
     ctx.lastConfig = initialConfig;
 
-    // Register a hidden top-level window (NOT HWND_MESSAGE) so it receives TaskbarCreated,
-    // WM_DISPLAYCHANGE, WM_SETTINGCHANGE, and sensor timers/posts.
+    // Hidden top-level window (NOT HWND_MESSAGE) so it receives TaskbarCreated,
+    // WM_DISPLAYCHANGE, WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WM_POWERBROADCAST, and tray callbacks.
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = HostWndProc;
-    wc.hInstance = ::GetModuleHandleW(nullptr);
+    wc.hInstance = hInstance;
     wc.lpszClassName = kHostWindowClass;
-    ::RegisterClassExW(&wc);
+    if (::RegisterClassExW(&wc) == 0) {
+        tintide::LogError("Main", "RegisterClassExW failed: " + tintide::Logger::FormatWin32Error(::GetLastError()));
+        configStore.Stop();
+        tintide::Logger::Instance().Shutdown();
+        return 1;
+    }
 
     HWND hostHwnd = ::CreateWindowExW(
         0,
@@ -339,14 +583,39 @@ int wmain(int argc, wchar_t* argv[]) {
         0,
         nullptr,
         nullptr,
-        wc.hInstance,
+        hInstance,
         &ctx
     );
     if (hostHwnd == nullptr) {
         tintide::LogError("Main", "CreateWindowExW(host window) failed: " + tintide::Logger::FormatWin32Error(::GetLastError()));
+        ::UnregisterClassW(kHostWindowClass, hInstance);
         configStore.Stop();
         tintide::Logger::Instance().Shutdown();
         return 1;
+    }
+
+    // Register lock-screen (WTS) and monitor-off (PowerSetting) system avoidance notifications.
+    UniqueWtsSessionNotify wtsNotify;
+    if (!wtsNotify.Register(hostHwnd)) {
+        tintide::LogWarn(
+            "Main",
+            "WTSRegisterSessionNotification failed: " + tintide::Logger::FormatWin32Error(::GetLastError())
+        );
+    } else {
+        tintide::LogInfo("Main", "Registered WTS lock/session-switch avoidance notification.");
+    }
+
+    tintide::UniquePowerNotify displayPowerNotify(
+        ::RegisterPowerSettingNotification(hostHwnd, &kGuidConsoleDisplayState, DEVICE_NOTIFY_WINDOW_HANDLE)
+    );
+    if (!displayPowerNotify) {
+        tintide::LogWarn(
+            "Main",
+            "RegisterPowerSettingNotification(GUID_CONSOLE_DISPLAY_STATE) failed: " +
+                tintide::Logger::FormatWin32Error(::GetLastError())
+        );
+    } else {
+        tintide::LogInfo("Main", "Registered GUID_CONSOLE_DISPLAY_STATE monitor-off avoidance notification.");
     }
 
     // Start live Win11 sensors on UI main thread before mounting so initial frame matches real desktop.
@@ -356,9 +625,15 @@ int wmain(int argc, wchar_t* argv[]) {
         kTimerSensorCoalesce,
         kTimerVelocityDecay,
         initialMetrics,
-        [&ctx](const tintide::sensors::DesktopClassification& classification) {
+        [hostHwnd, &ctx](const tintide::sensors::DesktopClassification& classification) {
             ctx.latestClassification = classification;
-            PublishCurrentSnapshot(ctx);
+            tintide::SuppressionFlags next = ctx.suppression;
+            next.fullscreenOrQuns = classification.isSuppressed;
+            if (next != ctx.suppression) {
+                ApplySuppressionUpdate(hostHwnd, ctx, next, false);
+            } else {
+                PublishCurrentSnapshot(ctx);
+            }
         },
         [hostHwnd, &ctx]() {
             HandleTaskbarGeometryRefresh(hostHwnd, ctx, "Shell_TrayWnd LOCATIONCHANGE");
@@ -374,8 +649,10 @@ int wmain(int argc, wchar_t* argv[]) {
         tintide::LogError("Main", "D3DRenderer::Initialize failed; aborting mount.");
         ctx.windowSensor.Stop();
         ctx.themeSensor.Stop();
+        displayPowerNotify.Reset();
+        wtsNotify.Reset();
         ::DestroyWindow(hostHwnd);
-        ::UnregisterClassW(kHostWindowClass, wc.hInstance);
+        ::UnregisterClassW(kHostWindowClass, hInstance);
         configStore.Stop();
         tintide::Logger::Instance().Shutdown();
         return 1;
@@ -384,7 +661,7 @@ int wmain(int argc, wchar_t* argv[]) {
     // Seed initial simulation frame from live desktop snapshot before mounting.
     tintide::sim::TideSim tideSim;
     tintide::sim::PigmentSim pigmentSim;
-    pigmentSim.Reset(initialConfig.colorPreset);
+    pigmentSim.Reset(initialConfig.colorPreset, false);
 
     tintide::DesktopSnapshot initialSnapshot = ctx.snapshotChannel.CurrentSnapshot();
     initialSnapshot.colorPreset = initialConfig.colorPreset;
@@ -404,35 +681,62 @@ int wmain(int argc, wchar_t* argv[]) {
         tintide::LogError("Main", "TapBridge::Mount failed; see logs above.");
         ctx.windowSensor.Stop();
         ctx.themeSensor.Stop();
+        displayPowerNotify.Reset();
+        wtsNotify.Reset();
         ::DestroyWindow(hostHwnd);
-        ::UnregisterClassW(kHostWindowClass, wc.hInstance);
+        ::UnregisterClassW(kHostWindowClass, hInstance);
         configStore.Stop();
         tintide::Logger::Instance().Shutdown();
         return 1;
     }
 
+    // Install minimal native system tray icon (left-click -> primary action, right-click -> 4-item menu).
+    tintide::TrayCallbacks trayCallbacks{};
+    trayCallbacks.onPrimaryAction = [&ctx]() {
+        // Stage 1: open config.json; Stage 2 will swap this callback to open Settings UI.
+        OpenConfigFileInEditor(ctx.configPath);
+    };
+    trayCallbacks.onTogglePause = [hostHwnd, &ctx]() {
+        tintide::SuppressionFlags next = ctx.suppression;
+        next.userPaused = !next.userPaused;
+        ctx.trayIcon.SetPaused(next.userPaused);
+        tintide::LogInfo("Main", next.userPaused ? "User paused Tintide from tray menu." : "User resumed Tintide from tray menu.");
+        ApplySuppressionUpdate(hostHwnd, ctx, next, !next.userPaused);
+    };
+    trayCallbacks.onOpenConfig = [&ctx]() {
+        OpenConfigFileInEditor(ctx.configPath);
+    };
+    trayCallbacks.onOpenLogs = [&ctx]() {
+        OpenLogDirectoryInExplorer(ctx.logDir);
+    };
+    trayCallbacks.onExit = []() {
+        tintide::LogInfo("Main", "User clicked Exit from tray menu.");
+        ::PostQuitMessage(0);
+    };
+    ctx.trayIcon.Initialize(hostHwnd, kMsgTrayIcon, initialMetrics.dpi, std::move(trayCallbacks));
+
     tintide::render::ShaderWatcher shaderWatcher;
     shaderWatcher.Start(
         shaderPath,
         [&ctx](std::string_view hlslSource, std::string_view sourceName) {
-            return ctx.renderer.ReloadRiverShaderFromSource(hlslSource, sourceName);
+            const bool ok = ctx.renderer.ReloadRiverShaderFromSource(hlslSource, sourceName);
+            if (ok) {
+                ctx.shaderReloadGen.fetch_add(1, std::memory_order_release);
+                ctx.framePacer.Wake();
+            }
+            return ok;
         }
     );
 
-    std::cout << "[Tintide Step 1C - Live Win11 Desktop Sensing Active]\n";
-    std::cout << "  Taskbar  : " << initialMetrics.widthPx << "x" << initialMetrics.heightPx
-              << " px (" << initialMetrics.logicalWidth << "x" << initialMetrics.logicalHeight << " logical @ "
-              << (initialMetrics.dpi * 100u / 96u) << "% DPI)\n";
-    std::cout << "  Theme    : " << (ctx.themeSensor.IsLightTheme() ? "Light taskbar (dark text)" : "Dark taskbar (white text)") << " (live registry watch)\n";
-    std::cout << "  Shader   : " << tintide::Logger::WideToUtf8(shaderPath.wstring()) << " (hot-reload ~0.1s)\n";
-    std::cout << "  Config   : " << tintide::Logger::WideToUtf8(configPath.wstring()) << " (hot-reload ~0.1s)\n";
-    std::cout << "  Host Log : " << tintide::Logger::WideToUtf8(tintide::Logger::Instance().LogFilePath().wstring()) << "\n";
-    std::cout << "  TAP  Log : " << tintide::Logger::WideToUtf8(tintide::TapBridge::GetTapLogPath().wstring()) << "\n";
-    std::cout << "  Exit     : Press Ctrl+C to exit cleanly and restore the native Windows 11 taskbar.\n";
-
-    // Dedicated render thread paced by DwmFlush() — UI/sensor message pump never blocks.
+    // Dedicated render thread driven by 3-tier adaptive FramePacer (60 / 30 / 0 fps event sleep).
     std::jthread renderThread([&ctx, &configStore, &tideSim, &pigmentSim, initialConfig, initialSnapshot](
                                   std::stop_token stopToken) {
+        std::atomic<bool> stopFlag{false};
+        std::stop_callback stopWake(stopToken, [&ctx, &stopFlag]() {
+            stopFlag.store(true, std::memory_order_release);
+            ctx.framePacer.Wake();
+        });
+
         tintide::AppConfig activeConfig = initialConfig;
         std::uint64_t seenConfigGen = 0;
         configStore.PollLatest(seenConfigGen, activeConfig);
@@ -445,13 +749,21 @@ int wmain(int argc, wchar_t* argv[]) {
         std::uint64_t seenSurfaceGen = 0;
         ctx.snapshotChannel.PollSurfaceSpec(seenSurfaceGen, activeSurface);
 
+        std::uint64_t seenShaderGen = ctx.shaderReloadGen.load(std::memory_order_acquire);
+
         bool wasSuppressed = activeSnapshot.isSuppressed;
+        bool clearedForSleep = activeSnapshot.isSuppressed;
+        bool wokeFromSleep = false;
         auto lastFrameTime = std::chrono::steady_clock::now();
 
         while (!stopToken.stop_requested()) {
-            const auto now = std::chrono::steady_clock::now();
-            const float dt = std::chrono::duration<float>(now - lastFrameTime).count();
-            lastFrameTime = now;
+            const auto frameStart = std::chrono::steady_clock::now();
+            float dt = std::chrono::duration<float>(frameStart - lastFrameTime).count();
+            lastFrameTime = frameStart;
+            if (wokeFromSleep) {
+                dt = 1.0f / 60.0f;
+                wokeFromSleep = false;
+            }
 
             if (configStore.PollLatest(seenConfigGen, activeConfig)) {
                 pigmentSim.SetTargetPreset(activeConfig.colorPreset);
@@ -471,54 +783,112 @@ int wmain(int argc, wchar_t* argv[]) {
                         activeSurface.logicalWidth,
                         activeSurface.logicalHeight
                     );
+                    clearedForSleep = false;
+                }
+            }
+
+            const std::uint64_t curShaderGen = ctx.shaderReloadGen.load(std::memory_order_acquire);
+            if (curShaderGen != seenShaderGen) {
+                seenShaderGen = curShaderGen;
+                if (!activeSnapshot.isSuppressed) {
+                    clearedForSleep = false;
                 }
             }
 
             if (activeSnapshot.isSuppressed) {
-                if (!wasSuppressed) {
+                if (!clearedForSleep) {
                     std::lock_guard<std::mutex> lock(ctx.renderMutex);
                     if (ctx.renderer.IsReady()) {
                         ctx.renderer.RenderClearTransparent();
                     }
-                    wasSuppressed = true;
+                    clearedForSleep = true;
                 }
-            } else {
-                wasSuppressed = false;
-                tintide::RenderFrame frame{};
-                tideSim.Step(dt, activeSnapshot, activeConfig, frame);
-                pigmentSim.Step(dt, activeConfig, frame);
+                wasSuppressed = true;
 
-                {
+                const auto paceRes = ctx.framePacer.WaitForNextFrame(
+                    tintide::FrameRateTier::Sleep0Fps,
+                    frameStart,
+                    stopFlag,
+                    ctx.CurrentSleepReason()
+                );
+                if (paceRes == tintide::render::PaceResult::WokenFromSleep) {
+                    wokeFromSleep = true;
+                    lastFrameTime = std::chrono::steady_clock::now();
+                }
+                continue;
+            }
+
+            if (wasSuppressed) {
+                tideSim.Reset();
+                pigmentSim.Reset(activeConfig.colorPreset, false);
+                wasSuppressed = false;
+                clearedForSleep = false;
+                dt = 1.0f / 60.0f;
+            }
+
+            tintide::RenderFrame frame{};
+            tideSim.Step(dt, activeSnapshot, activeConfig, frame);
+            pigmentSim.Step(dt, activeConfig, frame);
+
+            if (frame.targetFpsTier == tintide::FrameRateTier::Sleep0Fps) {
+                if (!clearedForSleep) {
                     std::lock_guard<std::mutex> lock(ctx.renderMutex);
                     ctx.lastFrame = frame;
                     ctx.lastConfig = activeConfig;
                     if (ctx.renderer.IsReady()) {
-                        ctx.renderer.RenderRiver(frame, activeConfig);
+                        ctx.renderer.RenderClearTransparent();
                     }
+                    clearedForSleep = true;
+                }
+
+                const auto paceRes = ctx.framePacer.WaitForNextFrame(
+                    tintide::FrameRateTier::Sleep0Fps,
+                    frameStart,
+                    stopFlag,
+                    "idle-no-shoreline"
+                );
+                if (paceRes == tintide::render::PaceResult::WokenFromSleep) {
+                    wokeFromSleep = true;
+                    lastFrameTime = std::chrono::steady_clock::now();
+                }
+                continue;
+            }
+
+            clearedForSleep = false;
+            {
+                std::lock_guard<std::mutex> lock(ctx.renderMutex);
+                ctx.lastFrame = frame;
+                ctx.lastConfig = activeConfig;
+                if (ctx.renderer.IsReady()) {
+                    ctx.renderer.RenderRiver(frame, activeConfig);
                 }
             }
 
-            const HRESULT hrFlush = ::DwmFlush();
-            if (FAILED(hrFlush)) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(16));
-            }
+            ctx.framePacer.WaitForNextFrame(frame.targetFpsTier, frameStart, stopFlag);
         }
     });
 
-    // Main UI / sensor message pump
+    // Main UI / sensor / tray message pump
     MSG msg{};
     while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
         ::TranslateMessage(&msg);
         ::DispatchMessageW(&msg);
     }
 
-    tintide::LogInfo("Main", "Shutdown requested; stopping sensors, watchers, render thread, and detaching TAP.");
+    tintide::LogInfo("Main", "Shutdown requested; stopping tray, sensors, watchers, render thread, and detaching TAP.");
+    if (ctx.qunsRecheckTimerArmed) {
+        ::KillTimer(hostHwnd, kTimerQunsRecheck);
+        ctx.qunsRecheckTimerArmed = false;
+    }
+
+    ctx.trayIcon.Shutdown();
     ctx.windowSensor.Stop();
     ctx.themeSensor.Stop();
     shaderWatcher.Stop();
     configStore.Stop();
 
     renderThread.request_stop();
+    ctx.framePacer.Wake();
     if (renderThread.joinable()) {
         renderThread.join();
     }
@@ -529,10 +899,12 @@ int wmain(int argc, wchar_t* argv[]) {
         ctx.renderer.FlushDebugMessages();
     }
 
+    displayPowerNotify.Reset();
+    wtsNotify.Reset();
     ::DestroyWindow(hostHwnd);
-    ::UnregisterClassW(kHostWindowClass, wc.hInstance);
+    ::UnregisterClassW(kHostWindowClass, hInstance);
 
-    tintide::LogInfo("Main", "Tintide Step 1C exited cleanly.");
+    tintide::LogInfo("Main", "Tintide Step 1D exited cleanly.");
     tintide::Logger::Instance().Shutdown();
     return 0;
 }

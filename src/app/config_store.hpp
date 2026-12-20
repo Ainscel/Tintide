@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 
 namespace tintide {
@@ -21,6 +22,7 @@ public:
     ConfigStore& operator=(const ConfigStore&) = delete;
 
     bool Initialize(const std::filesystem::path& configPath);
+    void SetOnConfigChanged(std::function<void()> callback);
     void Stop();
 
     [[nodiscard]] AppConfig CurrentConfig() const;
@@ -29,11 +31,14 @@ public:
 
 private:
     bool ApplyJsonText(std::string_view jsonText, bool isHotReload);
+    void NotifyConfigChanged() const;
 
     std::filesystem::path configPath_;
     mutable std::mutex mutex_;
     AppConfig config_{};
     std::atomic<std::uint64_t> generation_{0};
+    mutable std::mutex callbackMutex_;
+    std::function<void()> onConfigChanged_;
     FileWatcher watcher_;
 };
 

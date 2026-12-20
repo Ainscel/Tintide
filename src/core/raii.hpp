@@ -250,6 +250,142 @@ private:
     BSTR value_ = nullptr;
 };
 
+class UniqueIcon {
+public:
+    UniqueIcon() noexcept = default;
+    explicit UniqueIcon(HICON icon) noexcept : icon_(icon) {}
+    ~UniqueIcon() noexcept { Reset(); }
+
+    UniqueIcon(const UniqueIcon&) = delete;
+    UniqueIcon& operator=(const UniqueIcon&) = delete;
+
+    UniqueIcon(UniqueIcon&& other) noexcept
+        : icon_(std::exchange(other.icon_, nullptr)) {}
+
+    UniqueIcon& operator=(UniqueIcon&& other) noexcept {
+        if (this != &other) {
+            Reset();
+            icon_ = std::exchange(other.icon_, nullptr);
+        }
+        return *this;
+    }
+
+    void Reset(HICON newIcon = nullptr) noexcept {
+        if (icon_ != nullptr) {
+            ::DestroyIcon(icon_);
+        }
+        icon_ = newIcon;
+    }
+
+    [[nodiscard]] HICON Get() const noexcept { return icon_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return icon_ != nullptr; }
+
+private:
+    HICON icon_ = nullptr;
+};
+
+class UniqueMenu {
+public:
+    UniqueMenu() noexcept = default;
+    explicit UniqueMenu(HMENU menu) noexcept : menu_(menu) {}
+    ~UniqueMenu() noexcept { Reset(); }
+
+    UniqueMenu(const UniqueMenu&) = delete;
+    UniqueMenu& operator=(const UniqueMenu&) = delete;
+
+    UniqueMenu(UniqueMenu&& other) noexcept
+        : menu_(std::exchange(other.menu_, nullptr)) {}
+
+    UniqueMenu& operator=(UniqueMenu&& other) noexcept {
+        if (this != &other) {
+            Reset();
+            menu_ = std::exchange(other.menu_, nullptr);
+        }
+        return *this;
+    }
+
+    void Reset(HMENU newMenu = nullptr) noexcept {
+        if (menu_ != nullptr) {
+            ::DestroyMenu(menu_);
+        }
+        menu_ = newMenu;
+    }
+
+    [[nodiscard]] HMENU Get() const noexcept { return menu_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return menu_ != nullptr; }
+
+private:
+    HMENU menu_ = nullptr;
+};
+
+class UniqueGdiObject {
+public:
+    UniqueGdiObject() noexcept = default;
+    explicit UniqueGdiObject(HGDIOBJ obj) noexcept : obj_(obj) {}
+    ~UniqueGdiObject() noexcept { Reset(); }
+
+    UniqueGdiObject(const UniqueGdiObject&) = delete;
+    UniqueGdiObject& operator=(const UniqueGdiObject&) = delete;
+
+    UniqueGdiObject(UniqueGdiObject&& other) noexcept
+        : obj_(std::exchange(other.obj_, nullptr)) {}
+
+    UniqueGdiObject& operator=(UniqueGdiObject&& other) noexcept {
+        if (this != &other) {
+            Reset();
+            obj_ = std::exchange(other.obj_, nullptr);
+        }
+        return *this;
+    }
+
+    void Reset(HGDIOBJ newObj = nullptr) noexcept {
+        if (obj_ != nullptr) {
+            ::DeleteObject(obj_);
+        }
+        obj_ = newObj;
+    }
+
+    [[nodiscard]] HGDIOBJ Get() const noexcept { return obj_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return obj_ != nullptr; }
+
+private:
+    HGDIOBJ obj_ = nullptr;
+};
+
+class UniquePowerNotify {
+public:
+    UniquePowerNotify() noexcept = default;
+    explicit UniquePowerNotify(HPOWERNOTIFY handle) noexcept : handle_(handle) {}
+    ~UniquePowerNotify() noexcept { Reset(); }
+
+    UniquePowerNotify(const UniquePowerNotify&) = delete;
+    UniquePowerNotify& operator=(const UniquePowerNotify&) = delete;
+
+    UniquePowerNotify(UniquePowerNotify&& other) noexcept
+        : handle_(std::exchange(other.handle_, nullptr)) {}
+
+    UniquePowerNotify& operator=(UniquePowerNotify&& other) noexcept {
+        if (this != &other) {
+            Reset();
+            handle_ = std::exchange(other.handle_, nullptr);
+        }
+        return *this;
+    }
+
+    void Reset(HPOWERNOTIFY newHandle = nullptr) noexcept {
+        if (handle_ != nullptr) {
+            ::UnregisterPowerSettingNotification(handle_);
+        }
+        handle_ = newHandle;
+    }
+
+    [[nodiscard]] HPOWERNOTIFY Get() const noexcept { return handle_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return handle_ != nullptr; }
+
+private:
+    HPOWERNOTIFY handle_ = nullptr;
+};
+
 class CoInitGuard {
 public:
     explicit CoInitGuard(DWORD coInitFlags = COINIT_APARTMENTTHREADED) noexcept
