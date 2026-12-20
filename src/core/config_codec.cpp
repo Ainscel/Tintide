@@ -444,6 +444,26 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
                     return result;
                 }
                 result.config.enableTrayClamp = val;
+            } else if (key == "colorMode") {
+                std::string val;
+                if (!reader.ParseString(val)) {
+                    result.error = reader.Error();
+                    return result;
+                }
+                if (val == "live" || val == "preset") {
+                    result.config.colorMode = val;
+                } else {
+                    result.warnings.push_back(
+                        "Unknown colorMode '" + val + "', falling back to '" + result.config.colorMode + "'."
+                    );
+                }
+            } else if (key == "wallpaperSampleAboveTaskbar") {
+                bool val = true;
+                if (!reader.ParseBool(val)) {
+                    result.error = reader.Error();
+                    return result;
+                }
+                result.config.wallpaperSampleAboveTaskbar = val;
             } else if (key == "colorPreset") {
                 std::string val;
                 if (!reader.ParseString(val)) {
@@ -500,6 +520,8 @@ std::string SerializeConfigJson(const AppConfig& config) {
     oss << "  \"enableShoreline\": " << (config.enableShoreline ? "true" : "false") << ",\n";
     oss << "  \"enableBowWave\": " << (config.enableBowWave ? "true" : "false") << ",\n";
     oss << "  \"enableTrayClamp\": " << (config.enableTrayClamp ? "true" : "false") << ",\n";
+    oss << "  \"colorMode\": " << EscapeJsonString(config.colorMode) << ",\n";
+    oss << "  \"wallpaperSampleAboveTaskbar\": " << (config.wallpaperSampleAboveTaskbar ? "true" : "false") << ",\n";
     oss << "  \"colorPreset\": " << EscapeJsonString(config.colorPreset) << "\n";
     oss << "}\n";
     return oss.str();

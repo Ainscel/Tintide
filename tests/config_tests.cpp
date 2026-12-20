@@ -32,6 +32,11 @@ void TestDefaultRoundTrip() {
     Check(res.config.enableShoreline == defaults.enableShoreline, "RoundTrip: enableShoreline mismatch.");
     Check(res.config.enableBowWave == defaults.enableBowWave, "RoundTrip: enableBowWave mismatch.");
     Check(res.config.enableTrayClamp == defaults.enableTrayClamp, "RoundTrip: enableTrayClamp mismatch.");
+    Check(res.config.colorMode == defaults.colorMode, "RoundTrip: colorMode mismatch.");
+    Check(
+        res.config.wallpaperSampleAboveTaskbar == defaults.wallpaperSampleAboveTaskbar,
+        "RoundTrip: wallpaperSampleAboveTaskbar mismatch."
+    );
     Check(res.config.colorPreset == defaults.colorPreset, "RoundTrip: colorPreset mismatch.");
 }
 
@@ -63,14 +68,18 @@ void TestRangeClampingAndWarnings() {
     const std::string outOfRangeJson = R"JSON({
         "flowSpeed": 9.5,
         "laziness": 0.05,
+        "colorMode": "rainbow",
+        "wallpaperSampleAboveTaskbar": false,
         "colorPreset": "neon"
     })JSON";
 
     const tintide::ConfigParseResult res = tintide::ParseConfigJson(outOfRangeJson);
     Check(res.ok, "RangeClamp: structurally valid JSON should parse with warnings: " + res.error);
-    Check(res.warnings.size() == 3, "RangeClamp: expected exactly 3 warnings for clamped/unknown values.");
+    Check(res.warnings.size() == 4, "RangeClamp: expected exactly 4 warnings for clamped/unknown values.");
     Check(Near(res.config.flowSpeed, 1.00f), "RangeClamp: flowSpeed should clamp to 1.00.");
     Check(Near(res.config.laziness, 0.40f), "RangeClamp: laziness should clamp to 0.40.");
+    Check(res.config.colorMode == "live", "RangeClamp: unknown colorMode should fall back to default 'live'.");
+    Check(!res.config.wallpaperSampleAboveTaskbar, "RangeClamp: wallpaperSampleAboveTaskbar should parse false.");
     Check(res.config.colorPreset == "white", "RangeClamp: unknown colorPreset should fall back to default 'white'.");
 }
 

@@ -376,6 +376,43 @@ void TestQunsSuppressionPolicyAndFalsePositiveRejection() {
     SENSOR_EXPECT(!res.hasMaximizedWindow);
     SENSOR_EXPECT(res.fullscreenCoverWindowId == 0);
     SENSOR_EXPECT(res.dippedWindows.empty());
+    SENSOR_EXPECT(res.primaryPigmentTarget.id == 0);
+}
+
+void TestPigmentTargetPriorityAndDualSplitTracking() {
+    const auto geom = Make125DpiGeometry();
+    tintide::sensors::WindowVelocityTracker vel;
+
+    // 1. Multiple dipped small windows: foreground dipped window takes priority over higher-Z non-foreground
+    {
+        std::vector<tintide::sensors::ObservedWindow> windows = {
+            {101, {100, 600, 700, 1050}, false, false, false, false}, // top Z, dipped, not foreground
+            {102, {900, 620, 1500, 1060}, false, true, false, false}, // lower Z, dipped, FOREGROUND
+            {999, {0, 0, 1920, 1080}, false, false, false, true}
+        };
+        const auto res = tintide::sensors::EvaluateDesktopWindows(windows, geom, vel, 1.0, false);
+        SENSOR_EXPECT(!res.hasMaximizedWindow);
+        SENSOR_EXPECT(!res.hasDualSplit);
+        SENSOR_EXPECT(res.primaryPigmentTarget.id == 102);
+        SENSOR_EXPECT(res.primaryPigmentTarget.isDippedSmallWindow);
+    }
+
+    // 2. Side-by-side Win11 dual split screen: merges into full bar while recording both panes & splitBoundaryX
+    {
+        std::vector<tintide::sensors::ObservedWindow> windows = {
+            {201, {0, 0, 960, 1020}, false, false, false, false},     // Left snapped
+            {202, {960, 0, 1920, 1020}, false, true, false, false},   // Right snapped (FOREGROUND)
+            {999, {0, 0, 1920, 1080}, false, false, false, true}
+        };
+        const auto res = tintide::sensors::EvaluateDesktopWindows(windows, geom, vel, 2.0, false);
+        SENSOR_EXPECT(res.hasMaximizedWindow);
+        SENSOR_EXPECT(res.hasDualSplit);
+        SENSOR_EXPECT(std::abs(res.splitBoundaryX - 0.5f) < 0.02f);
+        SENSOR_EXPECT(res.primaryPigmentTarget.id == 202);
+        SENSOR_EXPECT(res.secondaryPigmentTarget.id == 201);
+        SENSOR_EXPECT(res.primaryPigmentTarget.isSnapped);
+        SENSOR_EXPECT(res.secondaryPigmentTarget.isSnapped);
+    }
 }
 
 } // namespace
@@ -390,9 +427,10 @@ int main() {
     TestPostMaximizeTransientGlitchAbsorption();
     TestSteadyExitAndImmediateNonDesktopTransitions();
     TestQunsSuppressionPolicyAndFalsePositiveRejection();
+    TestPigmentTargetPriorityAndDualSplitTracking();
 
     if (gFailures == 0) {
-        std::cout << "[PASS] All sensor_tests passed (9 suites).\n";
+        std::cout << "[PASS] All sensor_tests passed (10 suites).\n";
         return 0;
     }
     std::cerr << "[FAIL] sensor_tests failed with " << gFailures << " failure(s).\n";

@@ -80,6 +80,10 @@ struct DesktopSnapshot {
     std::uint32_t taskbarHeightPx = 48;
     std::vector<DippedWindow> dippedWindows;
     std::string colorPreset = "white";
+    bool hasLiveWallpaperPalette = false;
+    WallpaperPalette liveWallpaperPalette{};
+    bool hasLiveWindowPalette = false;
+    WindowPalette liveWindowPalette{};
     float mouseX = 0.5f;
     float mouseEnergy = 0.0f;          // Reserved; fixed to 0.0 in Stage 1
 };

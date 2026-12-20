@@ -185,6 +185,9 @@ DesktopClassification EvaluateDesktopWindows(
     const float tbLogicalH = static_cast<float>(tbHeight) / dpiScale;
 
     std::vector<NormSpan> snappedSpans;
+    std::vector<PigmentTargetWindow> maximizedTargets;
+    std::vector<PigmentTargetWindow> snappedTargets;
+    std::vector<PigmentTargetWindow> dippedTargets;
     std::vector<std::uint64_t> activeDipIds;
 
     for (const ObservedWindow& win : zOrderedWindows) {
@@ -246,6 +249,16 @@ DesktopClassification EvaluateDesktopWindows(
             if (result.primaryMaximizedWindowId == 0) {
                 result.primaryMaximizedWindowId = win.id;
             }
+            maximizedTargets.push_back(PigmentTargetWindow{
+                win.id,
+                win.bounds,
+                leftNorm,
+                rightNorm,
+                false,
+                false,
+                true,
+                win.isForeground
+            });
             continue;
         }
 
@@ -265,6 +278,16 @@ DesktopClassification EvaluateDesktopWindows(
 
             if (tallEnough && (touchesTop || (touchesSide && wideEnough))) {
                 snappedSpans.push_back(NormSpan{leftNorm, rightNorm});
+                snappedTargets.push_back(PigmentTargetWindow{
+                    win.id,
+                    win.bounds,
+                    leftNorm,
+                    rightNorm,
+                    false,
+                    true,
+                    false,
+                    win.isForeground
+                });
                 continue;
             }
         }
@@ -290,6 +313,16 @@ DesktopClassification EvaluateDesktopWindows(
                 dip.vyPixels = vyLogical;
                 dip.isSnapped = false;
                 result.dippedWindows.push_back(dip);
+                dippedTargets.push_back(PigmentTargetWindow{
+                    win.id,
+                    win.bounds,
+                    leftNorm,
+                    rightNorm,
+                    true,
+                    false,
+                    false,
+                    win.isForeground
+                });
             }
         }
     }
@@ -343,6 +376,88 @@ DesktopClassification EvaluateDesktopWindows(
     if (result.hasMaximizedWindow) {
         result.dippedWindows.clear();
         result.snappedSpanCount = 0;
+    }
+
+    // Dual-slot-ready pigment source selection (Step 2A-1 reads primaryPigmentTarget;
+    // Step 2A-2 enables secondaryPigmentTarget + splitBoundaryX for cross-braided split-screen).
+    auto pickActiveOrTop = [](const std::vector<PigmentTargetWindow>& list) -> PigmentTargetWindow {
+        for (const auto& t : list) {
+            if (t.isForeground) {
+                return t;
+            }
+        }
+        return list.front();
+    };
+
+    // Detect clean side-by-side dual snapped windows (Win11 Left + Right split screen)
+    // by keeping highest-Z non-overlapping snapped windows sorted left-to-right.
+    std::vector<PigmentTargetWindow> visibleSnapped;
+    for (const auto& candidate : snappedTargets) {
+        bool occludedByHigher = false;
+        for (const auto& kept : visibleSnapped) {
+            const float overlap = std::min(candidate.rightNorm, kept.rightNorm) -
+                                  std::max(candidate.leftNorm, kept.leftNorm);
+            const float candSpan = std::max(0.01f, candidate.rightNorm - candidate.leftNorm);
+            if (overlap > candSpan * 0.45f) {
+                occludedByHigher = true;
+                break;
+            }
+        }
+        if (!occludedByHigher) {
+            visibleSnapped.push_back(candidate);
+        }
+    }
+
+    if (!maximizedTargets.empty()) {
+        // True maximized window covers the entire work area; topmost maximized wins.
+        result.primaryPigmentTarget = maximizedTargets.front();
+    } else if (visibleSnapped.size() >= 2) {
+        // Side-by-side split screen: sort leftmost & rightmost visible snapped panes.
+        auto leftRight = visibleSnapped;
+        std::sort(leftRight.begin(), leftRight.end(), [](const PigmentTargetWindow& a, const PigmentTargetWindow& b) {
+            return a.leftNorm < b.leftNorm;
+        });
+        const PigmentTargetWindow& leftPane = leftRight.front();
+        const PigmentTargetWindow& rightPane = leftRight.back();
+        if (leftPane.id != rightPane.id && leftPane.rightNorm <= rightPane.leftNorm + 0.08f) {
+            result.hasDualSplit = true;
+            result.splitBoundaryX = Clamp01(0.5f * (leftPane.rightNorm + rightPane.leftNorm));
+            if (rightPane.isForeground && !leftPane.isForeground) {
+                result.primaryPigmentTarget = rightPane;
+                result.secondaryPigmentTarget = leftPane;
+            } else {
+                result.primaryPigmentTarget = leftPane;
+                result.secondaryPigmentTarget = rightPane;
+            }
+        } else {
+            result.primaryPigmentTarget = pickActiveOrTop(visibleSnapped);
+        }
+    } else if (!dippedTargets.empty() || !visibleSnapped.empty()) {
+        // Unified rule: foreground dipped/snapped window takes priority; otherwise topmost Z-order.
+        bool pickedForeground = false;
+        for (const auto& d : dippedTargets) {
+            if (d.isForeground) {
+                result.primaryPigmentTarget = d;
+                pickedForeground = true;
+                break;
+            }
+        }
+        if (!pickedForeground) {
+            for (const auto& s : visibleSnapped) {
+                if (s.isForeground) {
+                    result.primaryPigmentTarget = s;
+                    pickedForeground = true;
+                    break;
+                }
+            }
+        }
+        if (!pickedForeground) {
+            if (!visibleSnapped.empty()) {
+                result.primaryPigmentTarget = visibleSnapped.front();
+            } else {
+                result.primaryPigmentTarget = dippedTargets.front();
+            }
+        }
     }
 
     return result;

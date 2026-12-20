@@ -16,7 +16,11 @@ public:
     void Reset(std::string_view initialPreset = "white", bool initiallyPresent = false);
     void SetTargetPreset(std::string_view presetName);
     void SetTargetPalette(const WindowPalette& target) noexcept;
+    void ResetWallpaperPalette(const WallpaperPalette& palette) noexcept;
+    void SetTargetWallpaperPalette(const WallpaperPalette& target) noexcept;
     void Step(float dt, const AppConfig& config, RenderFrame& outFrame) noexcept;
+
+    [[nodiscard]] static float ComputeWallpaperSmoothingTau(const AppConfig& config) noexcept;
 
     [[nodiscard]] float SwapProgress() const noexcept { return inProgress_; }
     [[nodiscard]] float InProgress() const noexcept { return inProgress_; }
@@ -25,6 +29,8 @@ public:
     [[nodiscard]] float PrevSeed() const noexcept { return prevSeed_; }
     [[nodiscard]] float CurrSeed() const noexcept { return currSeed_; }
     [[nodiscard]] const std::string& CurrentPreset() const noexcept { return currentPreset_; }
+    [[nodiscard]] const WallpaperPalette& CurrentWallpaper() const noexcept { return currentWallpaper_; }
+    [[nodiscard]] const WallpaperPalette& TargetWallpaper() const noexcept { return targetWallpaper_; }
 
 private:
     float NextRandomUnit() noexcept;
@@ -41,6 +47,8 @@ private:
     bool outflowIsExit_ = true;
     float prevSeed_ = 0.0f;
     float currSeed_ = 0.0f;
+    WallpaperPalette currentWallpaper_{};
+    WallpaperPalette targetWallpaper_{};
     std::uint32_t rngState_ = 0x5069676Du;
 };
 

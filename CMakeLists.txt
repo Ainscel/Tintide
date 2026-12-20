@@ -63,6 +63,15 @@ target_link_libraries(tintide_window_classifier PUBLIC tintide_core_types)
 tintide_apply_warnings(tintide_window_classifier)
 
 # ---------------------------------------------------------------------------
+# 2d. Pure C++20 OKLab palette extractor & debouncer (ZERO Windows headers)
+# ---------------------------------------------------------------------------
+add_library(tintide_palette_extractor STATIC
+  src/sensors/palette_extractor.cpp
+)
+target_link_libraries(tintide_palette_extractor PUBLIC tintide_core_types)
+tintide_apply_warnings(tintide_palette_extractor)
+
+# ---------------------------------------------------------------------------
 # 3. Host structured logger & Win32 RAII helpers
 # ---------------------------------------------------------------------------
 add_library(tintide_logger STATIC
@@ -120,6 +129,7 @@ add_executable(Tintide WIN32
   src/render/d3d_renderer.cpp
   src/render/frame_pacer.cpp
   src/render/shader_watcher.cpp
+  src/sensors/color_sampler.cpp
   src/sensors/taskbar_tracker.cpp
   src/sensors/theme_sensor.cpp
   src/sensors/wallpaper_probe.cpp
@@ -130,6 +140,7 @@ target_link_libraries(Tintide PRIVATE
   tintide_sim
   tintide_config_codec
   tintide_window_classifier
+  tintide_palette_extractor
   tintide_logger
   advapi32.lib
   d3d11.lib
@@ -213,3 +224,11 @@ target_compile_definitions(pacer_tests PRIVATE
 tintide_apply_warnings(pacer_tests)
 
 add_test(NAME pacer_tests COMMAND pacer_tests)
+
+add_executable(palette_tests
+  tests/palette_tests.cpp
+)
+target_link_libraries(palette_tests PRIVATE tintide_palette_extractor)
+tintide_apply_warnings(palette_tests)
+
+add_test(NAME palette_tests COMMAND palette_tests)

@@ -834,6 +834,58 @@ void TestUserPauseGracefulDrainAndResume() {
     AssertFrameFiniteAndBounded(frame);
 }
 
+void TestWallpaperPaletteLowPassSmoothingAndTauClamping() {
+    tintide::AppConfig fastCfg{};
+    fastCfg.flowSpeed = 1.0f;
+    fastCfg.laziness = 0.4f;
+    const float tauFast = tintide::sim::PigmentSim::ComputeWallpaperSmoothingTau(fastCfg);
+
+    tintide::AppConfig defaultCfg{};
+    const float tauDefault = tintide::sim::PigmentSim::ComputeWallpaperSmoothingTau(defaultCfg);
+
+    tintide::AppConfig slowCfg{};
+    slowCfg.flowSpeed = 0.1f;
+    slowCfg.laziness = 1.6f;
+    const float tauSlow = tintide::sim::PigmentSim::ComputeWallpaperSmoothingTau(slowCfg);
+
+    TINTIDE_EXPECT(tauFast >= 0.9f && tauFast <= 3.5f);
+    TINTIDE_EXPECT(tauDefault >= 1.6f && tauDefault <= 2.0f);
+    TINTIDE_EXPECT(tauSlow >= 0.9f && tauSlow <= 3.5f);
+    TINTIDE_EXPECT(tauFast < tauDefault && tauDefault < tauSlow);
+
+    tintide::sim::PigmentSim pigment(1401u);
+    const tintide::WallpaperPalette initialWp{};
+    pigment.ResetWallpaperPalette(initialWp);
+
+    const tintide::WallpaperPalette warmTarget{
+        {0.42f, 0.22f, 0.16f},
+        {0.62f, 0.36f, 0.24f},
+        {0.84f, 0.64f, 0.50f},
+        {0.70f, 0.44f, 0.36f},
+        {0.92f, 0.78f, 0.60f}
+    };
+    pigment.SetTargetWallpaperPalette(warmTarget);
+
+    tintide::RenderFrame frame{};
+    // After 1 frame: smooth gradual start, never snaps instantly
+    pigment.Step(1.0f / 60.0f, defaultCfg, frame);
+    TINTIDE_EXPECT(frame.wallpaper.blue.r > initialWp.blue.r && frame.wallpaper.blue.r < warmTarget.blue.r - 0.25f);
+
+    // After ~1.8s (1 time constant): ~63% of the way to target
+    for (int i = 0; i < 107; ++i) {
+        pigment.Step(1.0f / 60.0f, defaultCfg, frame);
+    }
+    const float frac1Tau = (frame.wallpaper.blue.r - initialWp.blue.r) / (warmTarget.blue.r - initialWp.blue.r);
+    TINTIDE_EXPECT(frac1Tau > 0.55f && frac1Tau < 0.72f);
+
+    // After ~12s: converges cleanly to exact target
+    for (int i = 0; i < 720; ++i) {
+        pigment.Step(1.0f / 60.0f, defaultCfg, frame);
+    }
+    TINTIDE_EXPECT(std::abs(frame.wallpaper.blue.r - warmTarget.blue.r) < 0.002f);
+    TINTIDE_EXPECT(std::abs(frame.wallpaper.skyMist.r - warmTarget.skyMist.r) < 0.002f);
+}
+
 } // namespace
 
 int main() {
@@ -853,9 +905,10 @@ int main() {
     TestSnappedHalfScreenExitSpatialIsolation();
     TestLeftEdgeRisesWithoutBoundaryStall();
     TestUserPauseGracefulDrainAndResume();
+    TestWallpaperPaletteLowPassSmoothingAndTauClamping();
 
     if (gFailures == 0) {
-        std::cout << "[PASS] All tintide_sim unit tests passed (16 suites).\n";
+        std::cout << "[PASS] All tintide_sim unit tests passed (17 suites).\n";
         return 0;
     }
     std::cerr << "[FAIL] " << gFailures << " assertion(s) failed.\n";

@@ -66,6 +66,17 @@ enum class UserNotificationState : std::uint8_t {
     bool foregroundIsRealAppWindow
 ) noexcept;
 
+struct PigmentTargetWindow {
+    std::uint64_t id = 0;
+    RectI bounds{};
+    float leftNorm = 0.0f;
+    float rightNorm = 0.0f;
+    bool isDippedSmallWindow = false;
+    bool isSnapped = false;
+    bool isMaximized = false;
+    bool isForeground = false;
+};
+
 struct DesktopClassification {
     bool hasMaximizedWindow = false;
     bool isSuppressed = false;
@@ -73,6 +84,10 @@ struct DesktopClassification {
     std::size_t snappedSpanCount = 0;
     std::uint64_t primaryMaximizedWindowId = 0;
     std::uint64_t fullscreenCoverWindowId = 0;
+    PigmentTargetWindow primaryPigmentTarget{};
+    PigmentTargetWindow secondaryPigmentTarget{};
+    bool hasDualSplit = false;
+    float splitBoundaryX = 0.5f;
     std::vector<DippedWindow> dippedWindows;
 };
 

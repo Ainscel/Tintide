@@ -8,6 +8,7 @@
 #include "render/d3d_renderer.hpp"
 #include "render/frame_pacer.hpp"
 #include "render/shader_watcher.hpp"
+#include "sensors/color_sampler.hpp"
 #include "sensors/taskbar_tracker.hpp"
 #include "sensors/theme_sensor.hpp"
 #include "sensors/wallpaper_probe.hpp"
@@ -38,6 +39,8 @@ constexpr wchar_t kSingleInstanceMutex[] = L"Local\\Tintide_SingleInstance_Mutex
 
 constexpr UINT kMsgThemeChanged = WM_APP + 1;
 constexpr UINT kMsgTrayIcon = WM_APP + 2;
+constexpr UINT kMsgLiveColorsUpdated = WM_APP + 3;
+constexpr UINT kMsgConfigChanged = WM_APP + 4;
 
 constexpr UINT_PTR kTimerRemount = 1;
 constexpr UINT_PTR kTimerSensorCoalesce = 2;
@@ -168,11 +171,20 @@ struct HostContext {
     tintide::TaskbarTracker taskbarTracker;
     tintide::sensors::ThemeSensor themeSensor;
     tintide::sensors::WindowSensor windowSensor;
+    tintide::sensors::ColorSampler colorSampler;
+    tintide::ConfigStore* configStore = nullptr;
     tintide::TrayIcon trayIcon;
     tintide::sensors::DesktopClassification latestClassification{};
     tintide::SuppressionFlags suppression{};
     bool qunsRecheckTimerArmed = false;
     int remountAttemptsRemaining = 0;
+
+    // Live palette bridge (written on ColorSampler MTA thread, read on UI thread)
+    mutable std::mutex liveColorMutex;
+    bool hasLiveWallpaperPalette = false;
+    tintide::WallpaperPalette liveWallpaperPalette{};
+    bool hasLiveWindowPalette = false;
+    tintide::WindowPalette liveWindowPalette{};
 
     // Thread-safe UI -> Render snapshot bridge & adaptive event-sleep pacer
     tintide::SnapshotChannel snapshotChannel;
@@ -215,6 +227,19 @@ void UpdateQunsRecheckTimer(HWND hwnd, HostContext& ctx) {
     }
 }
 
+void SyncColorSamplerRequest(HostContext& ctx, bool forceImmediateWindow = false, bool forceImmediateWallpaper = false) {
+    tintide::sensors::ColorSamplerRequest req{};
+    const tintide::AppConfig cfg = (ctx.configStore != nullptr)
+        ? ctx.configStore->CurrentConfig()
+        : ctx.lastConfig;
+    req.liveEnabled = (cfg.colorMode == "live");
+    req.isSleeping = ctx.suppression.IsDisplayFrozen() || ctx.suppression.IsUserPaused();
+    req.sampleAboveTaskbar = cfg.wallpaperSampleAboveTaskbar;
+    req.taskbarGeom = tintide::TaskbarTracker::ToGeometry(ctx.taskbarTracker.CurrentMetrics());
+    req.primaryWindow = ctx.latestClassification.primaryPigmentTarget;
+    ctx.colorSampler.UpdateRequest(req, forceImmediateWindow, forceImmediateWallpaper);
+}
+
 void PublishCurrentSnapshot(HostContext& ctx) {
     const tintide::TaskbarMetrics& m = ctx.taskbarTracker.CurrentMetrics();
     tintide::DesktopSnapshot snap{};
@@ -225,6 +250,13 @@ void PublishCurrentSnapshot(HostContext& ctx) {
     snap.taskbarWidthPx = m.widthPx;
     snap.taskbarHeightPx = m.heightPx;
     snap.dippedWindows = ctx.latestClassification.dippedWindows;
+    {
+        std::lock_guard<std::mutex> lock(ctx.liveColorMutex);
+        snap.hasLiveWallpaperPalette = ctx.hasLiveWallpaperPalette;
+        snap.liveWallpaperPalette = ctx.liveWallpaperPalette;
+        snap.hasLiveWindowPalette = ctx.hasLiveWindowPalette;
+        snap.liveWindowPalette = ctx.liveWindowPalette;
+    }
     snap.mouseX = 0.5f;
     snap.mouseEnergy = 0.0f;
     ctx.snapshotChannel.PublishSnapshot(std::move(snap));
@@ -256,6 +288,7 @@ void ApplySuppressionUpdate(
     );
 
     UpdateQunsRecheckTimer(hwnd, ctx);
+    SyncColorSamplerRequest(ctx);
     PublishCurrentSnapshot(ctx);
 
     const bool wokeFromFreezeOrPause = (wasFrozen && !nowFrozen) || (wasPaused && !nowPaused);
@@ -295,6 +328,7 @@ void HandleTaskbarGeometryRefresh(HWND hwnd, HostContext& ctx, const char* reaso
         ctx.snapshotChannel.PublishSurfaceSpec(tintide::TaskbarTracker::ToSurfaceSpec(metrics));
     }
     ctx.windowSensor.UpdateTaskbarMetrics(metrics);
+    SyncColorSamplerRequest(ctx, false, sizeOrDpiChanged);
 }
 
 LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -326,6 +360,16 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
     if (msg == kMsgThemeChanged) {
         PublishCurrentSnapshot(*ctx);
+        return 0;
+    }
+
+    if (msg == kMsgLiveColorsUpdated) {
+        PublishCurrentSnapshot(*ctx);
+        return 0;
+    }
+
+    if (msg == kMsgConfigChanged) {
+        SyncColorSamplerRequest(*ctx);
         return 0;
     }
 
@@ -382,6 +426,10 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
         if (wParam == SPI_SETWORKAREA) {
             HandleTaskbarGeometryRefresh(hwnd, *ctx, "SPI_SETWORKAREA");
+        }
+        if (wParam == SPI_SETDESKWALLPAPER) {
+            tintide::LogInfo("Main", "Received SPI_SETDESKWALLPAPER; refreshing static wallpaper sample.");
+            ctx->colorSampler.NotifyStaticWallpaperChanged();
         }
         return 0;
     }
@@ -515,7 +563,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     } else if (launchMode == LaunchMode::ProbeWallpaper) {
         tintide::LogInfo("Main", "Tintide started in --probe-wallpaper (Step 2A Build 26300 read-only probe) mode.");
     } else {
-        tintide::LogInfo("Main", "Tintide started in Step 1D silent tray + adaptive sleep mode.");
+        tintide::LogInfo("Main", "Tintide started in Step 2A-1 live color sampling + silent tray mode.");
     }
     tintide::LogInfo("Main", "Executable dir: " + tintide::Logger::WideToUtf8(exeDir.wstring()));
     tintide::LogInfo("Main", "Host log file : " + tintide::Logger::WideToUtf8(tintide::Logger::Instance().LogFilePath().wstring()));
@@ -581,8 +629,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     tintide::LogInfo("Main", "Config file   : " + tintide::Logger::WideToUtf8(ctx.configPath.wstring()));
 
     tintide::ConfigStore configStore;
-    configStore.SetOnConfigChanged([&ctx]() {
+    ctx.configStore = &configStore;
+    HWND hostHwndForConfig = nullptr;
+    configStore.SetOnConfigChanged([&ctx, &hostHwndForConfig]() {
         ctx.framePacer.Wake();
+        if (hostHwndForConfig != nullptr) {
+            ::PostMessageW(hostHwndForConfig, kMsgConfigChanged, 0, 0);
+        }
     });
     configStore.Initialize(ctx.configPath);
     const tintide::AppConfig initialConfig = configStore.CurrentConfig();
@@ -623,6 +676,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         tintide::Logger::Instance().Shutdown();
         return 1;
     }
+    hostHwndForConfig = hostHwnd;
 
     // Register lock-screen (WTS) and monitor-off (PowerSetting) system avoidance notifications.
     UniqueWtsSessionNotify wtsNotify;
@@ -663,6 +717,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
             if (next != ctx.suppression) {
                 ApplySuppressionUpdate(hostHwnd, ctx, next, false);
             } else {
+                SyncColorSamplerRequest(ctx);
                 PublishCurrentSnapshot(ctx);
             }
         },
@@ -720,6 +775,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         tintide::Logger::Instance().Shutdown();
         return 1;
     }
+
+    // Start live MTA color sampler (WIC static wallpaper + borderless WGC dynamic wallpaper & active window)
+    ctx.colorSampler.Start([hostHwnd, &ctx](const tintide::sensors::LiveColorUpdate& update) {
+        {
+            std::lock_guard<std::mutex> lock(ctx.liveColorMutex);
+            if (update.hasWallpaperPalette) {
+                ctx.hasLiveWallpaperPalette = true;
+                ctx.liveWallpaperPalette = update.wallpaperPalette;
+            }
+            if (update.hasWindowPalette) {
+                ctx.hasLiveWindowPalette = true;
+                ctx.liveWindowPalette = update.windowPalette;
+            }
+        }
+        ::PostMessageW(hostHwnd, kMsgLiveColorsUpdated, 0, 0);
+    });
+    SyncColorSamplerRequest(ctx, true, true);
 
     // Install minimal native system tray icon (left-click -> primary action, right-click -> 4-item menu).
     tintide::TrayCallbacks trayCallbacks{};
@@ -784,6 +856,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
 
         bool clearedForSleep = initialSnapshot.isSuppressed;
         bool wokeFromSleep = false;
+        bool snappedFirstLiveWallpaper = false;
         auto lastFrameTime = std::chrono::steady_clock::now();
 
         while (!stopToken.stop_requested()) {
@@ -795,12 +868,31 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
                 wokeFromSleep = false;
             }
 
-            if (configStore.PollLatest(seenConfigGen, activeConfig)) {
-                pigmentSim.SetTargetPreset(activeConfig.colorPreset);
-            }
-
-            ctx.snapshotChannel.PollSnapshot(seenSnapshotGen, activeSnapshot);
+            const bool configUpdated = configStore.PollLatest(seenConfigGen, activeConfig);
+            const bool snapshotUpdated = ctx.snapshotChannel.PollSnapshot(seenSnapshotGen, activeSnapshot);
             activeSnapshot.colorPreset = activeConfig.colorPreset;
+
+            if (configUpdated || snapshotUpdated) {
+                if (activeConfig.colorMode == "live") {
+                    if (activeSnapshot.hasLiveWallpaperPalette) {
+                        if (!snappedFirstLiveWallpaper) {
+                            pigmentSim.ResetWallpaperPalette(activeSnapshot.liveWallpaperPalette);
+                            snappedFirstLiveWallpaper = true;
+                        } else {
+                            pigmentSim.SetTargetWallpaperPalette(activeSnapshot.liveWallpaperPalette);
+                        }
+                    }
+                    if (activeSnapshot.hasLiveWindowPalette) {
+                        pigmentSim.SetTargetPalette(activeSnapshot.liveWindowPalette);
+                    } else {
+                        pigmentSim.SetTargetPalette(tintide::ResolvePresetPalette(activeConfig.colorPreset));
+                    }
+                } else {
+                    snappedFirstLiveWallpaper = false;
+                    pigmentSim.SetTargetWallpaperPalette(tintide::WallpaperPalette{});
+                    pigmentSim.SetTargetPalette(tintide::ResolvePresetPalette(activeConfig.colorPreset));
+                }
+            }
 
             if (ctx.snapshotChannel.PollSurfaceSpec(seenSurfaceGen, activeSurface)) {
                 std::lock_guard<std::mutex> lock(ctx.renderMutex);
@@ -907,6 +999,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     }
 
     ctx.trayIcon.Shutdown();
+    ctx.colorSampler.Stop();
     ctx.windowSensor.Stop();
     ctx.themeSensor.Stop();
     shaderWatcher.Stop();
@@ -929,7 +1022,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     ::DestroyWindow(hostHwnd);
     ::UnregisterClassW(kHostWindowClass, hInstance);
 
-    tintide::LogInfo("Main", "Tintide Step 1D exited cleanly.");
+    tintide::LogInfo("Main", "Tintide Step 2A-1 exited cleanly.");
     tintide::Logger::Instance().Shutdown();
     return 0;
 }

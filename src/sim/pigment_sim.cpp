@@ -19,10 +19,17 @@ RgbColor LerpColor(const RgbColor& a, const RgbColor& b, float t) noexcept {
     };
 }
 
-bool ColorsNearEqual(const RgbColor& a, const RgbColor& b) noexcept {
-    return std::abs(a.r - b.r) <= kColorEps &&
-           std::abs(a.g - b.g) <= kColorEps &&
-           std::abs(a.b - b.b) <= kColorEps;
+bool ColorsNearEqual(const RgbColor& a, const RgbColor& b, float eps = kColorEps) noexcept {
+    return std::abs(a.r - b.r) <= eps &&
+           std::abs(a.g - b.g) <= eps &&
+           std::abs(a.b - b.b) <= eps;
+}
+
+RgbColor StepSmoothColor(const RgbColor& current, const RgbColor& target, float alpha) noexcept {
+    if (ColorsNearEqual(current, target, 5e-4f)) {
+        return target;
+    }
+    return LerpColor(current, target, alpha);
 }
 
 } // namespace
@@ -101,6 +108,26 @@ void PigmentSim::SetTargetPreset(std::string_view presetName) {
     currentPreset_.assign(normalized);
 }
 
+void PigmentSim::ResetWallpaperPalette(const WallpaperPalette& palette) noexcept {
+    currentWallpaper_ = palette;
+    targetWallpaper_ = palette;
+}
+
+void PigmentSim::SetTargetWallpaperPalette(const WallpaperPalette& target) noexcept {
+    targetWallpaper_ = target;
+}
+
+float PigmentSim::ComputeWallpaperSmoothingTau(const AppConfig& config) noexcept {
+    const float flowSpeed = std::isfinite(config.flowSpeed)
+        ? std::clamp(config.flowSpeed, 0.1f, 1.0f)
+        : 0.28f;
+    const float laziness = std::isfinite(config.laziness)
+        ? std::clamp(config.laziness, 0.4f, 1.6f)
+        : 1.0f;
+    const float rawTau = 1.8f * (0.65f + 0.35f * laziness) / (0.80f + 0.70f * flowSpeed);
+    return std::clamp(rawTau, 0.9f, 3.5f);
+}
+
 void PigmentSim::Step(float dt, const AppConfig& config, RenderFrame& outFrame) noexcept {
     const float safeDt = std::isfinite(dt) ? std::clamp(dt, 0.0f, 0.05f) : 0.0f;
     const float flowSpeed = std::isfinite(config.flowSpeed)
@@ -165,6 +192,16 @@ void PigmentSim::Step(float dt, const AppConfig& config, RenderFrame& outFrame) 
     outFrame.pigmentOutUseLiveMask = !outflowIsExit_;
     outFrame.prevSeed = prevSeed_;
     outFrame.currSeed = currSeed_;
+
+    // Slow continuous low-pass smoothing for dynamic wallpaper palette (never triggers jarring swaps)
+    const float wpTau = ComputeWallpaperSmoothingTau(config);
+    const float wpAlpha = (safeDt > 0.0f) ? (1.0f - std::exp(-safeDt / wpTau)) : 0.0f;
+    currentWallpaper_.deep = StepSmoothColor(currentWallpaper_.deep, targetWallpaper_.deep, wpAlpha);
+    currentWallpaper_.blue = StepSmoothColor(currentWallpaper_.blue, targetWallpaper_.blue, wpAlpha);
+    currentWallpaper_.skyMist = StepSmoothColor(currentWallpaper_.skyMist, targetWallpaper_.skyMist, wpAlpha);
+    currentWallpaper_.lavender = StepSmoothColor(currentWallpaper_.lavender, targetWallpaper_.lavender, wpAlpha);
+    currentWallpaper_.peach = StepSmoothColor(currentWallpaper_.peach, targetWallpaper_.peach, wpAlpha);
+    outFrame.wallpaper = currentWallpaper_;
 
     // Keep render tier active during pigment inflow, swap, or exit wash-out regardless of call order.
     const bool pigmentAnimating = (outProgress_ < 0.999f) || (presentNow && inProgress_ < 0.999f);
