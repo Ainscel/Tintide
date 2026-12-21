@@ -590,7 +590,7 @@ void SettingsWindow::BuildRowDescriptors() {
     addInt(NavTab::Appearance, L"画面质感", SettingId::WindowColorPercent, L"窗口色占比", L"调节窗口色与壁纸色的编织浓淡（默认 40%）", 10, 75);
     addFloat(NavTab::Appearance, L"", SettingId::StreamSharpness, L"丝流质感", L"柔雾融合  ↔  清晰编织", 0.00f, 1.00f, 0.02f);
     addToggle(NavTab::Appearance, L"", SettingId::EnableShoreline, L"底边流动细河", L"纯桌面静息时在屏幕底边保留 0~5px 微起伏细流");
-    addSeg(NavTab::Appearance, L"", SettingId::TrayReadabilityMode, L"托盘文字可读性保护", L"为右侧托盘文字添加柔和投影，或轻微柔化背景亮度", {L"关闭", L"柔和投影", L"轻柔压色"});
+    addSeg(NavTab::Appearance, L"", SettingId::TrayReadabilityMode, L"托盘文字可读性保护", L"为右侧托盘文字添加柔和阴影，或轻微柔化背景亮度", {L"关闭", L"文字阴影", L"轻柔压色"});
 
     // 2. 交互 (5 rows)
     addFloat(NavTab::Interaction, L"流动节奏", SettingId::FlowSpeed, L"河流流速", L"丝流在河道内部向右缓慢流淌的速度", 0.10f, 1.00f, 0.01f);
