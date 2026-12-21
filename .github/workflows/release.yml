@@ -24,6 +24,39 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
 
+      - name: Verify version consistency
+        shell: pwsh
+        run: |
+          $cmakeText = Get-Content -Raw -Path CMakeLists.txt
+          if ($cmakeText -notmatch 'project\(Tintide\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)') {
+            throw "Failed to extract PROJECT_VERSION from CMakeLists.txt"
+          }
+          $cmakeVersion = $Matches[1]
+
+          $issText = Get-Content -Raw -Path installer/tintide.iss
+          if ($issText -notmatch '#define\s+MyAppVersion\s+"([0-9]+\.[0-9]+\.[0-9]+)"') {
+            throw "Failed to extract default MyAppVersion from installer/tintide.iss"
+          }
+          $issVersion = $Matches[1]
+
+          if ($cmakeVersion -ne $issVersion) {
+            throw "Version mismatch: CMakeLists.txt ($cmakeVersion) != installer/tintide.iss ($issVersion)"
+          }
+
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $tag = $env:GITHUB_REF_NAME
+            if ($tag -notmatch '^v([0-9]+\.[0-9]+\.[0-9]+)(?:-[0-9A-Za-z.-]+)?$') {
+              throw "Release tag '$tag' must match vX.Y.Z (with optional prerelease suffix)."
+            }
+            $tagVersion = $Matches[1]
+            if ($tagVersion -ne $cmakeVersion) {
+              throw "Version mismatch: tag '$tag' ($tagVersion) != CMakeLists.txt ($cmakeVersion)"
+            }
+            Write-Host "Version check passed: tag=$tag, CMakeLists.txt=$cmakeVersion, tintide.iss=$issVersion"
+          } else {
+            Write-Host "Version check passed: CMakeLists.txt=$cmakeVersion, tintide.iss=$issVersion"
+          }
+
       - name: Setup MSVC x64 & Windows SDK
         uses: ilammy/msvc-dev-cmd@v1
         with:
