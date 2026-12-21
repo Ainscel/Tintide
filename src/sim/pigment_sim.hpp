@@ -3,6 +3,8 @@
 #include "core/config.hpp"
 #include "core/types.hpp"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -29,12 +31,14 @@ public:
 
     [[nodiscard]] static float ComputeWallpaperSmoothingTau(const AppConfig& config) noexcept;
 
-    [[nodiscard]] float SwapProgress() const noexcept { return inProgress_; }
-    [[nodiscard]] float InProgress() const noexcept { return inProgress_; }
-    [[nodiscard]] float OutProgress() const noexcept { return outProgress_; }
-    [[nodiscard]] float OutStartStrength() const noexcept { return outStartStrength_; }
-    [[nodiscard]] float PrevSeed() const noexcept { return prevSeed_; }
-    [[nodiscard]] float CurrSeed() const noexcept { return currSeed_; }
+    [[nodiscard]] float SwapProgress() const noexcept { return InProgress(); }
+    [[nodiscard]] float InProgress() const noexcept;
+    [[nodiscard]] float OutProgress() const noexcept;
+    [[nodiscard]] float OutStartStrength() const noexcept;
+    [[nodiscard]] float PrevSeed() const noexcept;
+    [[nodiscard]] float CurrSeed() const noexcept;
+    [[nodiscard]] const std::array<PigmentLayerState, kMaxPigmentLayers>& Layers() const noexcept { return layers_; }
+    [[nodiscard]] std::size_t ActiveLayerCount() const noexcept { return layerCount_; }
     [[nodiscard]] const std::string& CurrentPreset() const noexcept { return currentPreset_; }
     [[nodiscard]] const WallpaperPalette& CurrentWallpaper() const noexcept { return currentWallpaper_; }
     [[nodiscard]] const WallpaperPalette& TargetWallpaper() const noexcept { return targetWallpaper_; }
@@ -43,20 +47,22 @@ public:
 
 private:
     float NextRandomUnit() noexcept;
+    float NextWaveSeed() noexcept;
+    [[nodiscard]] bool IsActiveMode(PigmentLayerMode mode) const noexcept;
+    [[nodiscard]] bool IsOutgoingMode(PigmentLayerMode mode) const noexcept;
+    [[nodiscard]] const PigmentLayerState* FindActiveLayer() const noexcept;
+    [[nodiscard]] PigmentLayerState* FindActiveLayer() noexcept;
+    [[nodiscard]] const PigmentLayerState* FindNewestOutgoingLayer() const noexcept;
+    void PushLayer(const PigmentLayerState& layer) noexcept;
+    void CompactLayers() noexcept;
     void AdvanceWindowChannel(float safeDt, float flowSpeed, float laziness, bool presentNow) noexcept;
 
     std::string currentPreset_ = "white";
-    RgbColor prevWin_{0.99f, 0.995f, 1.0f};
-    RgbColor prevMid_{0.80f, 0.89f, 0.98f};
-    RgbColor nextWin_{0.99f, 0.995f, 1.0f};
-    RgbColor nextMid_{0.80f, 0.89f, 0.98f};
-    float inProgress_ = 0.0f;
-    float outProgress_ = 1.0f;
-    float outStartStrength_ = 0.0f;
+    WindowPalette targetPalette_{};
+    std::array<PigmentLayerState, kMaxPigmentLayers> layers_{};
+    std::size_t layerCount_ = 0;
     bool wasPresent_ = false;
-    bool outflowIsExit_ = true;
-    float prevSeed_ = 0.0f;
-    float currSeed_ = 0.0f;
+    float lastSeed_ = 0.0f;
     WallpaperPalette currentWallpaper_{};
     WallpaperPalette targetWallpaper_{};
     float dualSplitWeight_ = 0.0f;

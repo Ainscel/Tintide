@@ -43,6 +43,16 @@ void AssertFrameFiniteAndBounded(const tintide::RenderFrame& frame) {
     TINTIDE_EXPECT(std::isfinite(frame.dualSplitWeight) && frame.dualSplitWeight >= 0.0f && frame.dualSplitWeight <= 1.0f);
     TINTIDE_EXPECT(std::isfinite(frame.splitBoundaryX) && frame.splitBoundaryX >= 0.0f && frame.splitBoundaryX <= 1.0f);
     TINTIDE_EXPECT(std::isfinite(frame.windowPigmentPresence) && frame.windowPigmentPresence >= 0.0f && frame.windowPigmentPresence <= 1.0f);
+    for (const auto& l : frame.primaryLayers) {
+        TINTIDE_EXPECT(std::isfinite(l.inProgress) && l.inProgress >= 0.0f && l.inProgress <= 1.0f);
+        TINTIDE_EXPECT(std::isfinite(l.outProgress) && l.outProgress >= 0.0f && l.outProgress <= 1.0f);
+        TINTIDE_EXPECT(std::isfinite(l.seed));
+    }
+    for (const auto& l : frame.secondaryLayers) {
+        TINTIDE_EXPECT(std::isfinite(l.inProgress) && l.inProgress >= 0.0f && l.inProgress <= 1.0f);
+        TINTIDE_EXPECT(std::isfinite(l.outProgress) && l.outProgress >= 0.0f && l.outProgress <= 1.0f);
+        TINTIDE_EXPECT(std::isfinite(l.seed));
+    }
 }
 
 void TestFullscreenRiseAndNonRewindingInterrupt() {
@@ -469,18 +479,37 @@ void TestPigmentStreamSheddingStateMachine() {
     TINTIDE_EXPECT(frame.pigmentOutUseLiveMask);
     TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Active60Fps);
 
-    // Mid-swap re-trigger to warm: prevWin smoothly captures intermediate blended color
-    // and outStartStrength preserves full envelope so rapid window switches never expose a top-layer gap.
-    const float expectedBlendedR = frame.prevWin.r + (frame.nextWin.r - frame.prevWin.r) * frame.pigmentInT;
-    const float seed1 = pigment.CurrSeed();
+    // Mid-swap re-trigger to warm: NO muddy color blending & NO progress reset!
+    // Slot 0 (white) keeps its exact outProgress & seed; Slot 1 (dark) transitions in-place to OutSwap
+    // preserving its exact reached inProgress & pure dark color; Slot 2 (warm) arrives cleanly from 0.
+    const float whiteOutBefore = pigment.Layers()[0].outProgress;
+    const float darkInBefore = pigment.Layers()[1].inProgress;
+    const float darkSeedBefore = pigment.Layers()[1].seed;
+    const tintide::WindowPalette whitePal = tintide::ResolvePresetPalette("white");
+    const tintide::WindowPalette darkPal = tintide::ResolvePresetPalette("dark");
+    const tintide::WindowPalette warmPal = tintide::ResolvePresetPalette("warm");
+
     pigment.SetTargetPreset("warm");
-    TINTIDE_EXPECT(pigment.InProgress() == 0.0f);
-    TINTIDE_EXPECT(pigment.OutStartStrength() >= 0.999f);
-    TINTIDE_EXPECT(pigment.PrevSeed() == seed1);
-    TINTIDE_EXPECT(std::abs(pigment.CurrSeed() - seed1) > 0.5f);
+    TINTIDE_EXPECT(pigment.ActiveLayerCount() == 3);
+    TINTIDE_EXPECT(pigment.Layers()[0].mode == tintide::PigmentLayerMode::OutSwap);
+    TINTIDE_EXPECT(std::abs(pigment.Layers()[0].outProgress - whiteOutBefore) < 1e-5f);
+    TINTIDE_EXPECT(std::abs(pigment.Layers()[0].winRgb.r - whitePal.winRgb.r) < 1e-4f);
+    TINTIDE_EXPECT(pigment.Layers()[1].mode == tintide::PigmentLayerMode::OutSwap);
+    TINTIDE_EXPECT(pigment.Layers()[1].outProgress == 0.0f);
+    TINTIDE_EXPECT(std::abs(pigment.Layers()[1].inProgress - darkInBefore) < 1e-5f);
+    TINTIDE_EXPECT(pigment.Layers()[1].enteredViaSwap);
+    TINTIDE_EXPECT(pigment.Layers()[1].seed == darkSeedBefore);
+    TINTIDE_EXPECT(std::abs(pigment.Layers()[1].winRgb.r - darkPal.winRgb.r) < 1e-4f);
+    TINTIDE_EXPECT(pigment.Layers()[2].mode == tintide::PigmentLayerMode::ActiveSwap);
+    TINTIDE_EXPECT(pigment.Layers()[2].inProgress == 0.0f);
+    TINTIDE_EXPECT(std::abs(pigment.Layers()[2].winRgb.r - warmPal.winRgb.r) < 1e-4f);
+    TINTIDE_EXPECT(std::abs(pigment.Layers()[2].seed - darkSeedBefore) > 0.5f);
 
     pigment.Step(1.0f / 60.0f, cfg, frame);
-    TINTIDE_EXPECT(std::abs(frame.prevWin.r - expectedBlendedR) < 0.01f);
+    TINTIDE_EXPECT(frame.primaryLayers[0].outProgress > whiteOutBefore);
+    TINTIDE_EXPECT(frame.primaryLayers[1].outProgress > 0.0f && frame.primaryLayers[1].outProgress < 0.05f);
+    TINTIDE_EXPECT(frame.primaryLayers[2].inProgress > 0.0f && frame.primaryLayers[2].inProgress < 0.05f);
+    AssertFrameFiniteAndBounded(frame);
 
     // Higher flowSpeed completes A->B swap faster
     tintide::sim::PigmentSim slowPigment(99u);
@@ -1095,6 +1124,149 @@ void TestAdvancedSubmergedDepthAndPigmentStartTide() {
     AssertFrameFiniteAndBounded(fLate);
 }
 
+void TestRapidMidSwapMultiLayerContinuity() {
+    const tintide::WindowPalette palA{{0.96f, 0.97f, 0.99f}, {0.78f, 0.86f, 0.96f}};
+    const tintide::WindowPalette palB{{0.10f, 0.14f, 0.22f}, {0.24f, 0.32f, 0.48f}};
+    const tintide::WindowPalette palC{{0.98f, 0.86f, 0.70f}, {0.90f, 0.66f, 0.48f}};
+    const tintide::WindowPalette palD{{0.18f, 0.62f, 0.44f}, {0.34f, 0.78f, 0.60f}};
+
+    tintide::AppConfig cfg{};
+    tintide::RenderFrame frame{};
+    frame.hasWindowPigmentSource = true;
+    frame.windowPigmentPresence = 1.0f;
+
+    // 1. A -> B interrupted halfway back to A (A -> B -> A): zero rewind, zero color collapse, clean settle to A.
+    {
+        tintide::sim::PigmentSim pigment(2026u);
+        pigment.Reset("white", true);
+        pigment.SetTargetPalette(palA);
+        for (int i = 0; i < 200; ++i) {
+            pigment.Step(1.0f / 60.0f, cfg, frame);
+        }
+        TINTIDE_EXPECT(pigment.ActiveLayerCount() == 1);
+
+        pigment.SetTargetPalette(palB);
+        for (int i = 0; i < 55; ++i) {
+            pigment.Step(1.0f / 60.0f, cfg, frame);
+        }
+        TINTIDE_EXPECT(pigment.ActiveLayerCount() == 2);
+        const float aOutMid = pigment.Layers()[0].outProgress;
+        const float bInMid = pigment.Layers()[1].inProgress;
+        const float aSeed = pigment.Layers()[0].seed;
+        const float bSeed = pigment.Layers()[1].seed;
+        TINTIDE_EXPECT(aOutMid > 0.20f && aOutMid < 0.85f);
+        TINTIDE_EXPECT(bInMid > 0.20f && bInMid < 0.85f);
+
+        // Immediately switch back to A mid-flight
+        pigment.SetTargetPalette(palA);
+        TINTIDE_EXPECT(pigment.ActiveLayerCount() == 3);
+        TINTIDE_EXPECT(std::abs(pigment.Layers()[0].outProgress - aOutMid) < 1e-5f);
+        TINTIDE_EXPECT(pigment.Layers()[0].seed == aSeed);
+        TINTIDE_EXPECT(pigment.Layers()[1].mode == tintide::PigmentLayerMode::OutSwap);
+        TINTIDE_EXPECT(pigment.Layers()[1].outProgress == 0.0f);
+        TINTIDE_EXPECT(std::abs(pigment.Layers()[1].inProgress - bInMid) < 1e-5f);
+        TINTIDE_EXPECT(pigment.Layers()[1].seed == bSeed);
+        TINTIDE_EXPECT(std::abs(pigment.Layers()[1].winRgb.r - palB.winRgb.r) < 1e-4f);
+        TINTIDE_EXPECT(pigment.Layers()[2].mode == tintide::PigmentLayerMode::ActiveSwap);
+        TINTIDE_EXPECT(pigment.Layers()[2].inProgress == 0.0f);
+        TINTIDE_EXPECT(std::abs(pigment.Layers()[2].winRgb.r - palA.winRgb.r) < 1e-4f);
+
+        // Advance and verify monotonic completion to settled pure A at Calm30Fps
+        for (int i = 0; i < 240; ++i) {
+            frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
+            pigment.Step(1.0f / 60.0f, cfg, frame);
+            AssertFrameFiniteAndBounded(frame);
+        }
+        TINTIDE_EXPECT(pigment.ActiveLayerCount() == 1);
+        TINTIDE_EXPECT(std::abs(frame.primaryLayers[0].winRgb.r - palA.winRgb.r) < 1e-4f);
+        TINTIDE_EXPECT(frame.primaryLayers[0].inProgress >= 0.999f);
+        TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Calm30Fps);
+    }
+
+    // 2. Rapid 4-window spam A -> B -> C -> D within <1s: evicts oldest A, preserves B & C continuously, settles to D.
+    {
+        tintide::sim::PigmentSim pigment(2027u);
+        pigment.Reset("white", true);
+        pigment.SetTargetPalette(palA);
+        for (int i = 0; i < 200; ++i) {
+            pigment.Step(1.0f / 60.0f, cfg, frame);
+        }
+
+        pigment.SetTargetPalette(palB);
+        for (int i = 0; i < 25; ++i) {
+            pigment.Step(1.0f / 60.0f, cfg, frame);
+        }
+        pigment.SetTargetPalette(palC);
+        for (int i = 0; i < 25; ++i) {
+            pigment.Step(1.0f / 60.0f, cfg, frame);
+        }
+        TINTIDE_EXPECT(pigment.ActiveLayerCount() == 3);
+        const float bOutBeforeD = pigment.Layers()[1].outProgress;
+        const float cInBeforeD = pigment.Layers()[2].inProgress;
+        const float bSeed = pigment.Layers()[1].seed;
+        const float cSeed = pigment.Layers()[2].seed;
+
+        pigment.SetTargetPalette(palD);
+        TINTIDE_EXPECT(pigment.ActiveLayerCount() == 3);
+        // Oldest A was evicted; B shifted cleanly to slot 0 without resetting outProgress; C converted cleanly to slot 1.
+        TINTIDE_EXPECT(pigment.Layers()[0].seed == bSeed);
+        TINTIDE_EXPECT(std::abs(pigment.Layers()[0].outProgress - bOutBeforeD) < 1e-5f);
+        TINTIDE_EXPECT(pigment.Layers()[1].seed == cSeed);
+        TINTIDE_EXPECT(pigment.Layers()[1].mode == tintide::PigmentLayerMode::OutSwap);
+        TINTIDE_EXPECT(pigment.Layers()[1].outProgress == 0.0f);
+        TINTIDE_EXPECT(std::abs(pigment.Layers()[1].inProgress - cInBeforeD) < 1e-5f);
+        TINTIDE_EXPECT(pigment.Layers()[2].mode == tintide::PigmentLayerMode::ActiveSwap);
+        TINTIDE_EXPECT(std::abs(pigment.Layers()[2].winRgb.g - palD.winRgb.g) < 1e-4f);
+
+        for (int i = 0; i < 260; ++i) {
+            frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
+            pigment.Step(1.0f / 60.0f, cfg, frame);
+            AssertFrameFiniteAndBounded(frame);
+        }
+        TINTIDE_EXPECT(pigment.ActiveLayerCount() == 1);
+        TINTIDE_EXPECT(std::abs(frame.primaryLayers[0].winRgb.g - palD.winRgb.g) < 1e-4f);
+        TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Calm30Fps);
+    }
+
+    // 3. Mid-swap A -> B abruptly exiting to desktop: both layers transition to OutExit without rewinding A or blending colors.
+    {
+        tintide::sim::PigmentSim pigment(2028u);
+        pigment.Reset("white", true);
+        pigment.SetTargetPalette(palA);
+        for (int i = 0; i < 200; ++i) {
+            pigment.Step(1.0f / 60.0f, cfg, frame);
+        }
+        pigment.SetTargetPalette(palB);
+        for (int i = 0; i < 45; ++i) {
+            pigment.Step(1.0f / 60.0f, cfg, frame);
+        }
+        const float aOutBeforeExit = pigment.Layers()[0].outProgress;
+        const float bInBeforeExit = pigment.Layers()[1].inProgress;
+
+        frame.hasWindowPigmentSource = false;
+        frame.windowPigmentPresence = 0.0f;
+        frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
+        pigment.Step(1.0f / 60.0f, cfg, frame);
+
+        TINTIDE_EXPECT(pigment.ActiveLayerCount() == 2);
+        TINTIDE_EXPECT(frame.primaryLayers[0].mode == tintide::PigmentLayerMode::OutExit);
+        TINTIDE_EXPECT(frame.primaryLayers[0].outProgress > aOutBeforeExit); // Monotonic, no rewind!
+        TINTIDE_EXPECT(std::abs(frame.primaryLayers[0].winRgb.r - palA.winRgb.r) < 1e-4f);
+        TINTIDE_EXPECT(frame.primaryLayers[1].mode == tintide::PigmentLayerMode::OutExit);
+        TINTIDE_EXPECT(std::abs(frame.primaryLayers[1].inProgress - bInBeforeExit) < 1e-5f);
+        TINTIDE_EXPECT(std::abs(frame.primaryLayers[1].winRgb.r - palB.winRgb.r) < 1e-4f);
+        TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Active60Fps);
+
+        for (int i = 0; i < 120; ++i) {
+            frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
+            pigment.Step(1.0f / 60.0f, cfg, frame);
+            AssertFrameFiniteAndBounded(frame);
+        }
+        TINTIDE_EXPECT(pigment.ActiveLayerCount() == 0);
+        TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Calm30Fps);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1117,9 +1289,10 @@ int main() {
     TestWallpaperPaletteLowPassSmoothingAndTauClamping();
     TestDualSplitSecondaryPigmentSlotIndependenceAndTransitions();
     TestAdvancedSubmergedDepthAndPigmentStartTide();
+    TestRapidMidSwapMultiLayerContinuity();
 
     if (gFailures == 0) {
-        std::cout << "[PASS] All tintide_sim unit tests passed (19 suites).\n";
+        std::cout << "[PASS] All tintide_sim unit tests passed (20 suites).\n";
         return 0;
     }
     std::cerr << "[FAIL] " << gFailures << " assertion(s) failed.\n";

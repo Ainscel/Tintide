@@ -25,6 +25,7 @@
 #include <winrt/Windows.Graphics.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -45,7 +46,10 @@ using Clock = std::chrono::steady_clock;
 
 constexpr auto kDynamicWallpaperInterval = std::chrono::milliseconds(1000);
 constexpr auto kWallpaperModeRedetectInterval = std::chrono::milliseconds(5000);
-constexpr DWORD kWgcFrameTimeoutMs = 450;
+constexpr DWORD kWgcInitialFrameTimeoutMs = 450;
+constexpr DWORD kWgcFreshFrameWaitMs = 45;
+constexpr UINT kPrintWindowFullContentFlag = 0x00000002u; // PW_RENDERFULLCONTENT
+constexpr std::uint32_t kPrintWindowSentinelBgra = 0x01FE01FEu;
 
 constexpr float kAboveTaskbarHeightRatio = 0.65f;
 constexpr float kTaskbarInsideWeight = 2.6f;
@@ -418,7 +422,8 @@ bool SampleStaticWallpaperWithWic(
 enum class CaptureStatus : std::uint8_t {
     Ok = 0,
     Failed = 1,
-    BlankOrDrm = 2
+    BlankOrDrm = 2,
+    Unchanged = 3
 };
 
 struct RoiRectPx {
@@ -430,18 +435,641 @@ struct RoiRectPx {
     bool useSplitWeighting = false;
 };
 
-// Reusable single-shot borderless WGC capture helper (cleanly reusable per-slot for Step 2A-2 dual split).
-class WgcSingleShotCapturer {
+class ScopedGdiSelect {
+public:
+    ScopedGdiSelect(HDC dc, HGDIOBJ obj) noexcept
+        : dc_(dc), prev_(dc != nullptr && obj != nullptr ? ::SelectObject(dc, obj) : nullptr) {}
+
+    ~ScopedGdiSelect() noexcept {
+        if (dc_ != nullptr && prev_ != nullptr && prev_ != HGDI_ERROR) {
+            ::SelectObject(dc_, prev_);
+        }
+    }
+
+    ScopedGdiSelect(const ScopedGdiSelect&) = delete;
+    ScopedGdiSelect& operator=(const ScopedGdiSelect&) = delete;
+
+private:
+    HDC dc_ = nullptr;
+    HGDIOBJ prev_ = nullptr;
+};
+
+// Zero-WGC application window capturer using PrintWindow(PW_RENDERFULLCONTENT) into a cached top-down
+// 32bpp BGRA DIB section. Completely avoids DWM WGC/MPO hardware cursor plane toggles.
+class PrintWindowCapturer {
+public:
+    template <typename RoiBuilderFn>
+    CaptureStatus CaptureRegion(
+        HWND targetHwnd,
+        RoiBuilderFn&& buildRoi,
+        std::vector<SamplePixel>& outPixels,
+        std::string& outError
+    ) {
+        outPixels.clear();
+        PreparedCapture prep{};
+        if (!PrepareAndCapture(targetHwnd, buildRoi, prep, outError)) {
+            return CaptureStatus::Failed;
+        }
+
+        const UINT roiW = prep.roi.right - prep.roi.left;
+        const UINT roiH = prep.roi.bottom - prep.roi.top;
+        const UINT stepX = std::max<UINT>(1u, roiW / 56u);
+        const UINT stepY = std::max<UINT>(1u, roiH / 16u);
+        outPixels.reserve(1024);
+
+        std::uint64_t totalSamples = 0;
+        std::uint64_t sentinelSamples = 0;
+        std::uint64_t zeroBgraSamples = 0;
+        const auto* basePixels = static_cast<const std::uint32_t*>(dibBits_);
+
+        for (UINT y = 0; y < roiH; y += stepY) {
+            const UINT absVisibleY = prep.roi.top + y;
+            const UINT dibY = prep.cropTop + absVisibleY;
+            const float weight = (prep.roi.useSplitWeighting && absVisibleY >= prep.roi.taskbarSplitY)
+                ? kTaskbarInsideWeight
+                : kAboveTaskbarWeight;
+            const std::uint32_t* row = basePixels + static_cast<std::size_t>(dibY) * static_cast<std::size_t>(dibW_);
+
+            for (UINT x = 0; x < roiW; x += stepX) {
+                const UINT dibX = prep.cropLeft + prep.roi.left + x;
+                const std::uint32_t bgra = row[dibX];
+                ++totalSamples;
+                if (bgra == kPrintWindowSentinelBgra) {
+                    ++sentinelSamples;
+                    continue;
+                }
+                if (bgra == 0u) {
+                    ++zeroBgraSamples;
+                }
+                const std::uint8_t b = static_cast<std::uint8_t>(bgra & 0xFFu);
+                const std::uint8_t g = static_cast<std::uint8_t>((bgra >> 8u) & 0xFFu);
+                const std::uint8_t r = static_cast<std::uint8_t>((bgra >> 16u) & 0xFFu);
+                outPixels.push_back(SamplePixel{
+                    static_cast<float>(r) / 255.0f,
+                    static_cast<float>(g) / 255.0f,
+                    static_cast<float>(b) / 255.0f,
+                    weight
+                });
+            }
+        }
+
+        if (totalSamples == 0 || outPixels.empty() || sentinelSamples == totalSamples || zeroBgraSamples == totalSamples) {
+            outPixels.clear();
+            outError = "PrintWindow ROI was unpainted or completely zeroed (falling back to WGC).";
+            return CaptureStatus::BlankOrDrm;
+        }
+        return CaptureStatus::Ok;
+    }
+
+    template <typename RoiBuilderFn>
+    CaptureStatus CaptureWindowRows(
+        HWND targetHwnd,
+        RoiBuilderFn&& buildRoi,
+        int denseBottomRows,
+        std::vector<WindowStripRow>& outRows,
+        std::string& outError
+    ) {
+        outRows.clear();
+        PreparedCapture prep{};
+        if (!PrepareAndCapture(targetHwnd, buildRoi, prep, outError)) {
+            return CaptureStatus::Failed;
+        }
+
+        const UINT roiW = prep.roi.right - prep.roi.left;
+        const UINT roiH = prep.roi.bottom - prep.roi.top;
+        const UINT stepX = std::max<UINT>(1u, roiW / 48u);
+        outRows.reserve(roiH);
+
+        std::uint64_t totalSamples = 0;
+        std::uint64_t sentinelSamples = 0;
+        std::uint64_t zeroBgraSamples = 0;
+        const auto* basePixels = static_cast<const std::uint32_t*>(dibBits_);
+
+        // Iterate bottom-up so distFromBottomPx = 0 is the physical bottommost visible window row.
+        for (UINT dist = 0; dist < roiH; ++dist) {
+            if (static_cast<int>(dist) > denseBottomRows && (dist % 2u) != 0u) {
+                continue;
+            }
+            const UINT visibleY = prep.roi.top + ((roiH - 1u) - dist);
+            const UINT dibY = prep.cropTop + visibleY;
+            const std::uint32_t* rowPtr = basePixels + static_cast<std::size_t>(dibY) * static_cast<std::size_t>(dibW_);
+
+            WindowStripRow rowOut{};
+            rowOut.distFromBottomPx = static_cast<int>(dist);
+            rowOut.pixels.reserve(52);
+
+            for (UINT x = 0; x < roiW; x += stepX) {
+                const UINT dibX = prep.cropLeft + prep.roi.left + x;
+                const std::uint32_t bgra = rowPtr[dibX];
+                ++totalSamples;
+                if (bgra == kPrintWindowSentinelBgra) {
+                    ++sentinelSamples;
+                    continue;
+                }
+                if (bgra == 0u) {
+                    ++zeroBgraSamples;
+                }
+                const std::uint8_t b = static_cast<std::uint8_t>(bgra & 0xFFu);
+                const std::uint8_t g = static_cast<std::uint8_t>((bgra >> 8u) & 0xFFu);
+                const std::uint8_t r = static_cast<std::uint8_t>((bgra >> 16u) & 0xFFu);
+                rowOut.pixels.push_back(SamplePixel{
+                    static_cast<float>(r) / 255.0f,
+                    static_cast<float>(g) / 255.0f,
+                    static_cast<float>(b) / 255.0f,
+                    1.0f
+                });
+            }
+
+            if (!rowOut.pixels.empty()) {
+                outRows.push_back(std::move(rowOut));
+            }
+        }
+
+        if (totalSamples == 0 || outRows.empty() || sentinelSamples == totalSamples || zeroBgraSamples == totalSamples) {
+            outRows.clear();
+            outError = "PrintWindow rows were unpainted or completely zeroed (falling back to WGC).";
+            return CaptureStatus::BlankOrDrm;
+        }
+        return CaptureStatus::Ok;
+    }
+
+    void ReleaseBuffers() noexcept {
+        dibBitmap_.Reset();
+        memDc_.Reset();
+        dibBits_ = nullptr;
+        dibW_ = 0;
+        dibH_ = 0;
+    }
+
+private:
+    struct PreparedCapture {
+        UINT cropLeft = 0;
+        UINT cropTop = 0;
+        UINT cropW = 0;
+        UINT cropH = 0;
+        RoiRectPx roi{};
+    };
+
+    template <typename RoiBuilderFn>
+    bool PrepareAndCapture(
+        HWND targetHwnd,
+        RoiBuilderFn&& buildRoi,
+        PreparedCapture& outPrep,
+        std::string& outError
+    ) {
+        if (targetHwnd == nullptr || !::IsWindow(targetHwnd) || !::IsWindowVisible(targetHwnd) || ::IsIconic(targetHwnd)) {
+            outError = "Target window invalid, hidden, or minimized";
+            return false;
+        }
+        if (::IsHungAppWindow(targetHwnd)) {
+            outError = "Target window is hung; skipping PrintWindow";
+            return false;
+        }
+
+        RECT winRect{};
+        if (!::GetWindowRect(targetHwnd, &winRect)) {
+            outError = "GetWindowRect failed: " + Logger::FormatWin32Error(::GetLastError());
+            return false;
+        }
+        const int winW = winRect.right - winRect.left;
+        const int winH = winRect.bottom - winRect.top;
+        if (winW <= 8 || winH <= 8 || winW > 8192 || winH > 8192) {
+            outError = "Window rect out of bounds (" + std::to_string(winW) + "x" + std::to_string(winH) + ")";
+            return false;
+        }
+
+        // Align visible window coordinates to DWMWA_EXTENDED_FRAME_BOUNDS (strips invisible Win11 resize/maximize border).
+        UINT cropLeft = 0;
+        UINT cropTop = 0;
+        UINT cropW = static_cast<UINT>(winW);
+        UINT cropH = static_cast<UINT>(winH);
+
+        RECT dwmRect{};
+        const HRESULT hrDwm = ::DwmGetWindowAttribute(
+            targetHwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &dwmRect,
+            sizeof(dwmRect)
+        );
+        if (SUCCEEDED(hrDwm)) {
+            const int dwmW = dwmRect.right - dwmRect.left;
+            const int dwmH = dwmRect.bottom - dwmRect.top;
+            const bool zoomedLag = ::IsZoomed(targetHwnd) &&
+                (static_cast<double>(dwmW) < static_cast<double>(winW) * 0.85 ||
+                 static_cast<double>(dwmH) < static_cast<double>(winH) * 0.85);
+            if (!zoomedLag && dwmW >= 8 && dwmH >= 8) {
+                const int relL = std::clamp<int>(dwmRect.left - winRect.left, 0, winW - 1);
+                const int relT = std::clamp<int>(dwmRect.top - winRect.top, 0, winH - 1);
+                const int relR = std::clamp<int>(dwmRect.right - winRect.left, relL + 1, winW);
+                const int relB = std::clamp<int>(dwmRect.bottom - winRect.top, relT + 1, winH);
+                if ((relR - relL) >= 8 && (relB - relT) >= 8) {
+                    cropLeft = static_cast<UINT>(relL);
+                    cropTop = static_cast<UINT>(relT);
+                    cropW = static_cast<UINT>(relR - relL);
+                    cropH = static_cast<UINT>(relB - relT);
+                }
+            }
+        }
+
+        if (!EnsureDib(static_cast<UINT>(winW), static_cast<UINT>(winH))) {
+            outError = "EnsureDib failed for " + std::to_string(winW) + "x" + std::to_string(winH);
+            return false;
+        }
+
+        RoiRectPx roi = buildRoi(cropW, cropH);
+        roi.left = std::min(roi.left, cropW - 1u);
+        roi.right = std::clamp(roi.right, roi.left + 1u, cropW);
+        roi.top = std::min(roi.top, cropH - 1u);
+        roi.bottom = std::clamp(roi.bottom, roi.top + 1u, cropH);
+
+        // Pre-fill only the ROI rows with a sentinel value so we can tell unpainted areas apart from true black.
+        auto* basePixels = static_cast<std::uint32_t*>(dibBits_);
+        const UINT dibRowStart = cropTop + roi.top;
+        const UINT dibRowEnd = std::min<UINT>(dibH_, cropTop + roi.bottom);
+        const UINT dibColStart = cropLeft + roi.left;
+        const UINT dibColEnd = std::min<UINT>(dibW_, cropLeft + roi.right);
+        for (UINT y = dibRowStart; y < dibRowEnd; ++y) {
+            std::uint32_t* rowPtr = basePixels + static_cast<std::size_t>(y) * static_cast<std::size_t>(dibW_);
+            std::fill(rowPtr + dibColStart, rowPtr + dibColEnd, kPrintWindowSentinelBgra);
+        }
+
+        ScopedGdiSelect sel(memDc_.Get(), dibBitmap_.Get());
+        if (!::PrintWindow(targetHwnd, memDc_.Get(), kPrintWindowFullContentFlag)) {
+            outError = "PrintWindow(PW_RENDERFULLCONTENT) failed: " + Logger::FormatWin32Error(::GetLastError());
+            return false;
+        }
+        ::GdiFlush();
+
+        outPrep.cropLeft = cropLeft;
+        outPrep.cropTop = cropTop;
+        outPrep.cropW = cropW;
+        outPrep.cropH = cropH;
+        outPrep.roi = roi;
+        return true;
+    }
+
+    bool EnsureDib(UINT width, UINT height) {
+        if (!memDc_) {
+            memDc_.Reset(::CreateCompatibleDC(nullptr));
+            if (!memDc_) {
+                LogWarn("ColorSampler", "CreateCompatibleDC failed: " + Logger::FormatWin32Error(::GetLastError()));
+                return false;
+            }
+        }
+
+        const bool oversized = (dibW_ > width * 2u && dibW_ > 1920u) || (dibH_ > height * 2u && dibH_ > 1080u);
+        if (dibBitmap_ && dibBits_ != nullptr && dibW_ >= width && dibH_ >= height && !oversized) {
+            return true;
+        }
+
+        dibBitmap_.Reset();
+        dibBits_ = nullptr;
+        dibW_ = 0;
+        dibH_ = 0;
+
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = static_cast<LONG>(width);
+        bmi.bmiHeader.biHeight = -static_cast<LONG>(height); // Top-down DIB
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        void* bits = nullptr;
+        HBITMAP hbmp = ::CreateDIBSection(memDc_.Get(), &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (hbmp == nullptr || bits == nullptr) {
+            LogWarn("ColorSampler", "CreateDIBSection failed: " + Logger::FormatWin32Error(::GetLastError()));
+            return false;
+        }
+
+        dibBitmap_.Reset(hbmp);
+        dibBits_ = bits;
+        dibW_ = width;
+        dibH_ = height;
+        return true;
+    }
+
+    UniqueMemDc memDc_;
+    UniqueGdiObject dibBitmap_;
+    void* dibBits_ = nullptr;
+    UINT dibW_ = 0;
+    UINT dibH_ = 0;
+};
+
+enum class WgcStreamSlot : std::size_t {
+    Wallpaper = 0,
+    PrimaryWindow = 1,
+    SecondaryWindow = 2,
+    Count = 3
+};
+
+// Persistent WGC stream that avoids per-sample session creation/teardown and omits
+// IsCursorCaptureEnabled(false) so Windows 11 DWM never churns the hardware cursor plane.
+class WgcPersistentStream {
+public:
+    enum class GrabResult : std::uint8_t {
+        FreshFrame = 0,
+        Unchanged = 1,
+        Failed = 2
+    };
+
+    WgcPersistentStream() = default;
+    ~WgcPersistentStream() { Close("dtor"); }
+
+    WgcPersistentStream(const WgcPersistentStream&) = delete;
+    WgcPersistentStream& operator=(const WgcPersistentStream&) = delete;
+
+    void Close(const char* reason = nullptr) noexcept {
+        const HWND prevHwnd = boundHwnd_;
+        const std::string prevTag = slotTag_;
+
+        try {
+            if (framePool_ && hasFrameToken_) {
+                framePool_.FrameArrived(frameToken_);
+                hasFrameToken_ = false;
+            }
+            if (item_ && hasClosedToken_) {
+                item_.Closed(closedToken_);
+                hasClosedToken_ = false;
+            }
+            if (session_) {
+                session_.Close();
+                session_ = nullptr;
+            }
+            if (framePool_) {
+                framePool_.Close();
+                framePool_ = nullptr;
+            }
+            item_ = nullptr;
+        } catch (...) {
+            session_ = nullptr;
+            framePool_ = nullptr;
+            item_ = nullptr;
+            hasFrameToken_ = false;
+            hasClosedToken_ = false;
+        }
+
+        boundHwnd_ = nullptr;
+        slotTag_.clear();
+        poolSize_ = {0, 0};
+        itemClosed_.store(false);
+        hasDeliveredInitialFrame_ = false;
+
+        if (prevHwnd != nullptr && reason != nullptr && std::string_view(reason) != "dtor") {
+            LogInfo(
+                "ColorSampler",
+                "Closed persistent WGC stream [" + prevTag + "] for " + FormatHwnd(prevHwnd) +
+                    " (reason=" + reason + ")."
+            );
+        }
+    }
+
+    [[nodiscard]] bool IsBoundTo(HWND hwnd) const noexcept {
+        return boundHwnd_ != nullptr && boundHwnd_ == hwnd && !itemClosed_.load() && session_ != nullptr && framePool_ != nullptr;
+    }
+
+    GrabResult GrabFrame(
+        const winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice& winrtDevice,
+        bool borderApiPresent,
+        bool& loggedBorderWarn,
+        HWND targetHwnd,
+        const char* slotTag,
+        winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& outFrame,
+        std::string& outError
+    ) {
+        outFrame = nullptr;
+        if (!winrtDevice || targetHwnd == nullptr || !::IsWindow(targetHwnd)) {
+            Close("invalid-target");
+            outError = "WGC device unavailable or target HWND invalid";
+            return GrabResult::Failed;
+        }
+
+        if (!frameEvent_) {
+            frameEvent_.Reset(::CreateEventW(nullptr, FALSE, FALSE, nullptr));
+            if (!frameEvent_) {
+                outError = "CreateEventW(wgcFrameEvent) failed: " + Logger::FormatWin32Error(::GetLastError());
+                return GrabResult::Failed;
+            }
+        }
+
+        try {
+            if (!IsBoundTo(targetHwnd)) {
+                if (!Open(winrtDevice, borderApiPresent, loggedBorderWarn, targetHwnd, slotTag, outError)) {
+                    return GrabResult::Failed;
+                }
+            }
+
+            if (!hasDeliveredInitialFrame_) {
+                auto frame = WaitAndPullLatestFrame(kWgcInitialFrameTimeoutMs);
+                if (!frame) {
+                    Close("initial-timeout");
+                    outError = "Persistent WGC initial frame timeout (" + std::to_string(kWgcInitialFrameTimeoutMs) +
+                               "ms) for " + FormatHwnd(targetHwnd);
+                    return GrabResult::Failed;
+                }
+                SyncPoolSizeIfNeeded(winrtDevice, frame.ContentSize());
+                hasDeliveredInitialFrame_ = true;
+                outFrame = std::move(frame);
+                return GrabResult::FreshFrame;
+            }
+
+            // Pool uses 2 buffers: drain stale older buffer while keeping the newest buffered frame.
+            // Freeing at least 1 buffer allows DWM to push a fresh frame within ~16ms if animating,
+            // while holding 'latest' guarantees single-shot updates during sleep are never lost.
+            winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame latest{nullptr};
+            while (auto next = framePool_.TryGetNextFrame()) {
+                if (latest) {
+                    latest.Close();
+                }
+                latest = std::move(next);
+            }
+
+            if (!latest) {
+                return GrabResult::Unchanged;
+            }
+
+            ::ResetEvent(frameEvent_.Get());
+            if (::WaitForSingleObject(frameEvent_.Get(), kWgcFreshFrameWaitMs) == WAIT_OBJECT_0) {
+                while (auto newer = framePool_.TryGetNextFrame()) {
+                    latest.Close();
+                    latest = std::move(newer);
+                }
+            }
+
+            if (itemClosed_.load()) {
+                latest.Close();
+                Close("item-closed");
+                outError = "Captured window closed";
+                return GrabResult::Failed;
+            }
+
+            SyncPoolSizeIfNeeded(winrtDevice, latest.ContentSize());
+            outFrame = std::move(latest);
+            return GrabResult::FreshFrame;
+        } catch (const winrt::hresult_error& ex) {
+            Close("winrt-exception");
+            outError = "WinRT persistent WGC exception " + Logger::FormatHResult(ex.code()) +
+                       " (" + Logger::WideToUtf8(ex.message().c_str()) + ")";
+            return GrabResult::Failed;
+        }
+    }
+
+private:
+    bool Open(
+        const winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice& winrtDevice,
+        bool borderApiPresent,
+        bool& loggedBorderWarn,
+        HWND targetHwnd,
+        const char* slotTag,
+        std::string& outError
+    ) {
+        Close("rebind");
+
+        auto interop = winrt::get_activation_factory<
+            winrt::Windows::Graphics::Capture::GraphicsCaptureItem,
+            IGraphicsCaptureItemInterop>();
+
+        winrt::Windows::Graphics::Capture::GraphicsCaptureItem item{nullptr};
+        const HRESULT hrCreate = interop->CreateForWindow(
+            targetHwnd,
+            winrt::guid_of<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem>(),
+            winrt::put_abi(item)
+        );
+        if (FAILED(hrCreate) || !item) {
+            outError = "CreateForWindow(" + FormatHwnd(targetHwnd) + ") failed: " + Logger::FormatHResult(hrCreate);
+            return false;
+        }
+
+        const auto itemSize = item.Size();
+        if (itemSize.Width <= 4 || itemSize.Height <= 4) {
+            outError = "Capture item size too small (" + std::to_string(itemSize.Width) + "x" +
+                       std::to_string(itemSize.Height) + ")";
+            return false;
+        }
+
+        auto framePool = winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
+            winrtDevice,
+            winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,
+            itemSize
+        );
+        auto session = framePool.CreateCaptureSession(item);
+
+        if (borderApiPresent) {
+            try {
+                session.IsBorderRequired(false);
+            } catch (const winrt::hresult_error& ex) {
+                if (!loggedBorderWarn) {
+                    loggedBorderWarn = true;
+                    LogWarn(
+                        "ColorSampler",
+                        "IsBorderRequired(false) failed: " + Logger::FormatHResult(ex.code())
+                    );
+                }
+            }
+        }
+        // Intentionally do NOT call session.IsCursorCaptureEnabled(false):
+        // toggling cursor exclusion on Win11 DWM disturbs hardware cursor / MPO planes and causes pointer flicker.
+        // Our 60-30-10 dominant cluster extractor naturally ignores tiny pointer pixels.
+
+        ::ResetEvent(frameEvent_.Get());
+        itemClosed_.store(false);
+
+        HANDLE rawEv = frameEvent_.Get();
+        closedToken_ = item.Closed(
+            [this, rawEv](const winrt::Windows::Graphics::Capture::GraphicsCaptureItem&,
+                          const winrt::Windows::Foundation::IInspectable&) {
+                itemClosed_.store(true);
+                ::SetEvent(rawEv);
+            }
+        );
+        hasClosedToken_ = true;
+
+        frameToken_ = framePool.FrameArrived(
+            [rawEv](const winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool&,
+                    const winrt::Windows::Foundation::IInspectable&) {
+                ::SetEvent(rawEv);
+            }
+        );
+        hasFrameToken_ = true;
+
+        session.StartCapture();
+
+        item_ = std::move(item);
+        framePool_ = std::move(framePool);
+        session_ = std::move(session);
+        boundHwnd_ = targetHwnd;
+        slotTag_ = (slotTag != nullptr) ? slotTag : "unknown";
+        poolSize_ = itemSize;
+        hasDeliveredInitialFrame_ = false;
+
+        LogInfo(
+            "ColorSampler",
+            "Opened persistent WGC stream [" + slotTag_ + "] for " + FormatHwnd(targetHwnd) +
+                " (" + std::to_string(itemSize.Width) + "x" + std::to_string(itemSize.Height) +
+                ", borderless=" + (borderApiPresent ? "YES" : "NO") + ", cursorExclusion=OFF)."
+        );
+        return true;
+    }
+
+    winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame WaitAndPullLatestFrame(DWORD timeoutMs) {
+        if (auto immediate = framePool_.TryGetNextFrame()) {
+            return immediate;
+        }
+        const DWORD waitRes = ::WaitForSingleObject(frameEvent_.Get(), timeoutMs);
+        if (waitRes != WAIT_OBJECT_0 || itemClosed_.load()) {
+            return nullptr;
+        }
+        winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame latest{nullptr};
+        while (auto next = framePool_.TryGetNextFrame()) {
+            if (latest) {
+                latest.Close();
+            }
+            latest = std::move(next);
+        }
+        return latest;
+    }
+
+    void SyncPoolSizeIfNeeded(
+        const winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice& winrtDevice,
+        const winrt::Windows::Graphics::SizeInt32& contentSize
+    ) {
+        if (contentSize.Width > 4 && contentSize.Height > 4 &&
+            (contentSize.Width != poolSize_.Width || contentSize.Height != poolSize_.Height)) {
+            framePool_.Recreate(
+                winrtDevice,
+                winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                2,
+                contentSize
+            );
+            poolSize_ = contentSize;
+        }
+    }
+
+    HWND boundHwnd_ = nullptr;
+    std::string slotTag_;
+    winrt::Windows::Graphics::Capture::GraphicsCaptureItem item_{nullptr};
+    winrt::event_token closedToken_{};
+    bool hasClosedToken_ = false;
+    std::atomic<bool> itemClosed_{false};
+
+    winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool framePool_{nullptr};
+    winrt::event_token frameToken_{};
+    bool hasFrameToken_ = false;
+    winrt::Windows::Graphics::Capture::GraphicsCaptureSession session_{nullptr};
+    winrt::Windows::Graphics::SizeInt32 poolSize_{0, 0};
+    UniqueHandle frameEvent_;
+    bool hasDeliveredInitialFrame_ = false;
+};
+
+// Persistent multi-slot borderless WGC capturer (one reusable stream per role: wallpaper / primary / secondary).
+class WgcPersistentCapturer {
 public:
     bool Initialize() {
         supported_ = winrt::Windows::Graphics::Capture::GraphicsCaptureSession::IsSupported();
         borderApiPresent_ = winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
             L"Windows.Graphics.Capture.GraphicsCaptureSession",
             L"IsBorderRequired"
-        );
-        cursorApiPresent_ = winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
-            L"Windows.Graphics.Capture.GraphicsCaptureSession",
-            L"IsCursorCaptureEnabled"
         );
         if (!supported_) {
             LogWarn("ColorSampler", "Windows.Graphics.Capture is not supported on this system.");
@@ -480,16 +1108,27 @@ public:
             return false;
         }
         winrtDevice_ = inspectable.as<winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>();
-        frameEvent_.Reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
-        return static_cast<bool>(frameEvent_);
+        return true;
     }
 
     [[nodiscard]] bool IsReady() const noexcept {
         return supported_ && d3dDevice_ != nullptr && winrtDevice_ != nullptr;
     }
 
+    void CloseSlot(WgcStreamSlot slot, const char* reason) noexcept {
+        streams_[static_cast<std::size_t>(slot)].Close(reason);
+    }
+
+    void CloseAll(const char* reason) noexcept {
+        for (auto& s : streams_) {
+            s.Close(reason);
+        }
+    }
+
     template <typename RoiBuilderFn>
     CaptureStatus CaptureRegion(
+        WgcStreamSlot slot,
+        const char* slotTag,
         HWND targetHwnd,
         RoiBuilderFn&& buildRoi,
         std::vector<SamplePixel>& outPixels,
@@ -497,103 +1136,37 @@ public:
     ) {
         outPixels.clear();
         if (!IsReady() || targetHwnd == nullptr || !::IsWindow(targetHwnd)) {
+            CloseSlot(slot, "not-ready");
             outError = "WGC not ready or invalid HWND";
             return CaptureStatus::Failed;
         }
 
-        try {
-            auto interop = winrt::get_activation_factory<
-                winrt::Windows::Graphics::Capture::GraphicsCaptureItem,
-                IGraphicsCaptureItemInterop>();
-
-            winrt::Windows::Graphics::Capture::GraphicsCaptureItem item{nullptr};
-            const HRESULT hrCreate = interop->CreateForWindow(
-                targetHwnd,
-                winrt::guid_of<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem>(),
-                winrt::put_abi(item)
-            );
-            if (FAILED(hrCreate) || !item) {
-                outError = "CreateForWindow(" + FormatHwnd(targetHwnd) + ") failed: " + Logger::FormatHResult(hrCreate);
-                return CaptureStatus::Failed;
-            }
-
-            const auto itemSize = item.Size();
-            if (itemSize.Width <= 4 || itemSize.Height <= 4) {
-                outError = "Capture item size too small (" + std::to_string(itemSize.Width) + "x" +
-                           std::to_string(itemSize.Height) + ")";
-                return CaptureStatus::Failed;
-            }
-
-            auto framePool = winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
-                winrtDevice_,
-                winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                1,
-                itemSize
-            );
-            auto session = framePool.CreateCaptureSession(item);
-
-            if (borderApiPresent_) {
-                try {
-                    session.IsBorderRequired(false);
-                } catch (const winrt::hresult_error& ex) {
-                    if (!loggedBorderWarn_) {
-                        loggedBorderWarn_ = true;
-                        LogWarn(
-                            "ColorSampler",
-                            "IsBorderRequired(false) failed: " + Logger::FormatHResult(ex.code())
-                        );
-                    }
-                }
-            }
-            if (cursorApiPresent_) {
-                try {
-                    session.IsCursorCaptureEnabled(false);
-                } catch (...) {
-                }
-            }
-
-            ::ResetEvent(frameEvent_.Get());
-            std::atomic<bool> gotFrame{false};
-            winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame capturedFrame{nullptr};
-
-            auto token = framePool.FrameArrived(
-                [&](const winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool& sender,
-                    const winrt::Windows::Foundation::IInspectable&) {
-                    if (auto frame = sender.TryGetNextFrame()) {
-                        if (!gotFrame.exchange(true)) {
-                            capturedFrame = std::move(frame);
-                            ::SetEvent(frameEvent_.Get());
-                        } else {
-                            frame.Close();
-                        }
-                    }
-                }
-            );
-
-            session.StartCapture();
-            const DWORD waitRes = ::WaitForSingleObject(frameEvent_.Get(), kWgcFrameTimeoutMs);
-            framePool.FrameArrived(token);
-            session.Close();
-
-            if (waitRes != WAIT_OBJECT_0 || !capturedFrame) {
-                framePool.Close();
-                outError = "WGC frame timeout (" + std::to_string(kWgcFrameTimeoutMs) + "ms) for " + FormatHwnd(targetHwnd);
-                return CaptureStatus::Failed;
-            }
-
-            const CaptureStatus readStatus = ReadRoiSamples(capturedFrame, buildRoi, outPixels, outError);
-            capturedFrame.Close();
-            framePool.Close();
-            return readStatus;
-        } catch (const winrt::hresult_error& ex) {
-            outError = "WinRT WGC exception " + Logger::FormatHResult(ex.code()) +
-                       " (" + Logger::WideToUtf8(ex.message().c_str()) + ")";
+        winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame capturedFrame{nullptr};
+        const auto grab = streams_[static_cast<std::size_t>(slot)].GrabFrame(
+            winrtDevice_,
+            borderApiPresent_,
+            loggedBorderWarn_,
+            targetHwnd,
+            slotTag,
+            capturedFrame,
+            outError
+        );
+        if (grab == WgcPersistentStream::GrabResult::Unchanged) {
+            return CaptureStatus::Unchanged;
+        }
+        if (grab != WgcPersistentStream::GrabResult::FreshFrame || !capturedFrame) {
             return CaptureStatus::Failed;
         }
+
+        const CaptureStatus readStatus = ReadRoiSamples(capturedFrame, buildRoi, outPixels, outError);
+        capturedFrame.Close();
+        return readStatus;
     }
 
     template <typename RoiBuilderFn>
     CaptureStatus CaptureWindowRows(
+        WgcStreamSlot slot,
+        const char* slotTag,
         HWND targetHwnd,
         RoiBuilderFn&& buildRoi,
         int denseBottomRows,
@@ -602,99 +1175,31 @@ public:
     ) {
         outRows.clear();
         if (!IsReady() || targetHwnd == nullptr || !::IsWindow(targetHwnd)) {
+            CloseSlot(slot, "not-ready");
             outError = "WGC not ready or invalid HWND";
             return CaptureStatus::Failed;
         }
 
-        try {
-            auto interop = winrt::get_activation_factory<
-                winrt::Windows::Graphics::Capture::GraphicsCaptureItem,
-                IGraphicsCaptureItemInterop>();
-
-            winrt::Windows::Graphics::Capture::GraphicsCaptureItem item{nullptr};
-            const HRESULT hrCreate = interop->CreateForWindow(
-                targetHwnd,
-                winrt::guid_of<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem>(),
-                winrt::put_abi(item)
-            );
-            if (FAILED(hrCreate) || !item) {
-                outError = "CreateForWindow(" + FormatHwnd(targetHwnd) + ") failed: " + Logger::FormatHResult(hrCreate);
-                return CaptureStatus::Failed;
-            }
-
-            const auto itemSize = item.Size();
-            if (itemSize.Width <= 4 || itemSize.Height <= 4) {
-                outError = "Capture item size too small (" + std::to_string(itemSize.Width) + "x" +
-                           std::to_string(itemSize.Height) + ")";
-                return CaptureStatus::Failed;
-            }
-
-            auto framePool = winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
-                winrtDevice_,
-                winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                1,
-                itemSize
-            );
-            auto session = framePool.CreateCaptureSession(item);
-
-            if (borderApiPresent_) {
-                try {
-                    session.IsBorderRequired(false);
-                } catch (const winrt::hresult_error& ex) {
-                    if (!loggedBorderWarn_) {
-                        loggedBorderWarn_ = true;
-                        LogWarn(
-                            "ColorSampler",
-                            "IsBorderRequired(false) failed: " + Logger::FormatHResult(ex.code())
-                        );
-                    }
-                }
-            }
-            if (cursorApiPresent_) {
-                try {
-                    session.IsCursorCaptureEnabled(false);
-                } catch (...) {
-                }
-            }
-
-            ::ResetEvent(frameEvent_.Get());
-            std::atomic<bool> gotFrame{false};
-            winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame capturedFrame{nullptr};
-
-            auto token = framePool.FrameArrived(
-                [&](const winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool& sender,
-                    const winrt::Windows::Foundation::IInspectable&) {
-                    if (auto frame = sender.TryGetNextFrame()) {
-                        if (!gotFrame.exchange(true)) {
-                            capturedFrame = std::move(frame);
-                            ::SetEvent(frameEvent_.Get());
-                        } else {
-                            frame.Close();
-                        }
-                    }
-                }
-            );
-
-            session.StartCapture();
-            const DWORD waitRes = ::WaitForSingleObject(frameEvent_.Get(), kWgcFrameTimeoutMs);
-            framePool.FrameArrived(token);
-            session.Close();
-
-            if (waitRes != WAIT_OBJECT_0 || !capturedFrame) {
-                framePool.Close();
-                outError = "WGC frame timeout (" + std::to_string(kWgcFrameTimeoutMs) + "ms) for " + FormatHwnd(targetHwnd);
-                return CaptureStatus::Failed;
-            }
-
-            const CaptureStatus readStatus = ReadRoiRows(capturedFrame, buildRoi, denseBottomRows, outRows, outError);
-            capturedFrame.Close();
-            framePool.Close();
-            return readStatus;
-        } catch (const winrt::hresult_error& ex) {
-            outError = "WinRT WGC exception " + Logger::FormatHResult(ex.code()) +
-                       " (" + Logger::WideToUtf8(ex.message().c_str()) + ")";
+        winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame capturedFrame{nullptr};
+        const auto grab = streams_[static_cast<std::size_t>(slot)].GrabFrame(
+            winrtDevice_,
+            borderApiPresent_,
+            loggedBorderWarn_,
+            targetHwnd,
+            slotTag,
+            capturedFrame,
+            outError
+        );
+        if (grab == WgcPersistentStream::GrabResult::Unchanged) {
+            return CaptureStatus::Unchanged;
+        }
+        if (grab != WgcPersistentStream::GrabResult::FreshFrame || !capturedFrame) {
             return CaptureStatus::Failed;
         }
+
+        const CaptureStatus readStatus = ReadRoiRows(capturedFrame, buildRoi, denseBottomRows, outRows, outError);
+        capturedFrame.Close();
+        return readStatus;
     }
 
 private:
@@ -932,7 +1437,6 @@ private:
 
     bool supported_ = false;
     bool borderApiPresent_ = false;
-    bool cursorApiPresent_ = false;
     bool loggedBorderWarn_ = false;
 
     ComPtr<ID3D11Device> d3dDevice_;
@@ -942,7 +1446,7 @@ private:
     UINT stagingW_ = 0;
     UINT stagingH_ = 0;
     DXGI_FORMAT stagingFmt_ = DXGI_FORMAT_UNKNOWN;
-    UniqueHandle frameEvent_;
+    std::array<WgcPersistentStream, static_cast<std::size_t>(WgcStreamSlot::Count)> streams_;
 };
 
 RoiRectPx BuildWallpaperRoi(
@@ -1185,13 +1689,22 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
         LogWarn("ColorSampler", "CoCreateInstance(CLSID_WICImagingFactory) failed: " + Logger::FormatHResult(hrWic));
     }
 
-    WgcSingleShotCapturer wgc;
+    PrintWindowCapturer printWinCapturer;
+    WgcPersistentCapturer wgc;
     const bool wgcReady = wgc.Initialize();
-    LogInfo("ColorSampler", std::string("ColorSampler MTA init complete: wgcReady=") + (wgcReady ? "YES" : "NO"));
+    LogInfo(
+        "ColorSampler",
+        std::string("ColorSampler MTA init complete: windowPrimary=PrintWindow(PW_RENDERFULLCONTENT), wgcPersistentReady=") +
+            (wgcReady ? "YES" : "NO")
+    );
 
     struct WindowSlotRuntime {
         bool hasPalette = false;
         WindowPalette current{};
+        bool hasLastCandidate = false;
+        WindowPalette lastCandidate{};
+        std::uint64_t lastCandidateWindowId = 0;
+        std::uint64_t pwFallbackWindowId = 0;
         WindowPaletteDebouncer debouncer;
         std::uint64_t lastFailedWindowId = 0;
         Clock::time_point nextSampleAt = Clock::now();
@@ -1242,8 +1755,10 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
             staticWallpaperDirty_ = false;
         }
 
-        // Completely sleep (0% CPU/GPU) when preset mode or display avoidance / user pause is active.
+        // Completely sleep (0% CPU/GPU, 0 open WGC sessions) when preset mode or display avoidance / user pause is active.
         if (!req.liveEnabled || req.isSleeping) {
+            wgc.CloseAll(req.liveEnabled ? "sleep" : "preset-mode");
+            printWinCapturer.ReleaseBuffers();
             ::WaitForSingleObject(wakeEvent_.Get(), INFINITE);
             continue;
         }
@@ -1261,9 +1776,12 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                 LogInfo(
                     "ColorSampler",
                     isDynamic
-                        ? ("Wallpaper source mode: DYNAMIC via WGC root " + FormatHwnd(cachedDynamicWallpaperRoot))
+                        ? ("Wallpaper source mode: DYNAMIC via persistent WGC root " + FormatHwnd(cachedDynamicWallpaperRoot))
                         : "Wallpaper source mode: STATIC via IDesktopWallpaper + WIC cache"
                 );
+                if (!isDynamic) {
+                    wgc.CloseSlot(WgcStreamSlot::Wallpaper, "switched-to-static");
+                }
                 lastDynamicWallpaperMode = isDynamic;
                 initializedWallpaperMode = true;
                 immediateWp = true;
@@ -1271,11 +1789,13 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
             nextModeDetectAt = now + kWallpaperModeRedetectInterval;
         }
 
-        // 2. Wallpaper sampling (dynamic WGC @ 1Hz, or static WIC cached on-demand)
+        // 2. Wallpaper sampling (persistent WGC @ 1Hz, or static WIC cached on-demand)
         if (cachedDynamicWallpaperRoot != nullptr && wgcReady) {
             if (immediateWp || now >= nextWallpaperSampleAt) {
                 std::string err;
                 const auto status = wgc.CaptureRegion(
+                    WgcStreamSlot::Wallpaper,
+                    "wallpaper",
                     cachedDynamicWallpaperRoot,
                     [&req](UINT fw, UINT fh) {
                         return BuildWallpaperRoi(fw, fh, req.taskbarGeom, req.sampleAboveTaskbar);
@@ -1302,6 +1822,8 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                             );
                         }
                     }
+                } else if (status == CaptureStatus::Unchanged) {
+                    // Dynamic wallpaper did not present a new frame since last poll; keep existing palette quietly.
                 } else {
                     LogWarn("ColorSampler", "Dynamic wallpaper WGC sample failed: " + err);
                     // Force re-detect next cycle in case Wallpaper Engine restarted or closed
@@ -1310,6 +1832,7 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                 nextWallpaperSampleAt = Clock::now() + kDynamicWallpaperInterval;
             }
         } else {
+            wgc.CloseSlot(WgcStreamSlot::Wallpaper, "static-or-unavailable");
             // Static wallpaper path: zero ongoing GPU cost, re-read only when path/setting changes
             if (!hasWallpaper || staticDirty || immediateWp || cachedAboveSetting != req.sampleAboveTaskbar) {
                 const StaticWallpaperInfo wpInfo = QueryStaticWallpaperInfo();
@@ -1354,10 +1877,11 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
             }
         }
 
-        // 3. Active window sampling (primary slot + optional secondary right-split slot)
+        // 3. Active window sampling (primary PrintWindow zero-WGC path, automatic sticky fallback to persistent WGC)
         auto sampleWindowSlot = [&](
             const PigmentTargetWindow& target,
             WindowSlotRuntime& slot,
+            WgcStreamSlot wgcSlot,
             bool immediate,
             bool agile,
             const char* slotTag,
@@ -1366,12 +1890,21 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
             slot.debouncer.SetLevel(req.colorDebounceLevel);
             const DebounceProfile debounceProfile = slot.debouncer.Profile();
 
-            if (target.id == 0 || !wgcReady) {
+            if (target.id == 0) {
                 slot.lastFailedWindowId = 0;
+                slot.pwFallbackWindowId = 0;
+                slot.hasLastCandidate = false;
+                slot.lastCandidateWindowId = 0;
+                wgc.CloseSlot(wgcSlot, "no-target-window");
                 return;
             }
             if (!immediate && now < slot.nextSampleAt) {
                 return;
+            }
+
+            if (slot.pwFallbackWindowId != 0 && slot.pwFallbackWindowId != target.id) {
+                slot.pwFallbackWindowId = 0;
+                wgc.CloseSlot(wgcSlot, "target-changed-back-to-printwindow");
             }
 
             const HWND targetHwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(target.id));
@@ -1379,28 +1912,33 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
             CaptureStatus status = CaptureStatus::Failed;
             WindowPalette candidate{};
             std::string modeTag;
+            std::string backendTag;
 
-            if (target.isDippedSmallWindow) {
-                status = wgc.CaptureRegion(
-                    targetHwnd,
-                    [&req, &target](UINT fw, UINT fh) {
-                        return BuildWindowRoi(fw, fh, target, req.taskbarGeom);
-                    },
-                    pixelScratch,
-                    err
-                );
-                if (status == CaptureStatus::Ok) {
-                    candidate = ExtractWindowPalette(pixelScratch, currentWallpaper);
-                    modeTag = " [dipped-slice]";
+            auto captureWithPrintWindow = [&]() -> CaptureStatus {
+                if (target.isDippedSmallWindow) {
+                    const CaptureStatus st = printWinCapturer.CaptureRegion(
+                        targetHwnd,
+                        [&req, &target](UINT fw, UINT fh) {
+                            return BuildWindowRoi(fw, fh, target, req.taskbarGeom);
+                        },
+                        pixelScratch,
+                        err
+                    );
+                    if (st == CaptureStatus::Ok) {
+                        candidate = ExtractWindowPalette(pixelScratch, currentWallpaper);
+                        modeTag = " [dipped-slice]";
+                        backendTag = "PW";
+                    }
+                    return st;
                 }
-            } else {
+
                 const int maxBorderScanPx = std::clamp(
                     static_cast<int>(std::lround(10.0f * std::max(1.0f, req.taskbarGeom.dpiScale))),
                     10,
                     20
                 );
                 const int denseRows = req.windowBorderStartPx + maxBorderScanPx + 2;
-                status = wgc.CaptureWindowRows(
+                const CaptureStatus st = printWinCapturer.CaptureWindowRows(
                     targetHwnd,
                     [&req](UINT fw, UINT fh) {
                         return BuildWindowAdaptiveStripRoi(fw, fh, req.taskbarGeom);
@@ -1409,7 +1947,7 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                     rowScratch,
                     err
                 );
-                if (status == CaptureStatus::Ok) {
+                if (st == CaptureStatus::Ok) {
                     const auto adaptive = ExtractWindowPaletteAdaptive(
                         rowScratch,
                         currentWallpaper,
@@ -1427,11 +1965,123 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                         modeTag = " [adaptive:" + std::string(modeName) +
                                   " start=" + std::to_string(req.windowBorderStartPx) + "px uniform]";
                     }
+                    backendTag = "PW";
                 }
+                return st;
+            };
+
+            auto captureWithWgcFallback = [&]() -> CaptureStatus {
+                if (!wgcReady) {
+                    return CaptureStatus::Failed;
+                }
+                if (target.isDippedSmallWindow) {
+                    const CaptureStatus st = wgc.CaptureRegion(
+                        wgcSlot,
+                        slotTag,
+                        targetHwnd,
+                        [&req, &target](UINT fw, UINT fh) {
+                            return BuildWindowRoi(fw, fh, target, req.taskbarGeom);
+                        },
+                        pixelScratch,
+                        err
+                    );
+                    if (st == CaptureStatus::Ok) {
+                        candidate = ExtractWindowPalette(pixelScratch, currentWallpaper);
+                        modeTag = " [dipped-slice]";
+                        backendTag = "WGC-Persistent";
+                    }
+                    return st;
+                }
+
+                const int maxBorderScanPx = std::clamp(
+                    static_cast<int>(std::lround(10.0f * std::max(1.0f, req.taskbarGeom.dpiScale))),
+                    10,
+                    20
+                );
+                const int denseRows = req.windowBorderStartPx + maxBorderScanPx + 2;
+                const CaptureStatus st = wgc.CaptureWindowRows(
+                    wgcSlot,
+                    slotTag,
+                    targetHwnd,
+                    [&req](UINT fw, UINT fh) {
+                        return BuildWindowAdaptiveStripRoi(fw, fh, req.taskbarGeom);
+                    },
+                    denseRows,
+                    rowScratch,
+                    err
+                );
+                if (st == CaptureStatus::Ok) {
+                    const auto adaptive = ExtractWindowPaletteAdaptive(
+                        rowScratch,
+                        currentWallpaper,
+                        req.windowSampleMode,
+                        req.windowBorderStartPx,
+                        maxBorderScanPx
+                    );
+                    candidate = adaptive.palette;
+                    const char* modeName = (req.windowSampleMode == WindowSampleMode::EdgeOnly) ? "edge" : "hybrid";
+                    if (adaptive.detectedDistinctBorder) {
+                        modeTag = " [adaptive:" + std::string(modeName) +
+                                  " start=" + std::to_string(req.windowBorderStartPx) +
+                                  "px border=" + std::to_string(adaptive.detectedBorderHeightPx) + "px]";
+                    } else {
+                        modeTag = " [adaptive:" + std::string(modeName) +
+                                  " start=" + std::to_string(req.windowBorderStartPx) + "px uniform]";
+                    }
+                    backendTag = "WGC-Persistent";
+                }
+                return st;
+            };
+
+            if (slot.pwFallbackWindowId == target.id) {
+                status = captureWithWgcFallback();
+            } else {
+                status = captureWithPrintWindow();
+                if (status != CaptureStatus::Ok && wgcReady) {
+                    const std::string pwErr = err;
+                    status = captureWithWgcFallback();
+                    if (status == CaptureStatus::Ok || status == CaptureStatus::Unchanged) {
+                        slot.pwFallbackWindowId = target.id;
+                        LogInfo(
+                            "ColorSampler",
+                            std::string("Window [") + slotTag + "] " + FormatHwnd(targetHwnd) +
+                                " switched to persistent WGC fallback (PrintWindow: " + pwErr + ")."
+                        );
+                    }
+                }
+            }
+
+            if (status == CaptureStatus::Unchanged) {
+                // Static WGC fallback window did not repaint; if debouncer has a pending confirmation,
+                // re-observe last raw candidate so pending confirmations still finish on schedule.
+                if (slot.debouncer.HasPending() && slot.hasLastCandidate && slot.lastCandidateWindowId == target.id) {
+                    const DebounceOutcome outcome = slot.debouncer.Observe(target.id, slot.lastCandidate, agile);
+                    if (outcome.shouldCommit) {
+                        slot.current = outcome.committedPalette;
+                        slot.hasPalette = true;
+                        outChanged = true;
+                        LogInfo(
+                            "ColorSampler",
+                            std::string("Committed live window palette [") + slotTag + "|WGC-Persistent] for " +
+                                FormatHwnd(targetHwnd) + " [confirmed-static]: win=" + FormatRgb(slot.current.winRgb) +
+                                " mid=" + FormatRgb(slot.current.midRgb) +
+                                " (dE=" + std::to_string(outcome.deltaE).substr(0, 5) +
+                                " lvl=" + std::to_string(req.colorDebounceLevel) + ")"
+                        );
+                    }
+                }
+                const int intervalMs = slot.debouncer.HasPending()
+                    ? debounceProfile.pendingConfirmIntervalMs
+                    : debounceProfile.recheckIntervalMs;
+                slot.nextSampleAt = Clock::now() + std::chrono::milliseconds(intervalMs);
+                return;
             }
 
             if (status == CaptureStatus::Ok) {
                 slot.lastFailedWindowId = 0;
+                slot.hasLastCandidate = true;
+                slot.lastCandidate = candidate;
+                slot.lastCandidateWindowId = target.id;
             } else {
                 if (slot.lastFailedWindowId != target.id) {
                     slot.lastFailedWindowId = target.id;
@@ -1443,6 +2093,7 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                 }
                 candidate = MakeWallpaperFallbackWindowPalette(currentWallpaper);
                 modeTag = " [fallback]";
+                backendTag = "Fallback";
             }
 
             const DebounceOutcome outcome = slot.debouncer.Observe(target.id, candidate, agile);
@@ -1452,7 +2103,8 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                 outChanged = true;
                 LogInfo(
                     "ColorSampler",
-                    std::string("Committed live window palette [") + slotTag + "] for " + FormatHwnd(targetHwnd) + modeTag +
+                    std::string("Committed live window palette [") + slotTag + "|" + backendTag + "] for " +
+                        FormatHwnd(targetHwnd) + modeTag +
                         ": win=" + FormatRgb(slot.current.winRgb) +
                         " mid=" + FormatRgb(slot.current.midRgb) +
                         " (dE=" + std::to_string(outcome.deltaE).substr(0, 5) +
@@ -1466,8 +2118,8 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
             slot.nextSampleAt = Clock::now() + std::chrono::milliseconds(intervalMs);
         };
 
-        sampleWindowSlot(req.primaryWindow, primarySlot, immediateWin, agileWinCommit, "primary", windowChanged);
-        sampleWindowSlot(req.secondaryWindow, secondarySlot, immediateSec, agileSecCommit, "secondary", secondaryWindowChanged);
+        sampleWindowSlot(req.primaryWindow, primarySlot, WgcStreamSlot::PrimaryWindow, immediateWin, agileWinCommit, "primary", windowChanged);
+        sampleWindowSlot(req.secondaryWindow, secondarySlot, WgcStreamSlot::SecondaryWindow, immediateSec, agileSecCommit, "secondary", secondaryWindowChanged);
 
         if ((wallpaperChanged || windowChanged || secondaryWindowChanged) && onUpdate_) {
             LiveColorUpdate update{};

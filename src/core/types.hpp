@@ -9,11 +9,30 @@
 namespace tintide {
 
 inline constexpr std::size_t kTideSampleCount = 64;
+inline constexpr std::size_t kMaxPigmentLayers = 3;
 
 struct RgbColor {
     float r = 0.0f;
     float g = 0.0f;
     float b = 0.0f;
+};
+
+enum class PigmentLayerMode : std::uint8_t {
+    Inactive = 0,
+    ActiveRise = 1, // Entering from desktop rise or dipped small window
+    ActiveSwap = 2, // Entering via live A->B window color swap
+    OutSwap = 3,    // Outgoing during live A->B window swap (uses max(G, A) spatial mask)
+    OutExit = 4     // Outgoing upon leaving fullscreen/snap/dip (uses A spatial mask, decouples from falling tide)
+};
+
+struct PigmentLayerState {
+    RgbColor winRgb{0.99f, 0.995f, 1.0f};
+    RgbColor midRgb{0.80f, 0.89f, 0.98f};
+    float inProgress = 0.0f;      // [0, 1] Active: live inflow progress; Outgoing: frozen reached inflow progress
+    float outProgress = 0.0f;     // [0, 1] Active: 0.0; Outgoing: rightward wash-out progress (1.0 = cleared)
+    float seed = 0.0f;            // Immutable wave phase seed for this layer's lifetime
+    PigmentLayerMode mode = PigmentLayerMode::Inactive;
+    bool enteredViaSwap = false;  // Preserves exact C0 curve continuity across Active -> Outgoing handoff
 };
 
 struct WindowPalette {
@@ -105,6 +124,11 @@ struct RenderFrame {
     float mouseX = 0.5f;
     float mouseEnergy = 0.0f;
 
+    // Multi-layer concurrent pigment streams (up to 3 simultaneous layers per channel for C0 mid-swap continuity)
+    std::array<PigmentLayerState, kMaxPigmentLayers> primaryLayers{};
+    std::array<PigmentLayerState, kMaxPigmentLayers> secondaryLayers{};
+
+    // Summary fields mirroring the newest incoming / newest outgoing layers (diagnostics & compatibility)
     RgbColor prevWin{0.99f, 0.995f, 1.0f};
     RgbColor prevMid{0.80f, 0.89f, 0.98f};
     RgbColor nextWin{0.99f, 0.995f, 1.0f};

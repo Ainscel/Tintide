@@ -352,6 +352,40 @@ private:
     HGDIOBJ obj_ = nullptr;
 };
 
+class UniqueMemDc {
+public:
+    UniqueMemDc() noexcept = default;
+    explicit UniqueMemDc(HDC dc) noexcept : dc_(dc) {}
+    ~UniqueMemDc() noexcept { Reset(); }
+
+    UniqueMemDc(const UniqueMemDc&) = delete;
+    UniqueMemDc& operator=(const UniqueMemDc&) = delete;
+
+    UniqueMemDc(UniqueMemDc&& other) noexcept
+        : dc_(std::exchange(other.dc_, nullptr)) {}
+
+    UniqueMemDc& operator=(UniqueMemDc&& other) noexcept {
+        if (this != &other) {
+            Reset();
+            dc_ = std::exchange(other.dc_, nullptr);
+        }
+        return *this;
+    }
+
+    void Reset(HDC newDc = nullptr) noexcept {
+        if (dc_ != nullptr) {
+            ::DeleteDC(dc_);
+        }
+        dc_ = newDc;
+    }
+
+    [[nodiscard]] HDC Get() const noexcept { return dc_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return dc_ != nullptr; }
+
+private:
+    HDC dc_ = nullptr;
+};
+
 class UniquePowerNotify {
 public:
     UniquePowerNotify() noexcept = default;

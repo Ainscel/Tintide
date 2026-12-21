@@ -19,7 +19,24 @@ namespace tintide::render {
 
 namespace {
 
-// Strict 16-byte-aligned cbuffer contract matching shaders/river.hlsl (17 x 16B = 272 bytes).
+// Strict 16-byte-aligned per-layer pigment block (3 x 16B = 48 bytes).
+struct alignas(16) PigmentLayerCB {
+    float winRgb[3];
+    float inProgress;
+
+    float midRgb[3];
+    float outProgress;
+
+    float seed;
+    float mode;           // 0=Inactive, 1=ActiveRise, 2=ActiveSwap, 3=OutSwap, 4=OutExit
+    float enteredViaSwap; // 0.0 or 1.0
+    float pad;
+};
+
+static_assert(sizeof(PigmentLayerCB) == 48, "PigmentLayerCB must be exactly 48 bytes");
+static_assert(sizeof(PigmentLayerCB) % 16 == 0, "PigmentLayerCB must be 16-byte aligned");
+
+// Strict 16-byte-aligned cbuffer contract matching shaders/river.hlsl (26 x 16B = 416 bytes).
 struct alignas(16) RiverConstants {
     float maxTide;
     float time;
@@ -28,77 +45,55 @@ struct alignas(16) RiverConstants {
 
     float mouseX;
     float mouseE;
-    float inProgress;
-    float prevSeed;
-
-    float currSeed;
     float lightTheme;
     float enableTrayClamp;
+
     float taskbarWidthLogical;
-
-    float prevWin[3];
     float taskbarHeightLogical;
-
-    float prevMid[3];
-    float outProgress;
-
-    float nextWin[3];
-    float outStartStrength;
-
-    float nextMid[3];
-    float outUseLiveMask;
-
-    float wpDeep[3];
     float dualSplitWeight;
-
-    float wpBlue[3];
     float splitBoundaryX;
 
-    float wpSkyMist[3];
-    float secInProgress;
-
-    float wpLavender[3];
-    float secOutProgress;
-
-    float wpPeach[3];
-    float secOutStartStrength;
-
-    float secPrevWin[3];
-    float secOutUseLiveMask;
-
-    float secPrevMid[3];
-    float secPrevSeed;
-
-    float secNextWin[3];
-    float secCurrSeed;
-
-    float secNextMid[3];
+    float wpDeep[3];
     float windowColorScale;
 
+    float wpBlue[3];
     float streamSharpness;
+
+    float wpSkyMist[3];
     float slopeFlowFollow;
+
+    float wpLavender[3];
+    float pad0;
+
+    float wpPeach[3];
     float pad1;
-    float pad2;
+
+    PigmentLayerCB primaryLayers[kMaxPigmentLayers];
+    PigmentLayerCB secondaryLayers[kMaxPigmentLayers];
 };
 
-static_assert(sizeof(RiverConstants) == 272, "RiverConstants must be exactly 272 bytes");
+static_assert(sizeof(RiverConstants) == 416, "RiverConstants must be exactly 416 bytes");
 static_assert(sizeof(RiverConstants) % 16 == 0, "RiverConstants must be 16-byte aligned");
-static_assert(offsetof(RiverConstants, prevWin) == 48, "RiverConstants::prevWin offset mismatch");
-static_assert(offsetof(RiverConstants, outProgress) == 76, "RiverConstants::outProgress offset mismatch");
-static_assert(offsetof(RiverConstants, outStartStrength) == 92, "RiverConstants::outStartStrength offset mismatch");
-static_assert(offsetof(RiverConstants, outUseLiveMask) == 108, "RiverConstants::outUseLiveMask offset mismatch");
-static_assert(offsetof(RiverConstants, wpDeep) == 112, "RiverConstants::wpDeep offset mismatch");
-static_assert(offsetof(RiverConstants, dualSplitWeight) == 124, "RiverConstants::dualSplitWeight offset mismatch");
-static_assert(offsetof(RiverConstants, wpPeach) == 176, "RiverConstants::wpPeach offset mismatch");
-static_assert(offsetof(RiverConstants, secPrevWin) == 192, "RiverConstants::secPrevWin offset mismatch");
-static_assert(offsetof(RiverConstants, secNextMid) == 240, "RiverConstants::secNextMid offset mismatch");
-static_assert(offsetof(RiverConstants, windowColorScale) == 252, "RiverConstants::windowColorScale offset mismatch");
-static_assert(offsetof(RiverConstants, streamSharpness) == 256, "RiverConstants::streamSharpness offset mismatch");
+static_assert(offsetof(RiverConstants, wpDeep) == 48, "RiverConstants::wpDeep offset mismatch");
+static_assert(offsetof(RiverConstants, wpPeach) == 112, "RiverConstants::wpPeach offset mismatch");
+static_assert(offsetof(RiverConstants, primaryLayers) == 128, "RiverConstants::primaryLayers offset mismatch");
+static_assert(offsetof(RiverConstants, secondaryLayers) == 272, "RiverConstants::secondaryLayers offset mismatch");
 
 void CopyRgb(float (&dst)[3], const RgbColor& src) noexcept {
     dst[0] = src.r;
     dst[1] = src.g;
     dst[2] = src.b;
+}
+
+void CopyPigmentLayer(PigmentLayerCB& dst, const PigmentLayerState& src) noexcept {
+    CopyRgb(dst.winRgb, src.winRgb);
+    dst.inProgress = src.inProgress;
+    CopyRgb(dst.midRgb, src.midRgb);
+    dst.outProgress = src.outProgress;
+    dst.seed = src.seed;
+    dst.mode = static_cast<float>(static_cast<std::uint8_t>(src.mode));
+    dst.enteredViaSwap = src.enteredViaSwap ? 1.0f : 0.0f;
+    dst.pad = 0.0f;
 }
 
 std::string ExtractBlobString(ID3DBlob* blob) {
@@ -330,7 +325,7 @@ bool D3DRenderer::CreatePipelineResources() {
         return false;
     }
 
-    LogInfo("D3DRenderer", "River pipeline resources ready (192B cbuffer + 64x1 RGBA8 tide texture + linear clamp sampler).");
+    LogInfo("D3DRenderer", "River pipeline resources ready (416B cbuffer + 64x1 RGBA8 tide texture + linear clamp sampler).");
     return true;
 }
 
@@ -647,7 +642,7 @@ bool D3DRenderer::RenderRiver(const RenderFrame& frame, const AppConfig& config)
     }
     context_->Unmap(tideTexture_.Get(), 0);
 
-    // 2. Upload 256B RiverConstants cbuffer
+    // 2. Upload 416B RiverConstants cbuffer (3 concurrent pigment layers per slot)
     D3D11_MAPPED_SUBRESOURCE mappedCb{};
     const HRESULT hrCb = context_->Map(riverConstantBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedCb);
     if (FAILED(hrCb)) {
@@ -663,48 +658,33 @@ bool D3DRenderer::RenderRiver(const RenderFrame& frame, const AppConfig& config)
 
     cb.mouseX = frame.mouseX;
     cb.mouseE = frame.mouseEnergy;
-    cb.inProgress = frame.pigmentInT;
-    cb.prevSeed = frame.prevSeed;
-
-    cb.currSeed = frame.currSeed;
     cb.lightTheme = frame.systemUsesLightTheme ? 1.0f : 0.0f;
     cb.enableTrayClamp = config.enableTrayClamp ? 1.0f : 0.0f;
+
     cb.taskbarWidthLogical = logicalWidth_;
-
-    CopyRgb(cb.prevWin, frame.prevWin);
     cb.taskbarHeightLogical = logicalHeight_;
-
-    CopyRgb(cb.prevMid, frame.prevMid);
-    cb.outProgress = frame.pigmentOutT;
-    CopyRgb(cb.nextWin, frame.nextWin);
-    cb.outStartStrength = frame.pigmentOutPeak;
-    CopyRgb(cb.nextMid, frame.nextMid);
-    cb.outUseLiveMask = frame.pigmentOutUseLiveMask ? 1.0f : 0.0f;
+    cb.dualSplitWeight = frame.dualSplitWeight;
+    cb.splitBoundaryX = frame.splitBoundaryX;
 
     CopyRgb(cb.wpDeep, frame.wallpaper.deep);
-    cb.dualSplitWeight = frame.dualSplitWeight;
-    CopyRgb(cb.wpBlue, frame.wallpaper.blue);
-    cb.splitBoundaryX = frame.splitBoundaryX;
-    CopyRgb(cb.wpSkyMist, frame.wallpaper.skyMist);
-    cb.secInProgress = frame.secPigmentInT;
-    CopyRgb(cb.wpLavender, frame.wallpaper.lavender);
-    cb.secOutProgress = frame.secPigmentOutT;
-    CopyRgb(cb.wpPeach, frame.wallpaper.peach);
-    cb.secOutStartStrength = frame.secPigmentOutPeak;
-
-    CopyRgb(cb.secPrevWin, frame.secPrevWin);
-    cb.secOutUseLiveMask = frame.secPigmentOutUseLiveMask ? 1.0f : 0.0f;
-    CopyRgb(cb.secPrevMid, frame.secPrevMid);
-    cb.secPrevSeed = frame.secPrevSeed;
-    CopyRgb(cb.secNextWin, frame.secNextWin);
-    cb.secCurrSeed = frame.secCurrSeed;
-    CopyRgb(cb.secNextMid, frame.secNextMid);
     cb.windowColorScale = std::clamp(static_cast<float>(config.windowColorPercent) / 40.0f, 0.25f, 1.875f);
 
+    CopyRgb(cb.wpBlue, frame.wallpaper.blue);
     cb.streamSharpness = std::clamp(config.streamSharpness, 0.0f, 1.0f);
+
+    CopyRgb(cb.wpSkyMist, frame.wallpaper.skyMist);
     cb.slopeFlowFollow = std::clamp(config.slopeFlowFollow, 0.20f, 1.0f);
+
+    CopyRgb(cb.wpLavender, frame.wallpaper.lavender);
+    cb.pad0 = 0.0f;
+
+    CopyRgb(cb.wpPeach, frame.wallpaper.peach);
     cb.pad1 = 0.0f;
-    cb.pad2 = 0.0f;
+
+    for (std::size_t i = 0; i < kMaxPigmentLayers; ++i) {
+        CopyPigmentLayer(cb.primaryLayers[i], frame.primaryLayers[i]);
+        CopyPigmentLayer(cb.secondaryLayers[i], frame.secondaryLayers[i]);
+    }
 
     std::memcpy(mappedCb.pData, &cb, sizeof(cb));
     context_->Unmap(riverConstantBuffer_.Get(), 0);

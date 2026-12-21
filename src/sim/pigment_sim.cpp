@@ -10,6 +10,7 @@ namespace {
 constexpr float kTwoPi = 6.28318530718f;
 constexpr float kColorEps = 1e-4f;
 constexpr float kPresenceEps = 0.002f;
+constexpr float kVisibleEps = 0.005f;
 
 RgbColor LerpColor(const RgbColor& a, const RgbColor& b, float t) noexcept {
     return RgbColor{
@@ -41,20 +42,28 @@ PigmentSim::PigmentSim(std::uint32_t seed) noexcept
 
 void PigmentSim::Reset(std::string_view initialPreset, bool initiallyPresent) {
     currentPreset_.assign(initialPreset.empty() ? "white" : initialPreset);
-    const WindowPalette pal = ResolvePresetPalette(currentPreset_);
-    prevWin_ = pal.winRgb;
-    prevMid_ = pal.midRgb;
-    nextWin_ = pal.winRgb;
-    nextMid_ = pal.midRgb;
-    inProgress_ = initiallyPresent ? 1.0f : 0.0f;
-    outProgress_ = 1.0f;
-    outStartStrength_ = 0.0f;
+    targetPalette_ = ResolvePresetPalette(currentPreset_);
+    for (auto& layer : layers_) {
+        layer = PigmentLayerState{};
+    }
+    layerCount_ = 0;
     wasPresent_ = initiallyPresent;
-    outflowIsExit_ = true;
-    prevSeed_ = 0.0f;
-    currSeed_ = 0.0f;
+    lastSeed_ = 0.0f;
     dualSplitWeight_ = 0.0f;
     splitBoundaryX_ = 0.5f;
+
+    if (initiallyPresent) {
+        PigmentLayerState settled{};
+        settled.winRgb = targetPalette_.winRgb;
+        settled.midRgb = targetPalette_.midRgb;
+        settled.inProgress = 1.0f;
+        settled.outProgress = 0.0f;
+        settled.seed = 0.0f;
+        settled.mode = PigmentLayerMode::ActiveRise;
+        settled.enteredViaSwap = false;
+        layers_[0] = settled;
+        layerCount_ = 1;
+    }
 }
 
 float PigmentSim::NextRandomUnit() noexcept {
@@ -66,42 +75,154 @@ float PigmentSim::NextRandomUnit() noexcept {
     return static_cast<float>(x & 0x00FFFFFFu) / static_cast<float>(0x01000000u);
 }
 
+float PigmentSim::NextWaveSeed() noexcept {
+    lastSeed_ = std::fmod(lastSeed_ + 1.37f + NextRandomUnit() * 1.9f, kTwoPi);
+    return lastSeed_;
+}
+
+bool PigmentSim::IsActiveMode(PigmentLayerMode mode) const noexcept {
+    return mode == PigmentLayerMode::ActiveRise || mode == PigmentLayerMode::ActiveSwap;
+}
+
+bool PigmentSim::IsOutgoingMode(PigmentLayerMode mode) const noexcept {
+    return mode == PigmentLayerMode::OutSwap || mode == PigmentLayerMode::OutExit;
+}
+
+const PigmentLayerState* PigmentSim::FindActiveLayer() const noexcept {
+    for (std::size_t i = layerCount_; i > 0; --i) {
+        if (IsActiveMode(layers_[i - 1].mode)) {
+            return &layers_[i - 1];
+        }
+    }
+    return nullptr;
+}
+
+PigmentLayerState* PigmentSim::FindActiveLayer() noexcept {
+    for (std::size_t i = layerCount_; i > 0; --i) {
+        if (IsActiveMode(layers_[i - 1].mode)) {
+            return &layers_[i - 1];
+        }
+    }
+    return nullptr;
+}
+
+const PigmentLayerState* PigmentSim::FindNewestOutgoingLayer() const noexcept {
+    for (std::size_t i = layerCount_; i > 0; --i) {
+        if (IsOutgoingMode(layers_[i - 1].mode)) {
+            return &layers_[i - 1];
+        }
+    }
+    return nullptr;
+}
+
+void PigmentSim::PushLayer(const PigmentLayerState& layer) noexcept {
+    if (layerCount_ >= kMaxPigmentLayers) {
+        // Evict the oldest outgoing tail (index 0) so newer mid-swap streams remain 100% continuous.
+        for (std::size_t i = 1; i < kMaxPigmentLayers; ++i) {
+            layers_[i - 1] = layers_[i];
+        }
+        layerCount_ = kMaxPigmentLayers - 1;
+    }
+    layers_[layerCount_++] = layer;
+    for (std::size_t i = layerCount_; i < kMaxPigmentLayers; ++i) {
+        layers_[i] = PigmentLayerState{};
+    }
+}
+
+void PigmentSim::CompactLayers() noexcept {
+    std::size_t writeIdx = 0;
+    for (std::size_t i = 0; i < layerCount_; ++i) {
+        const auto& l = layers_[i];
+        const bool finishedOutgoing = IsOutgoingMode(l.mode) && (l.outProgress >= 1.0f);
+        if (l.mode != PigmentLayerMode::Inactive && !finishedOutgoing) {
+            if (writeIdx != i) {
+                layers_[writeIdx] = l;
+            }
+            ++writeIdx;
+        }
+    }
+    layerCount_ = writeIdx;
+    for (std::size_t i = layerCount_; i < kMaxPigmentLayers; ++i) {
+        layers_[i] = PigmentLayerState{};
+    }
+}
+
+float PigmentSim::InProgress() const noexcept {
+    if (const auto* active = FindActiveLayer()) {
+        return active->inProgress;
+    }
+    return 0.0f;
+}
+
+float PigmentSim::OutProgress() const noexcept {
+    if (const auto* out = FindNewestOutgoingLayer()) {
+        return out->outProgress;
+    }
+    return 1.0f;
+}
+
+float PigmentSim::OutStartStrength() const noexcept {
+    if (const auto* out = FindNewestOutgoingLayer()) {
+        return out->inProgress;
+    }
+    return 0.0f;
+}
+
+float PigmentSim::PrevSeed() const noexcept {
+    if (const auto* out = FindNewestOutgoingLayer()) {
+        return out->seed;
+    }
+    return 0.0f;
+}
+
+float PigmentSim::CurrSeed() const noexcept {
+    if (const auto* active = FindActiveLayer()) {
+        return active->seed;
+    }
+    return lastSeed_;
+}
+
 void PigmentSim::SetTargetPalette(const WindowPalette& target) noexcept {
-    if (ColorsNearEqual(target.winRgb, nextWin_) && ColorsNearEqual(target.midRgb, nextMid_)) {
+    if (ColorsNearEqual(target.winRgb, targetPalette_.winRgb) &&
+        ColorsNearEqual(target.midRgb, targetPalette_.midRgb)) {
         return;
     }
 
+    targetPalette_ = target;
+
+    PigmentLayerState* active = FindActiveLayer();
     // If no window pigment is currently visible on the river, update silently so pure desktop never flashes.
-    if (!wasPresent_ && inProgress_ <= 0.005f) {
-        prevWin_ = target.winRgb;
-        prevMid_ = target.midRgb;
-        nextWin_ = target.winRgb;
-        nextMid_ = target.midRgb;
+    if (active == nullptr || (!wasPresent_ && active->inProgress <= kVisibleEps)) {
+        if (active != nullptr) {
+            active->winRgb = target.winRgb;
+            active->midRgb = target.midRgb;
+        }
         return;
     }
 
-    const float w = std::clamp(inProgress_, 0.0f, 1.0f);
-    const bool midActiveSwap = (!outflowIsExit_ && outProgress_ < 0.999f);
-    if (outProgress_ < 0.999f) {
-        prevWin_ = LerpColor(prevWin_, nextWin_, w);
-        prevMid_ = LerpColor(prevMid_, nextMid_, w);
-    } else {
-        prevWin_ = nextWin_;
-        prevMid_ = nextMid_;
+    // If the active layer has barely started (invisible <= 0.5%), replace its target color in place without spawning an empty ghost.
+    if (active->inProgress <= kVisibleEps) {
+        active->winRgb = target.winRgb;
+        active->midRgb = target.midRgb;
+        return;
     }
 
-    // Preserve full outgoing envelope during rapid mid-swap re-triggers so upper layers never drop out.
-    outStartStrength_ = midActiveSwap
-        ? std::clamp(std::max(outStartStrength_, inProgress_), 0.0f, 1.0f)
-        : std::clamp(inProgress_, 0.0f, 1.0f);
-    nextWin_ = target.winRgb;
-    nextMid_ = target.midRgb;
+    // C0-continuous handoff:
+    // 1. Any already-outgoing earlier layer(s) stay 100% untouched (keep their outProgress, seed, and pure color).
+    // 2. Current active layer converts IN-PLACE to OutSwap keeping its exact reached inProgress, seed, enteredViaSwap, and pure color.
+    active->mode = PigmentLayerMode::OutSwap;
+    active->outProgress = 0.0f;
 
-    prevSeed_ = currSeed_;
-    currSeed_ = std::fmod(currSeed_ + 1.37f + NextRandomUnit() * 1.9f, kTwoPi);
-    inProgress_ = 0.0f;
-    outProgress_ = 0.0f;
-    outflowIsExit_ = false;
+    // 3. Spawn a fresh ActiveSwap layer from the left (inProgress = 0 -> zero visual pop on the interrupt frame).
+    PigmentLayerState incoming{};
+    incoming.winRgb = target.winRgb;
+    incoming.midRgb = target.midRgb;
+    incoming.inProgress = 0.0f;
+    incoming.outProgress = 0.0f;
+    incoming.seed = NextWaveSeed();
+    incoming.mode = PigmentLayerMode::ActiveSwap;
+    incoming.enteredViaSwap = true;
+    PushLayer(incoming);
 }
 
 void PigmentSim::SetTargetPreset(std::string_view presetName) {
@@ -136,54 +257,75 @@ float PigmentSim::ComputeWallpaperSmoothingTau(const AppConfig& config) noexcept
 
 void PigmentSim::AdvanceWindowChannel(float safeDt, float flowSpeed, float laziness, bool presentNow) noexcept {
     if (presentNow && !wasPresent_) {
-        // Fresh window pigment arrival: pick a fresh wave phase so re-entering never looks static/rewound.
-        if (inProgress_ <= 0.005f) {
-            currSeed_ = std::fmod(currSeed_ + 1.37f + NextRandomUnit() * 1.9f, kTwoPi);
+        // Fresh window pigment arrival (desktop/dip -> active): spawn a clean ActiveRise layer with a fresh wave seed.
+        // Any still-draining OutExit layer remains in place and finishes smoothly without snapping.
+        if (FindActiveLayer() == nullptr) {
+            PigmentLayerState arrival{};
+            arrival.winRgb = targetPalette_.winRgb;
+            arrival.midRgb = targetPalette_.midRgb;
+            arrival.inProgress = 0.0f;
+            arrival.outProgress = 0.0f;
+            arrival.seed = NextWaveSeed();
+            arrival.mode = PigmentLayerMode::ActiveRise;
+            arrival.enteredViaSwap = false;
+            PushLayer(arrival);
         }
     } else if (!presentNow && wasPresent_) {
-        // Window left fullscreen/snap/dip: hand off active streams to rapid top-down rightward wash-out.
-        const bool midActiveSwap = (!outflowIsExit_ && outProgress_ < 0.999f);
-        const float exitPeak = midActiveSwap
-            ? std::clamp(std::max(outStartStrength_, inProgress_), 0.0f, 1.0f)
-            : std::clamp(inProgress_, 0.0f, 1.0f);
-        if (exitPeak > 0.005f) {
-            if (midActiveSwap) {
-                const float w = std::clamp(inProgress_, 0.0f, 1.0f);
-                prevWin_ = LerpColor(prevWin_, nextWin_, w);
-                prevMid_ = LerpColor(prevMid_, nextMid_, w);
-            } else {
-                prevWin_ = nextWin_;
-                prevMid_ = nextMid_;
+        // Window left fullscreen/snap/dip: hand off every live stream cleanly to rapid top-down rightward wash-out.
+        for (std::size_t i = 0; i < layerCount_; ++i) {
+            auto& l = layers_[i];
+            if (IsActiveMode(l.mode)) {
+                if (l.inProgress > kVisibleEps) {
+                    l.mode = PigmentLayerMode::OutExit;
+                    l.outProgress = 0.0f;
+                } else {
+                    l.mode = PigmentLayerMode::Inactive;
+                }
+            } else if (l.mode == PigmentLayerMode::OutSwap) {
+                // Keep existing outProgress so an already-exiting mid-swap layer never rewinds on exit.
+                l.mode = PigmentLayerMode::OutExit;
             }
-            prevSeed_ = currSeed_;
-            outStartStrength_ = exitPeak;
-            outProgress_ = 0.0f;
-            inProgress_ = 0.0f;
-            outflowIsExit_ = true;
+        }
+        CompactLayers();
+    }
+
+    // Count concurrent OutSwap layers so older trailing tails gently clear the queue without jumping.
+    std::size_t outSwapCount = 0;
+    std::size_t newestOutSwapIdx = kMaxPigmentLayers;
+    for (std::size_t i = 0; i < layerCount_; ++i) {
+        if (layers_[i].mode == PigmentLayerMode::OutSwap) {
+            ++outSwapCount;
+            newestOutSwapIdx = i;
         }
     }
 
-    if (presentNow) {
-        // In-window A->B swap is paced by river flowSpeed; height-gated arrival scales with (1/laziness, flowSpeed).
-        const float inRate = (!outflowIsExit_ && outProgress_ < 0.999f)
-            ? (0.34f + flowSpeed * 0.42f)
-            : ((0.72f + flowSpeed * 0.65f) / laziness);
-        inProgress_ = std::min(1.0f, inProgress_ + safeDt * inRate);
-    } else {
-        inProgress_ = 0.0f;
-    }
+    const float swapRate = 0.34f + flowSpeed * 0.42f;
+    const float riseRate = (0.72f + flowSpeed * 0.65f) / laziness;
+    const float exitRate = (1.30f + flowSpeed * 0.75f) / laziness;
 
-    if (outProgress_ < 1.0f) {
-        // Exit wash-out scales strictly with drain speed (1/laziness) + flowSpeed so pigment clears in ~35-45% of drain time.
-        const float outRate = outflowIsExit_
-            ? ((1.30f + flowSpeed * 0.75f) / laziness)
-            : (0.34f + flowSpeed * 0.42f);
-        outProgress_ = std::min(1.0f, outProgress_ + safeDt * outRate);
-        if (outProgress_ >= 1.0f) {
-            outStartStrength_ = 0.0f;
+    for (std::size_t i = 0; i < layerCount_; ++i) {
+        auto& l = layers_[i];
+        if (l.mode == PigmentLayerMode::ActiveRise) {
+            if (presentNow) {
+                l.inProgress = std::min(1.0f, l.inProgress + safeDt * riseRate);
+            } else {
+                l.mode = PigmentLayerMode::Inactive;
+            }
+        } else if (l.mode == PigmentLayerMode::ActiveSwap) {
+            if (presentNow) {
+                l.inProgress = std::min(1.0f, l.inProgress + safeDt * swapRate);
+            } else {
+                l.mode = PigmentLayerMode::Inactive;
+            }
+        } else if (l.mode == PigmentLayerMode::OutSwap) {
+            const float accel = (outSwapCount >= 2 && i < newestOutSwapIdx) ? 1.25f : 1.0f;
+            l.outProgress = std::min(1.0f, l.outProgress + safeDt * swapRate * accel);
+        } else if (l.mode == PigmentLayerMode::OutExit) {
+            l.outProgress = std::min(1.0f, l.outProgress + safeDt * exitRate);
         }
     }
 
+    CompactLayers();
     wasPresent_ = presentNow;
 }
 
@@ -201,17 +343,40 @@ void PigmentSim::Step(float dt, const AppConfig& config, RenderFrame& outFrame) 
 
     AdvanceWindowChannel(safeDt, flowSpeed, laziness, presentNow);
 
-    outFrame.prevWin = prevWin_;
-    outFrame.prevMid = prevMid_;
-    outFrame.nextWin = nextWin_;
-    outFrame.nextMid = nextMid_;
-    outFrame.pigmentInT = inProgress_;
-    outFrame.swapT = inProgress_;
-    outFrame.pigmentOutT = outProgress_;
-    outFrame.pigmentOutPeak = outStartStrength_;
-    outFrame.pigmentOutUseLiveMask = !outflowIsExit_;
-    outFrame.prevSeed = prevSeed_;
-    outFrame.currSeed = currSeed_;
+    outFrame.primaryLayers = layers_;
+
+    const PigmentLayerState* active = FindActiveLayer();
+    const PigmentLayerState* newestOut = FindNewestOutgoingLayer();
+
+    if (active != nullptr) {
+        outFrame.nextWin = active->winRgb;
+        outFrame.nextMid = active->midRgb;
+        outFrame.pigmentInT = active->inProgress;
+        outFrame.swapT = active->inProgress;
+        outFrame.currSeed = active->seed;
+    } else {
+        outFrame.nextWin = targetPalette_.winRgb;
+        outFrame.nextMid = targetPalette_.midRgb;
+        outFrame.pigmentInT = 0.0f;
+        outFrame.swapT = 0.0f;
+        outFrame.currSeed = lastSeed_;
+    }
+
+    if (newestOut != nullptr) {
+        outFrame.prevWin = newestOut->winRgb;
+        outFrame.prevMid = newestOut->midRgb;
+        outFrame.pigmentOutT = newestOut->outProgress;
+        outFrame.pigmentOutPeak = newestOut->inProgress;
+        outFrame.pigmentOutUseLiveMask = (newestOut->mode == PigmentLayerMode::OutSwap);
+        outFrame.prevSeed = newestOut->seed;
+    } else {
+        outFrame.prevWin = outFrame.nextWin;
+        outFrame.prevMid = outFrame.nextMid;
+        outFrame.pigmentOutT = 1.0f;
+        outFrame.pigmentOutPeak = 0.0f;
+        outFrame.pigmentOutUseLiveMask = false;
+        outFrame.prevSeed = 0.0f;
+    }
 
     // Slow continuous low-pass smoothing for dynamic wallpaper palette (never triggers jarring swaps)
     const float wpTau = ComputeWallpaperSmoothingTau(config);
@@ -223,8 +388,19 @@ void PigmentSim::Step(float dt, const AppConfig& config, RenderFrame& outFrame) 
     currentWallpaper_.peach = StepSmoothColor(currentWallpaper_.peach, targetWallpaper_.peach, wpAlpha);
     outFrame.wallpaper = currentWallpaper_;
 
-    // Keep render tier active during pigment inflow, swap, or exit wash-out regardless of call order.
-    const bool pigmentAnimating = (outProgress_ < 0.999f) || (presentNow && inProgress_ < 0.999f);
+    // Keep render tier active while any outgoing layer is draining or active layer is still flowing in.
+    bool pigmentAnimating = false;
+    for (std::size_t i = 0; i < layerCount_; ++i) {
+        const auto& l = layers_[i];
+        if (IsOutgoingMode(l.mode) && l.outProgress < 0.999f) {
+            pigmentAnimating = true;
+            break;
+        }
+        if (presentNow && IsActiveMode(l.mode) && l.inProgress < 0.999f) {
+            pigmentAnimating = true;
+            break;
+        }
+    }
     if (pigmentAnimating && outFrame.targetFpsTier != FrameRateTier::Sleep0Fps) {
         outFrame.targetFpsTier = FrameRateTier::Active60Fps;
     }
@@ -254,8 +430,16 @@ void PigmentSim::StepSecondary(
 
     AdvanceWindowChannel(safeDt, flowSpeed, laziness, presentNow);
 
+    bool hasLiveOutgoing = false;
+    for (std::size_t i = 0; i < layerCount_; ++i) {
+        if (IsOutgoingMode(layers_[i].mode) && layers_[i].outProgress < 0.999f && layers_[i].inProgress > 0.002f) {
+            hasLiveOutgoing = true;
+            break;
+        }
+    }
+
     // Keep dual-split shader active while outgoing right-pane streams are still washing out cleanly.
-    const bool keepSplitVisible = dualSplitActive || (outProgress_ < 0.999f && outStartStrength_ > 0.002f);
+    const bool keepSplitVisible = dualSplitActive || hasLiveOutgoing;
     if (dualSplitActive) {
         if (dualSplitWeight_ <= 0.001f) {
             splitBoundaryX_ = clampedSplitX;
@@ -276,22 +460,45 @@ void PigmentSim::StepSecondary(
         dualSplitWeight_ = std::max(0.0f, dualSplitWeight_ - safeDt * weightRate);
     }
 
-    outFrame.secPrevWin = prevWin_;
-    outFrame.secPrevMid = prevMid_;
-    outFrame.secNextWin = nextWin_;
-    outFrame.secNextMid = nextMid_;
-    outFrame.secPigmentInT = inProgress_;
-    outFrame.secPigmentOutT = outProgress_;
-    outFrame.secPigmentOutPeak = outStartStrength_;
-    outFrame.secPigmentOutUseLiveMask = !outflowIsExit_;
-    outFrame.secPrevSeed = prevSeed_;
-    outFrame.secCurrSeed = currSeed_;
+    outFrame.secondaryLayers = layers_;
+
+    const PigmentLayerState* active = FindActiveLayer();
+    const PigmentLayerState* newestOut = FindNewestOutgoingLayer();
+
+    if (active != nullptr) {
+        outFrame.secNextWin = active->winRgb;
+        outFrame.secNextMid = active->midRgb;
+        outFrame.secPigmentInT = active->inProgress;
+        outFrame.secCurrSeed = active->seed;
+    } else {
+        outFrame.secNextWin = targetPalette_.winRgb;
+        outFrame.secNextMid = targetPalette_.midRgb;
+        outFrame.secPigmentInT = 0.0f;
+        outFrame.secCurrSeed = lastSeed_;
+    }
+
+    if (newestOut != nullptr) {
+        outFrame.secPrevWin = newestOut->winRgb;
+        outFrame.secPrevMid = newestOut->midRgb;
+        outFrame.secPigmentOutT = newestOut->outProgress;
+        outFrame.secPigmentOutPeak = newestOut->inProgress;
+        outFrame.secPigmentOutUseLiveMask = (newestOut->mode == PigmentLayerMode::OutSwap);
+        outFrame.secPrevSeed = newestOut->seed;
+    } else {
+        outFrame.secPrevWin = outFrame.secNextWin;
+        outFrame.secPrevMid = outFrame.secNextMid;
+        outFrame.secPigmentOutT = 1.0f;
+        outFrame.secPigmentOutPeak = 0.0f;
+        outFrame.secPigmentOutUseLiveMask = false;
+        outFrame.secPrevSeed = 0.0f;
+    }
+
     outFrame.dualSplitWeight = dualSplitWeight_;
     outFrame.splitBoundaryX = splitBoundaryX_;
 
-    const bool secAnimating =
-        (outProgress_ < 0.999f) ||
-        (presentNow && inProgress_ < 0.999f) ||
+    bool secAnimating =
+        hasLiveOutgoing ||
+        (presentNow && active != nullptr && active->inProgress < 0.999f) ||
         (std::abs(dualSplitWeight_ - targetWeight) > 0.002f) ||
         (dualSplitActive && std::abs(splitBoundaryX_ - clampedSplitX) > 0.002f);
     if (secAnimating && outFrame.targetFpsTier != FrameRateTier::Sleep0Fps) {
