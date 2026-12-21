@@ -613,12 +613,12 @@ void SettingsWindow::BuildRowDescriptors() {
     // 2. 交互 (5 rows)
     addFloat(NavTab::Interaction, L"流动节奏", SettingId::FlowSpeed, L"河流流速", L"丝流在河道内部向右缓慢流淌的速度", 0.10f, 1.00f, 0.01f);
     addFloat(NavTab::Interaction, L"", SettingId::Laziness, L"水位涨落舒缓度", L"数值越大，涨退潮与换色过渡越舒缓", 0.40f, 1.60f, 0.02f);
-    addInt(NavTab::Interaction, L"", SettingId::ColorDebounceLevel, L"窗口内容取色灵敏度", L"数值越高，越不容易因窗口画面微动而频繁换色", 0, 10);
+    addInt(NavTab::Interaction, L"", SettingId::ColorDebounceLevel, L"窗口内容取色延迟", L"数值越高，越不容易因窗口画面微动而频繁换色", 0, 10);
     addFloat(NavTab::Interaction, L"水面响应", SettingId::TideSlopeWidth, L"局部水位过渡坡度", L"小窗与分屏波峰向两侧回落的舒缓宽度", 0.30f, 5.00f, 0.05f);
     addToggle(NavTab::Interaction, L"", SettingId::EnableBowWave, L"窗口平移推动水浪效果", L"窗口伸入任务栏并左右拖动时，前进一侧的水面会微微涌起");
 
     // 3. 高级 (6 rows)
-    addSeg(NavTab::Advanced, L"取色探测", SettingId::WallpaperSampleAboveTaskbar, L"壁纸取色范围", L"是否纳入任务栏正上方临近窄带作顶边衔接", {L"仅任务栏", L"含上方临近区"});
+    addSeg(NavTab::Advanced, L"取色逻辑", SettingId::WallpaperSampleAboveTaskbar, L"壁纸取色范围", L"是否纳入任务栏正上方临近窄带作顶边衔接", {L"仅任务栏", L"含上方临近区"});
     addSeg(NavTab::Advanced, L"", SettingId::WindowSampleMode, L"窗口带边框时取色", L"窗口外框与内部颜色不同时，决定是否带入内部内容色", {L"边框 + 内容", L"仅取边框"});
     addSeg(NavTab::Advanced, L"", SettingId::WindowBorderStartPx, L"跳过窗口描边线", L"取色时跳过窗口最底部 1 像素描边，避免杂边干扰", {L"不跳过", L"跳过 1 px"});
     addFloat(NavTab::Advanced, L"水位与流动", SettingId::SubmergedFullDepth, L"小窗伸入任务栏带动水位上涨", L"水位涨满所需小窗下探深度（按任务栏高度倍数计算）", 0.50f, 1.50f, 0.05f);
