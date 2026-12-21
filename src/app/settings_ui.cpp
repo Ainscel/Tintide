@@ -608,28 +608,28 @@ void SettingsWindow::BuildRowDescriptors() {
     addFloat(NavTab::Appearance, L"", SettingId::StreamSharpness, L"丝流质感", L"柔雾融合  ↔  清晰编织", 0.00f, 1.00f, 0.02f);
     addToggle(NavTab::Appearance, L"", SettingId::EnableShoreline, L"底边流动细河", L"纯桌面静息时在屏幕底边保留柔和起伏的细微水痕");
     addRangeInt(NavTab::Appearance, L"", SettingId::ShorelineHeightRange, L"细河高度范围", L"同时调整桌面状态下底边细微水痕起伏的下限与上限", 0, 20);
-    addSeg(NavTab::Appearance, L"", SettingId::TrayReadabilityMode, L"托盘文字可读性保护", L"为右侧托盘文字添加柔和阴影，或轻微柔化背景亮度", {L"关闭", L"文字阴影", L"轻柔压色"});
+    addSeg(NavTab::Appearance, L"", SettingId::TrayReadabilityMode, L"托盘文字可读性保护", L"为右侧托盘文字添加柔和阴影，或轻微柔化背景亮度", {L"关闭", L"文字阴影", L"柔化色彩"});
 
     // 2. 交互 (5 rows)
     addFloat(NavTab::Interaction, L"流动节奏", SettingId::FlowSpeed, L"河流流速", L"丝流在河道内部向右缓慢流淌的速度", 0.10f, 1.00f, 0.01f);
-    addFloat(NavTab::Interaction, L"", SettingId::Laziness, L"涨落慵懒度", L"数值越大，涨退潮与换色过渡越舒缓", 0.40f, 1.60f, 0.02f);
-    addInt(NavTab::Interaction, L"", SettingId::ColorDebounceLevel, L"切色防抖强度", L"0 敏捷不防抖  ↔  10 强防抖过滤画面微动", 0, 10);
+    addFloat(NavTab::Interaction, L"", SettingId::Laziness, L"水位涨落舒缓度", L"数值越大，涨退潮与换色过渡越舒缓", 0.40f, 1.60f, 0.02f);
+    addInt(NavTab::Interaction, L"", SettingId::ColorDebounceLevel, L"窗口内容取色灵敏度", L"数值越高，越不容易因窗口画面微动而频繁换色", 0, 10);
     addFloat(NavTab::Interaction, L"水面响应", SettingId::TideSlopeWidth, L"局部水位过渡坡度", L"小窗与分屏波峰向两侧回落的舒缓宽度", 0.30f, 5.00f, 0.05f);
-    addToggle(NavTab::Interaction, L"", SettingId::EnableBowWave, L"浸水横向壅水", L"浸水小窗横向拖动时前缘微微推浪跟进");
+    addToggle(NavTab::Interaction, L"", SettingId::EnableBowWave, L"窗口平移推动水浪效果", L"窗口伸入任务栏并左右拖动时，前进一侧的水面会微微涌起");
 
     // 3. 高级 (6 rows)
     addSeg(NavTab::Advanced, L"取色探测", SettingId::WallpaperSampleAboveTaskbar, L"壁纸取色范围", L"是否纳入任务栏正上方临近窄带作顶边衔接", {L"仅任务栏", L"含上方临近区"});
     addSeg(NavTab::Advanced, L"", SettingId::WindowSampleMode, L"窗口带边框时取色", L"窗口外框与内部颜色不同时，决定是否带入内部内容色", {L"边框 + 内容", L"仅取边框"});
-    addSeg(NavTab::Advanced, L"", SettingId::WindowBorderStartPx, L"有效底边框起点", L"跳过最底 1px 描边线可避免杂边干扰", {L"0 px", L"1 px"});
-    addFloat(NavTab::Advanced, L"物理曲线", SettingId::SubmergedFullDepth, L"小窗涨满深度阈值", L"小窗伸入多少倍任务栏高度时局部水位涨满", 0.50f, 1.50f, 0.05f);
-    addFloat(NavTab::Advanced, L"", SettingId::WindowPigmentStartTide, L"窗口色起流时机", L"全屏/分屏涨潮越过该水位后窗口色开始流入", 0.20f, 0.70f, 0.01f);
-    addFloat(NavTab::Advanced, L"", SettingId::SlopeFlowFollow, L"坡面水流线弯折贴合度", L"丝流随局部水位坡面等比压缩弯折的紧贴程度", 0.20f, 1.00f, 0.02f);
+    addSeg(NavTab::Advanced, L"", SettingId::WindowBorderStartPx, L"跳过窗口描边线", L"取色时跳过窗口最底部 1 像素描边，避免杂边干扰", {L"不跳过", L"跳过 1 px"});
+    addFloat(NavTab::Advanced, L"水位与流动", SettingId::SubmergedFullDepth, L"小窗伸入任务栏带动水位上涨", L"水位涨满所需小窗下探深度（按任务栏高度倍数计算）", 0.50f, 1.50f, 0.05f);
+    addFloat(NavTab::Advanced, L"", SettingId::WindowPigmentStartTide, L"全屏下窗口色流入时机", L"窗口最大化或分屏涨潮超过该水位后，开始流入窗口颜色", 0.20f, 0.70f, 0.01f);
+    addFloat(NavTab::Advanced, L"", SettingId::SlopeFlowFollow, L"水流线随波峰弯曲度", L"水位高低起伏时，彩色丝流跟着水面一起弯曲贴合的程度", 0.20f, 1.00f, 0.02f);
 
     // 4. 系统 (5 rows)
-    addToggle(NavTab::System, L"常规", SettingId::AutoStart, L"开机自动启动", L"通过任务计划程序在登录 Windows 时无延迟启动");
-    addAction(NavTab::System, L"配置与日志", SettingId::OpenConfig, L"配置文件", L"编辑用户配置目录中的 config.json，保存后实时热生效", L"打开文件");
+    addToggle(NavTab::System, L"常规", SettingId::AutoStart, L"开机自动启动", L"登录 Windows 时自动启动");
+    addAction(NavTab::System, L"配置与日志", SettingId::OpenConfig, L"配置文件", L"编辑用户配置目录中的 config.json，保存后立即生效", L"打开文件");
     addAction(NavTab::System, L"", SettingId::OpenLogs, L"运行日志", L"查看主程序与任务栏挂载模块的诊断日志目录", L"打开目录");
-    addToggle(NavTab::System, L"", SettingId::EnableVerboseLogs, L"详细诊断日志", L"记录窗口探测与实时取色的详细流水，仅建议排查问题时开启");
+    addToggle(NavTab::System, L"", SettingId::EnableVerboseLogs, L"详细诊断日志", L"记录窗口探测与实时取色的详细记录，仅建议排查问题时开启");
     addAction(NavTab::System, L"重置", SettingId::ResetAll, L"恢复默认设置", L"将所有外观、交互与高级参数还原为初始默认值", L"全部恢复默认");
 
     // 5. 关于 (3 rows)
