@@ -123,6 +123,108 @@ Microsoft::WRL::ComPtr<ID2D1Bitmap> LoadBrandLogoBitmap(ID2D1RenderTarget* rt) {
     return d2dBitmap;
 }
 
+Microsoft::WRL::ComPtr<ID2D1Bitmap> LoadAboutBannerBitmap(ID2D1RenderTarget* rt) {
+    if (rt == nullptr) {
+        return nullptr;
+    }
+
+    const HMODULE hMod = ::GetModuleHandleW(nullptr);
+    const HRSRC resInfo = ::FindResourceW(hMod, MAKEINTRESOURCEW(IDR_TINTIDE_BANNER), RT_RCDATA);
+    if (resInfo == nullptr) {
+        LogWarn(
+            "SettingsUI",
+            "FindResourceW(IDR_TINTIDE_BANNER) failed: " + Logger::FormatWin32Error(::GetLastError())
+        );
+        return nullptr;
+    }
+
+    const DWORD resSize = ::SizeofResource(hMod, resInfo);
+    const HGLOBAL resHandle = ::LoadResource(hMod, resInfo);
+    const void* resData = (resHandle != nullptr) ? ::LockResource(resHandle) : nullptr;
+    if (resSize == 0 || resData == nullptr) {
+        LogWarn(
+            "SettingsUI",
+            "LoadResource/LockResource(IDR_TINTIDE_BANNER) failed: " + Logger::FormatWin32Error(::GetLastError())
+        );
+        return nullptr;
+    }
+
+    Microsoft::WRL::ComPtr<IWICImagingFactory> wicFactory;
+    HRESULT hr = ::CoCreateInstance(
+        CLSID_WICImagingFactory,
+        nullptr,
+        CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(wicFactory.GetAddressOf())
+    );
+    if (FAILED(hr) || !wicFactory) {
+        LogWarn("SettingsUI", "CoCreateInstance(CLSID_WICImagingFactory) for banner failed: " + Logger::FormatHResult(hr));
+        return nullptr;
+    }
+
+    Microsoft::WRL::ComPtr<IWICStream> stream;
+    hr = wicFactory->CreateStream(stream.GetAddressOf());
+    if (FAILED(hr) || !stream) {
+        LogWarn("SettingsUI", "IWICImagingFactory::CreateStream for banner failed: " + Logger::FormatHResult(hr));
+        return nullptr;
+    }
+
+    hr = stream->InitializeFromMemory(
+        static_cast<WICInProcPointer>(const_cast<void*>(resData)),
+        resSize
+    );
+    if (FAILED(hr)) {
+        LogWarn("SettingsUI", "IWICStream::InitializeFromMemory for banner failed: " + Logger::FormatHResult(hr));
+        return nullptr;
+    }
+
+    Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+    hr = wicFactory->CreateDecoderFromStream(
+        stream.Get(),
+        nullptr,
+        WICDecodeMetadataCacheOnLoad,
+        decoder.GetAddressOf()
+    );
+    if (FAILED(hr) || !decoder) {
+        LogWarn("SettingsUI", "IWICImagingFactory::CreateDecoderFromStream for banner failed: " + Logger::FormatHResult(hr));
+        return nullptr;
+    }
+
+    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+    hr = decoder->GetFrame(0, frame.GetAddressOf());
+    if (FAILED(hr) || !frame) {
+        LogWarn("SettingsUI", "IWICBitmapDecoder::GetFrame(0) for banner failed: " + Logger::FormatHResult(hr));
+        return nullptr;
+    }
+
+    Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+    hr = wicFactory->CreateFormatConverter(converter.GetAddressOf());
+    if (FAILED(hr) || !converter) {
+        LogWarn("SettingsUI", "IWICImagingFactory::CreateFormatConverter for banner failed: " + Logger::FormatHResult(hr));
+        return nullptr;
+    }
+
+    hr = converter->Initialize(
+        frame.Get(),
+        GUID_WICPixelFormat32bppPBGRA,
+        WICBitmapDitherTypeNone,
+        nullptr,
+        0.0,
+        WICBitmapPaletteTypeMedianCut
+    );
+    if (FAILED(hr)) {
+        LogWarn("SettingsUI", "IWICFormatConverter::Initialize(32bppPBGRA) for banner failed: " + Logger::FormatHResult(hr));
+        return nullptr;
+    }
+
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> d2dBitmap;
+    hr = rt->CreateBitmapFromWicBitmap(converter.Get(), nullptr, d2dBitmap.GetAddressOf());
+    if (FAILED(hr) || !d2dBitmap) {
+        LogWarn("SettingsUI", "ID2D1RenderTarget::CreateBitmapFromWicBitmap for banner failed: " + Logger::FormatHResult(hr));
+        return nullptr;
+    }
+    return d2dBitmap;
+}
+
 const wchar_t* GetNavLabel(int index) noexcept {
     switch (index) {
         case 0: return L"外观";
@@ -441,8 +543,12 @@ void SettingsWindow::RecomputeLayout() {
     float y = 14.0f;
     aboutHeroRect_ = D2D1::RectF(0, 0, 0, 0);
     if (activeTab_ == NavTab::About) {
-        aboutHeroRect_ = D2D1::RectF(innerLeft, y, innerRight, y + 76.0f);
-        y += 88.0f;
+        const float heroW = innerRight - innerLeft;
+        const float bannerH = std::clamp(heroW * 0.34f, 156.0f, 198.0f);
+        constexpr float kAboutMetaBarH = 38.0f;
+        const float heroH = bannerH + kAboutMetaBarH;
+        aboutHeroRect_ = D2D1::RectF(innerLeft, y, innerRight, y + heroH);
+        y += heroH + 10.0f;
     }
 
     bool firstGroup = true;
@@ -1102,10 +1208,16 @@ bool SettingsWindow::EnsureGraphicsResources() {
         brandLogoLoadAttempted_ = true;
         brandLogoBitmap_ = LoadBrandLogoBitmap(renderTarget_.Get());
     }
+    if (!aboutBannerBitmap_ && !aboutBannerLoadAttempted_) {
+        aboutBannerLoadAttempted_ = true;
+        aboutBannerBitmap_ = LoadAboutBannerBitmap(renderTarget_.Get());
+    }
     return true;
 }
 
 void SettingsWindow::DiscardGraphicsResources() {
+    aboutBannerBitmap_.Reset();
+    aboutBannerLoadAttempted_ = false;
     brandLogoBitmap_.Reset();
     brandLogoLoadAttempted_ = false;
     renderTarget_.Reset();
@@ -1277,52 +1389,139 @@ void SettingsWindow::Render() {
     renderTarget_->PushAxisAlignedClip(clipRect, D2D1_ANTIALIAS_MODE_ALIASED);
     renderTarget_->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, kPageHeaderHeightDip - scrollY_));
 
-    // About Hero Block (flat minimalist)
+    // About Hero Block (wide rounded brand banner + compact tagline/version bar)
     if (activeTab_ == NavTab::About) {
         const D2D1_RECT_F& hr = aboutHeroRect_;
-        if (brandLogoBitmap_) {
-            renderTarget_->DrawBitmap(
-                brandLogoBitmap_.Get(),
-                D2D1::RectF(hr.left, hr.top + 12.0f, hr.left + 46.0f, hr.top + 58.0f),
-                1.0f,
-                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
+        constexpr float kAboutMetaBarH = 38.0f;
+        const wchar_t* tagline = L"面向 Windows 11 的任务栏动态颜料河视觉伴侣";
+
+        if (aboutBannerBitmap_) {
+            const D2D1_RECT_F bannerRect = D2D1::RectF(hr.left, hr.top, hr.right, hr.bottom - kAboutMetaBarH);
+            const float dstW = std::max(1.0f, bannerRect.right - bannerRect.left);
+            const float dstH = std::max(1.0f, bannerRect.bottom - bannerRect.top);
+            const D2D1_SIZE_F bmpSize = aboutBannerBitmap_->GetSize();
+            const float srcAspect = (bmpSize.height > 0.0f) ? (bmpSize.width / bmpSize.height) : 2.0f;
+            const float dstAspect = dstW / dstH;
+
+            D2D1_RECT_F srcRect = D2D1::RectF(0.0f, 0.0f, bmpSize.width, bmpSize.height);
+            if (dstAspect > srcAspect) {
+                const float cropH = bmpSize.width / dstAspect;
+                const float cropTop = (bmpSize.height - cropH) * 0.5f;
+                srcRect = D2D1::RectF(0.0f, cropTop, bmpSize.width, cropTop + cropH);
+            } else {
+                const float cropW = bmpSize.height * dstAspect;
+                const float cropLeft = (bmpSize.width - cropW) * 0.5f;
+                srcRect = D2D1::RectF(cropLeft, 0.0f, cropLeft + cropW, bmpSize.height);
+            }
+
+            constexpr float kBannerRadius = 10.0f;
+            const D2D1_ROUNDED_RECT roundedBanner = D2D1::RoundedRect(bannerRect, kBannerRadius, kBannerRadius);
+            Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> clipGeo;
+            if (SUCCEEDED(d2dFactory_->CreateRoundedRectangleGeometry(roundedBanner, clipGeo.GetAddressOf())) && clipGeo) {
+                renderTarget_->PushLayer(
+                    D2D1::LayerParameters(bannerRect, clipGeo.Get()),
+                    nullptr
+                );
+                renderTarget_->DrawBitmap(
+                    aboutBannerBitmap_.Get(),
+                    bannerRect,
+                    1.0f,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    &srcRect
+                );
+                renderTarget_->PopLayer();
+            } else {
+                renderTarget_->DrawBitmap(
+                    aboutBannerBitmap_.Get(),
+                    bannerRect,
+                    1.0f,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    &srcRect
+                );
+            }
+
+            // Subtle 1px inner border for crisp edge separation on pure white canvas
+            brush->SetColor(ui::Rgba(0, 0, 0, 0.06f));
+            renderTarget_->DrawRoundedRectangle(
+                D2D1::RoundedRect(
+                    D2D1::RectF(bannerRect.left + 0.5f, bannerRect.top + 0.5f, bannerRect.right - 0.5f, bannerRect.bottom - 0.5f),
+                    kBannerRadius,
+                    kBannerRadius
+                ),
+                brush.Get(),
+                1.0f
+            );
+
+            // Compact metadata bar below the banner: tagline on left, version pill on right
+            const float metaTop = bannerRect.bottom + 8.0f;
+            const float metaBottom = hr.bottom - 8.0f;
+            const float pillW = 54.0f;
+            const float pillH = 20.0f;
+            const float pillTop = metaTop + (metaBottom - metaTop - pillH) * 0.5f;
+            const D2D1_RECT_F verPill = D2D1::RectF(hr.right - pillW, pillTop, hr.right, pillTop + pillH);
+
+            brush->SetColor(pal.textSecondary);
+            renderTarget_->DrawTextW(
+                tagline,
+                static_cast<UINT32>(::wcslen(tagline)),
+                subFormat_.Get(),
+                D2D1::RectF(hr.left, metaTop, verPill.left - 12.0f, metaBottom),
+                brush.Get()
+            );
+
+            brush->SetColor(pal.badgeBg);
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(verPill, 10.0f, 10.0f), brush.Get());
+            brush->SetColor(pal.textSecondary);
+            renderTarget_->DrawTextW(
+                kAppVersionLabel,
+                static_cast<UINT32>(::wcslen(kAppVersionLabel)),
+                centerSmallFormat_.Get(),
+                verPill,
+                brush.Get()
             );
         } else {
-            ui::DrawBrandWaveMark(renderTarget_.Get(), d2dFactory_.Get(), brush.Get(), hr.left, hr.top + 12.0f, 46.0f);
+            if (brandLogoBitmap_) {
+                renderTarget_->DrawBitmap(
+                    brandLogoBitmap_.Get(),
+                    D2D1::RectF(hr.left, hr.top + 12.0f, hr.left + 46.0f, hr.top + 58.0f),
+                    1.0f,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
+                );
+            } else {
+                ui::DrawBrandWaveMark(renderTarget_.Get(), d2dFactory_.Get(), brush.Get(), hr.left, hr.top + 12.0f, 46.0f);
+            }
+
+            const float textX = hr.left + 60.0f;
+            brush->SetColor(pal.textPrimary);
+            renderTarget_->DrawTextW(
+                brandName,
+                static_cast<UINT32>(::wcslen(brandName)),
+                pageTitleFormat_.Get(),
+                D2D1::RectF(textX, hr.top + 12.0f, textX + 80.0f, hr.top + 38.0f),
+                brush.Get()
+            );
+
+            const D2D1_RECT_F verPill = D2D1::RectF(textX + 74.0f, hr.top + 16.0f, textX + 124.0f, hr.top + 35.0f);
+            brush->SetColor(pal.badgeBg);
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(verPill, 9.5f, 9.5f), brush.Get());
+            brush->SetColor(pal.textSecondary);
+            renderTarget_->DrawTextW(
+                kAppVersionLabel,
+                static_cast<UINT32>(::wcslen(kAppVersionLabel)),
+                centerSmallFormat_.Get(),
+                verPill,
+                brush.Get()
+            );
+
+            brush->SetColor(pal.textSecondary);
+            renderTarget_->DrawTextW(
+                tagline,
+                static_cast<UINT32>(::wcslen(tagline)),
+                subFormat_.Get(),
+                D2D1::RectF(textX, hr.top + 39.0f, hr.right, hr.top + 59.0f),
+                brush.Get()
+            );
         }
-
-        const float textX = hr.left + 60.0f;
-        brush->SetColor(pal.textPrimary);
-        renderTarget_->DrawTextW(
-            brandName,
-            static_cast<UINT32>(::wcslen(brandName)),
-            pageTitleFormat_.Get(),
-            D2D1::RectF(textX, hr.top + 12.0f, textX + 80.0f, hr.top + 38.0f),
-            brush.Get()
-        );
-
-        // Version pill
-        const D2D1_RECT_F verPill = D2D1::RectF(textX + 74.0f, hr.top + 16.0f, textX + 124.0f, hr.top + 35.0f);
-        brush->SetColor(pal.badgeBg);
-        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(verPill, 9.5f, 9.5f), brush.Get());
-        brush->SetColor(pal.textSecondary);
-        renderTarget_->DrawTextW(
-            kAppVersionLabel,
-            static_cast<UINT32>(::wcslen(kAppVersionLabel)),
-            centerSmallFormat_.Get(),
-            verPill,
-            brush.Get()
-        );
-
-        const wchar_t* tagline = L"面向 Windows 11 的任务栏动态颜料河视觉伴侣";
-        brush->SetColor(pal.textSecondary);
-        renderTarget_->DrawTextW(
-            tagline,
-            static_cast<UINT32>(::wcslen(tagline)),
-            subFormat_.Get(),
-            D2D1::RectF(textX, hr.top + 39.0f, hr.right, hr.top + 59.0f),
-            brush.Get()
-        );
 
         brush->SetColor(pal.rowDivider);
         renderTarget_->DrawLine(
@@ -1567,6 +1766,8 @@ void SettingsWindow::Render() {
 
     const HRESULT hr = renderTarget_->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) {
+        aboutBannerBitmap_.Reset();
+        aboutBannerLoadAttempted_ = false;
         brandLogoBitmap_.Reset();
         brandLogoLoadAttempted_ = false;
         renderTarget_.Reset();

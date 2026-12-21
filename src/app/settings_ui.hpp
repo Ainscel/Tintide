@@ -207,6 +207,8 @@ private:
     Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> renderTarget_;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> brandLogoBitmap_;
     bool brandLogoLoadAttempted_ = false;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> aboutBannerBitmap_;
+    bool aboutBannerLoadAttempted_ = false;
     Microsoft::WRL::ComPtr<IDWriteFactory> dwriteFactory_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> brandTitleFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> pageTitleFormat_;
