@@ -183,14 +183,44 @@ void LogExplorerXamlModules(DWORD explorerPid) {
     LogInfo("TapBridge", oss.str());
 }
 
-std::filesystem::path StageTapDllForSession(const std::filesystem::path& exeDir, const std::filesystem::path& sourceDll) {
-    const std::filesystem::path runtimeDir = exeDir / L"tap_runtime";
+std::filesystem::path ResolveTapRuntimeDirectory(const std::filesystem::path& exeDir) {
+    wchar_t localAppData[MAX_PATH]{};
+    const DWORD localLen = ::GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
+    if (localLen > 0 && localLen < MAX_PATH) {
+        return std::filesystem::path(localAppData) / L"Tintide" / L"tap_runtime";
+    }
+
+    wchar_t tempDir[MAX_PATH]{};
+    const DWORD tempLen = ::GetTempPathW(MAX_PATH, tempDir);
+    if (tempLen > 0 && tempLen < MAX_PATH) {
+        return std::filesystem::path(tempDir) / L"Tintide" / L"tap_runtime";
+    }
+
+    return exeDir / L"tap_runtime";
+}
+
+std::filesystem::path StageTapDllForSession(
+    const std::filesystem::path& exeDir,
+    const std::filesystem::path& sourceDll,
+    bool& outAclOk
+) {
+    outAclOk = false;
+    const std::filesystem::path runtimeDir = ResolveTapRuntimeDirectory(exeDir);
     std::error_code ec;
     std::filesystem::create_directories(runtimeDir, ec);
     if (ec) {
-        LogWarn("TapBridge", "Could not create tap_runtime dir; falling back to direct TAP DLL path.");
+        LogWarn(
+            "TapBridge",
+            "Could not create tap_runtime dir '" + Logger::WideToUtf8(runtimeDir.wstring()) +
+                "'; falling back to direct TAP DLL path."
+        );
+        const bool dirOk = TapBridge::EnsureAllApplicationPackagesRxAcl(exeDir, true);
+        const bool dllOk = TapBridge::EnsureAllApplicationPackagesRxAcl(sourceDll, false);
+        outAclOk = dirOk && dllOk;
         return sourceDll;
     }
+
+    const bool dirAclOk = TapBridge::EnsureAllApplicationPackagesRxAcl(runtimeDir, true);
 
     for (const auto& entry : std::filesystem::directory_iterator(runtimeDir, ec)) {
         if (entry.is_regular_file()) {
@@ -211,9 +241,14 @@ std::filesystem::path StageTapDllForSession(const std::filesystem::path& exeDir,
             "CopyFileW to staged TAP DLL failed (" + Logger::FormatWin32Error(::GetLastError()) +
             "); falling back to direct TAP DLL path."
         );
+        const bool fallbackDirOk = TapBridge::EnsureAllApplicationPackagesRxAcl(exeDir, true);
+        const bool fallbackDllOk = TapBridge::EnsureAllApplicationPackagesRxAcl(sourceDll, false);
+        outAclOk = fallbackDirOk && fallbackDllOk;
         return sourceDll;
     }
 
+    const bool stagedDllAclOk = TapBridge::EnsureAllApplicationPackagesRxAcl(stagedPath, false);
+    outAclOk = dirAclOk && stagedDllAclOk;
     LogInfo("TapBridge", "Staged fresh TAP DLL for injection: " + Logger::WideToUtf8(stagedPath.wstring()));
     return stagedPath;
 }
@@ -358,19 +393,116 @@ bool TapBridge::CheckAllApplicationPackagesRxAcl(const std::filesystem::path& pa
     return false;
 }
 
+bool TapBridge::EnsureAllApplicationPackagesRxAcl(
+    const std::filesystem::path& path,
+    bool isDirectory,
+    unsigned long* outWin32Error
+) {
+    if (outWin32Error != nullptr) {
+        *outWin32Error = ERROR_SUCCESS;
+    }
+    if (CheckAllApplicationPackagesRxAcl(path)) {
+        return true;
+    }
+
+    UniqueSid appPackagesSid;
+    if (!::ConvertStringSidToSidW(L"S-1-15-2-1", appPackagesSid.Put())) {
+        const DWORD err = ::GetLastError();
+        if (outWin32Error != nullptr) {
+            *outWin32Error = err;
+        }
+        LogWarn("TapBridge", "ConvertStringSidToSidW(S-1-15-2-1) failed: " + Logger::FormatWin32Error(err));
+        return false;
+    }
+
+    PACL oldDacl = nullptr;
+    PSECURITY_DESCRIPTOR rawSd = nullptr;
+    const DWORD getErr = ::GetNamedSecurityInfoW(
+        path.c_str(),
+        SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION,
+        nullptr,
+        nullptr,
+        &oldDacl,
+        nullptr,
+        &rawSd
+    );
+    UniqueLocalMem sdGuard(rawSd);
+    if (getErr != ERROR_SUCCESS) {
+        if (outWin32Error != nullptr) {
+            *outWin32Error = getErr;
+        }
+        LogWarn(
+            "TapBridge",
+            "GetNamedSecurityInfoW failed for '" + Logger::WideToUtf8(path.wstring()) +
+                "': " + Logger::FormatWin32Error(getErr)
+        );
+        return false;
+    }
+
+    EXPLICIT_ACCESS_W ea{};
+    ea.grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+    ea.grfAccessMode = GRANT_ACCESS;
+    ea.grfInheritance = isDirectory ? (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) : NO_INHERITANCE;
+    ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+    ea.Trustee.ptstrName = reinterpret_cast<LPWSTR>(appPackagesSid.Get());
+
+    PACL rawNewDacl = nullptr;
+    const DWORD aclErr = ::SetEntriesInAclW(1, &ea, oldDacl, &rawNewDacl);
+    UniqueLocalMem newDaclGuard(rawNewDacl);
+    if (aclErr != ERROR_SUCCESS || rawNewDacl == nullptr) {
+        if (outWin32Error != nullptr) {
+            *outWin32Error = aclErr;
+        }
+        LogWarn(
+            "TapBridge",
+            "SetEntriesInAclW(S-1-15-2-1 RX) failed for '" + Logger::WideToUtf8(path.wstring()) +
+                "': " + Logger::FormatWin32Error(aclErr)
+        );
+        return false;
+    }
+
+    std::wstring mutablePath = path.wstring();
+    const DWORD setErr = ::SetNamedSecurityInfoW(
+        mutablePath.data(),
+        SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION,
+        nullptr,
+        nullptr,
+        rawNewDacl,
+        nullptr
+    );
+    if (setErr != ERROR_SUCCESS) {
+        if (outWin32Error != nullptr) {
+            *outWin32Error = setErr;
+        }
+        LogWarn(
+            "TapBridge",
+            "SetNamedSecurityInfoW(S-1-15-2-1 RX) failed for '" + Logger::WideToUtf8(path.wstring()) +
+                "': " + Logger::FormatWin32Error(setErr)
+        );
+        return false;
+    }
+
+    LogInfo(
+        "TapBridge",
+        "Granted ALL APPLICATION PACKAGES (S-1-15-2-1) RX ACL on '" + Logger::WideToUtf8(path.wstring()) + "'."
+    );
+    return true;
+}
+
 ProbeResult TapBridge::RunReadOnlyProbe(const std::filesystem::path& exeDir) {
     ProbeResult result{};
     result.tapDllPath = exeDir / tap::kTapDllFileName;
     result.tapLogPath = GetTapLogPath();
 
-    LogInfo("TapBridge", "Starting Step 0A read-only XAML visual tree probe.");
+    LogInfo("TapBridge", "Starting read-only XAML visual tree probe.");
     if (!std::filesystem::exists(result.tapDllPath)) {
         LogError("TapBridge", "TAP DLL not found at expected path.");
         result.hresult = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
         return result;
     }
-
-    result.aclVerified = CheckAllApplicationPackagesRxAcl(exeDir) && CheckAllApplicationPackagesRxAcl(result.tapDllPath);
 
     TaskbarMetrics metrics{};
     if (!QueryPrimaryTaskbar(metrics)) {
@@ -383,7 +515,9 @@ ProbeResult TapBridge::RunReadOnlyProbe(const std::filesystem::path& exeDir) {
     LogOsAndTaskbarEnvironment(metrics);
     LogExplorerXamlModules(metrics.explorerPid);
 
-    const std::filesystem::path stagedDll = StageTapDllForSession(exeDir, result.tapDllPath);
+    bool stagedAclOk = false;
+    const std::filesystem::path stagedDll = StageTapDllForSession(exeDir, result.tapDllPath, stagedAclOk);
+    result.aclVerified = stagedAclOk;
     HRESULT hr = E_FAIL;
     std::string endpoint;
     result.injected = InjectTapDll(metrics.explorerPid, stagedDll, tap::kProbeInitPrefix, hr, endpoint);
@@ -398,6 +532,8 @@ bool TapBridge::Mount(
     const TaskbarMetrics& metrics
 ) {
     Detach();
+    lastMountHResult_ = S_OK;
+    lastAclFixFailed_ = false;
 
     if (sharedSurfaceHandle == nullptr) {
         LogError("TapBridge", "Mount called with null sharedSurfaceHandle.");
@@ -451,22 +587,22 @@ bool TapBridge::Mount(
 
     // 2. First-time injection on a fresh explorer.exe (or after a dev TAP DLL upgrade).
     if (needsInject) {
-        const bool dirAclOk = CheckAllApplicationPackagesRxAcl(exeDir);
-        const bool dllAclOk = CheckAllApplicationPackagesRxAcl(tapDllPath);
-        if (!dirAclOk || !dllAclOk) {
-            LogInfo(
+        bool stagedAclOk = false;
+        const std::filesystem::path stagedDll = StageTapDllForSession(exeDir, tapDllPath, stagedAclOk);
+        if (!stagedAclOk) {
+            lastAclFixFailed_ = true;
+            LogWarn(
                 "TapBridge",
-                "ACL notice: explicit S-1-15-2-1 ACE not detected (dir=" + std::string(dirAclOk ? "OK" : "ABSENT") +
-                ", dll=" + std::string(dllAclOk ? "OK" : "ABSENT") + "); proceeding with standard user ACL."
+                "Could not guarantee ALL APPLICATION PACKAGES (S-1-15-2-1) RX ACL on staged TAP DLL; attempting injection anyway."
             );
         }
 
-        const std::filesystem::path stagedDll = StageTapDllForSession(exeDir, tapDllPath);
         const std::wstring initData = std::wstring(tap::kServeInitPrefix) + FormatHex64(hostDllHash);
 
         HRESULT hrInject = E_FAIL;
         std::string endpointUsed;
         if (!InjectTapDll(metrics.explorerPid, stagedDll, initData, hrInject, endpointUsed)) {
+            lastMountHResult_ = hrInject;
             return false;
         }
 

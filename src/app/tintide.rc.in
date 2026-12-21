@@ -1,0 +1,41 @@
+#pragma code_page(65001)
+#include <winver.h>
+#include "@CMAKE_CURRENT_SOURCE_DIR@/src/app/resource.h"
+
+// Primary application icon (used by Explorer, shortcuts, taskbar, windows, and tray)
+IDI_TINTIDE_APP ICON "@CMAKE_CURRENT_SOURCE_DIR@/assets/tintide.ico"
+
+// Wide brand banner displayed on the Settings -> About page
+IDR_TINTIDE_BANNER RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/assets/tintide_banner.jpg"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+ PRODUCTVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+ FILEFLAGSMASK 0x3fL
+#ifdef _DEBUG
+ FILEFLAGS VS_FF_DEBUG
+#else
+ FILEFLAGS 0x0L
+#endif
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Tintide"
+            VALUE "FileDescription", "Tintide - Windows 11 Taskbar Pigment River"
+            VALUE "FileVersion", "@PROJECT_VERSION@.0"
+            VALUE "InternalName", "Tintide"
+            VALUE "OriginalFilename", "Tintide.exe"
+            VALUE "ProductName", "Tintide"
+            VALUE "ProductVersion", "@PROJECT_VERSION@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

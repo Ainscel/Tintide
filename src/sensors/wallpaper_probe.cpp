@@ -818,7 +818,7 @@ WallpaperProbeSummary RunWallpaperAndWgcProbe() {
     WallpaperProbeSummary summary{};
 
     LogAndPrint("================================================================");
-    LogAndPrint("[Tintide Step 2A - Build 26300 Wallpaper & WGC Read-Only Probe]");
+    LogAndPrint("[Tintide - Wallpaper & WGC Read-Only Diagnostic Probe]");
 
     if (HWND tray = ::FindWindowW(L"Shell_TrayWnd", nullptr)) {
         RECT trayRect{};

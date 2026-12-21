@@ -64,6 +64,19 @@ std::filesystem::path GetFallbackAppDataLogDir() {
     return std::filesystem::temp_directory_path() / L"Tintide" / L"logs";
 }
 
+constexpr std::uintmax_t kMaxLogFileBytes = 2u * 1024u * 1024u;
+
+void RotateLogIfOversized(const std::filesystem::path& logFile) {
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(logFile, ec);
+    if (ec || size <= kMaxLogFileBytes) {
+        return;
+    }
+    std::filesystem::path prevFile = logFile;
+    prevFile.replace_extension(L".prev.log");
+    ::MoveFileExW(logFile.c_str(), prevFile.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
 bool TryOpenLogInDir(LoggerState& state, const std::filesystem::path& dir) {
     if (dir.empty()) {
         return false;
@@ -74,6 +87,7 @@ bool TryOpenLogInDir(LoggerState& state, const std::filesystem::path& dir) {
         return false;
     }
     const auto candidate = dir / L"tintide.log";
+    RotateLogIfOversized(candidate);
     state.stream.open(candidate, std::ios::out | std::ios::app | std::ios::binary);
     if (!state.stream.is_open()) {
         return false;
@@ -163,8 +177,10 @@ void Logger::Log(LogLevel level, std::string_view component, std::string_view me
         state.stream.flush();
     }
 
+#ifdef _DEBUG
     const std::wstring wideLine = Utf8ToWide(line);
     ::OutputDebugStringW(wideLine.c_str());
+#endif
 }
 
 std::filesystem::path Logger::LogFilePath() const {

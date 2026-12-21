@@ -15,6 +15,57 @@ if(NOT MSVC)
   message(FATAL_ERROR "Tintide targets Windows 11 with MSVC (C++20).")
 endif()
 
+# Release uses static CRT (/MT) for zero VC++ Redistributable dependency and
+# self-contained TAP DLL injection; Debug keeps dynamic debug CRT (/MDd).
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:DebugDLL>")
+
+find_program(TINTIDE_FXC_EXECUTABLE NAMES fxc REQUIRED)
+
+set(TINTIDE_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
+file(MAKE_DIRECTORY "${TINTIDE_GENERATED_DIR}/core")
+file(MAKE_DIRECTORY "${TINTIDE_GENERATED_DIR}/app")
+file(MAKE_DIRECTORY "${TINTIDE_GENERATED_DIR}/shaders")
+
+configure_file(
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/core/version.hpp.in"
+  "${TINTIDE_GENERATED_DIR}/core/version.hpp"
+  @ONLY
+)
+configure_file(
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/app/tintide.manifest.in"
+  "${TINTIDE_GENERATED_DIR}/app/tintide.manifest"
+  @ONLY
+)
+configure_file(
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/app/tintide.rc.in"
+  "${TINTIDE_GENERATED_DIR}/app/tintide.rc"
+  @ONLY
+)
+
+set(TINTIDE_RIVER_HLSL "${CMAKE_CURRENT_SOURCE_DIR}/shaders/river.hlsl")
+set(TINTIDE_RIVER_VS_DXBC_HEADER "${TINTIDE_GENERATED_DIR}/shaders/river_vs_dxbc.h")
+set(TINTIDE_RIVER_PS_DXBC_HEADER "${TINTIDE_GENERATED_DIR}/shaders/river_ps_dxbc.h")
+
+add_custom_command(
+  OUTPUT "${TINTIDE_RIVER_VS_DXBC_HEADER}"
+  COMMAND "${TINTIDE_FXC_EXECUTABLE}" /nologo /T vs_5_0 /E VSMain /O3
+          /Fh "${TINTIDE_RIVER_VS_DXBC_HEADER}" /Vn g_riverVsDxbc
+          "${TINTIDE_RIVER_HLSL}"
+  DEPENDS "${TINTIDE_RIVER_HLSL}"
+  COMMENT "Precompiling river.hlsl VSMain (vs_5_0 /O3) to embedded DXBC"
+  VERBATIM
+)
+
+add_custom_command(
+  OUTPUT "${TINTIDE_RIVER_PS_DXBC_HEADER}"
+  COMMAND "${TINTIDE_FXC_EXECUTABLE}" /nologo /T ps_5_0 /E PSMain /O3
+          /Fh "${TINTIDE_RIVER_PS_DXBC_HEADER}" /Vn g_riverPsDxbc
+          "${TINTIDE_RIVER_HLSL}"
+  DEPENDS "${TINTIDE_RIVER_HLSL}"
+  COMMENT "Precompiling river.hlsl PSMain (ps_5_0 /O3) to embedded DXBC"
+  VERBATIM
+)
+
 function(tintide_apply_warnings target_name)
   target_compile_options(${target_name} PRIVATE
     /std:c++20
@@ -32,6 +83,7 @@ endfunction()
 add_library(tintide_core_types INTERFACE)
 target_include_directories(tintide_core_types INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${TINTIDE_GENERATED_DIR}"
 )
 
 # ---------------------------------------------------------------------------
@@ -137,8 +189,10 @@ add_executable(Tintide WIN32
   src/sensors/theme_sensor.cpp
   src/sensors/wallpaper_probe.cpp
   src/sensors/window_sensor.cpp
-  src/app/tintide.manifest
-  src/app/tintide.rc
+  "${TINTIDE_GENERATED_DIR}/app/tintide.manifest"
+  "${TINTIDE_GENERATED_DIR}/app/tintide.rc"
+  "${TINTIDE_RIVER_VS_DXBC_HEADER}"
+  "${TINTIDE_RIVER_PS_DXBC_HEADER}"
 )
 target_link_libraries(Tintide PRIVATE
   tintide_sim
@@ -151,6 +205,7 @@ target_link_libraries(Tintide PRIVATE
   d3d11.lib
   d3dcompiler.lib
   dcomp.lib
+  delayimp.lib
   dwmapi.lib
   dwrite.lib
   dxgi.lib
@@ -163,23 +218,18 @@ target_link_libraries(Tintide PRIVATE
   windowsapp.lib
   wtsapi32.lib
 )
+target_link_options(Tintide PRIVATE
+  "/DELAYLOAD:d3dcompiler_47.dll"
+)
 target_compile_definitions(Tintide PRIVATE
   WIN32_LEAN_AND_MEAN
   NOMINMAX
   UNICODE
   _UNICODE
-  TINTIDE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+  $<$<CONFIG:Debug>:TINTIDE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}">
 )
 tintide_apply_warnings(Tintide)
 add_dependencies(Tintide Tintide.TaskbarTap)
-
-# Keep portable bin/shaders/river.hlsl in sync with source tree after every build
-add_custom_command(TARGET Tintide POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:Tintide>/shaders"
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different
-    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/river.hlsl"
-    "$<TARGET_FILE_DIR:Tintide>/shaders/river.hlsl"
-)
 
 # ---------------------------------------------------------------------------
 # 6. Pure C++20 unit tests (simulation + config codec)

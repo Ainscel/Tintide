@@ -30,6 +30,11 @@ public:
     static bool QueryPrimaryTaskbar(TaskbarMetrics& outMetrics);
     static ProbeResult RunReadOnlyProbe(const std::filesystem::path& exeDir);
     static bool CheckAllApplicationPackagesRxAcl(const std::filesystem::path& path);
+    static bool EnsureAllApplicationPackagesRxAcl(
+        const std::filesystem::path& path,
+        bool isDirectory,
+        unsigned long* outWin32Error = nullptr
+    );
     static std::filesystem::path GetTapLogPath();
 
     bool Mount(
@@ -42,12 +47,16 @@ public:
     void Detach();
 
     [[nodiscard]] bool IsConnected() const noexcept { return static_cast<bool>(pipeHandle_); }
+    [[nodiscard]] long LastMountHResult() const noexcept { return lastMountHResult_; }
+    [[nodiscard]] bool LastAclFixFailed() const noexcept { return lastAclFixFailed_; }
 
 private:
     bool WritePipeMessage(const void* data, std::uint32_t size);
 
     UniqueHandle pipeHandle_;
     unsigned long connectedExplorerPid_ = 0;
+    long lastMountHResult_ = 0;
+    bool lastAclFixFailed_ = false;
 };
 
 } // namespace tintide

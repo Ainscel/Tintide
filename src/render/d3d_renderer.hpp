@@ -49,6 +49,7 @@ public:
         float logicalHeight
     );
 
+    bool LoadEmbeddedRiverShaders();
     bool LoadRiverShaderFromFile(const std::filesystem::path& shaderPath);
     bool ReloadRiverShaderFromSource(std::string_view hlslSource, std::string_view sourceName);
 

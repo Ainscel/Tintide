@@ -4,6 +4,7 @@
 #include "app/ui_theme.hpp"
 #include "core/logger.hpp"
 #include "core/raii.hpp"
+#include "core/version.hpp"
 
 #include <wincodec.h>
 #include <windowsx.h>
@@ -18,7 +19,7 @@ namespace tintide {
 namespace {
 
 constexpr wchar_t kSettingsWindowClass[] = L"TintideSettingsWindow";
-constexpr wchar_t kAppVersionLabel[] = L"v0.1.0";
+constexpr const wchar_t* kAppVersionLabel = tintide::kAppVersionLabelWide;
 constexpr UINT_PTR kTimerDebouncedSave = 101;
 constexpr UINT kDebouncedSaveDelayMs = 250;
 

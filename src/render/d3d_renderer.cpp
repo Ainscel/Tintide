@@ -3,6 +3,8 @@
 #include "core/display_recovery.hpp"
 #include "core/file_watcher.hpp"
 #include "core/logger.hpp"
+#include "shaders/river_ps_dxbc.h"
+#include "shaders/river_vs_dxbc.h"
 
 #include <d3dcompiler.h>
 #include <dcomp.h>
@@ -134,9 +136,25 @@ bool D3DRenderer::Initialize(
     if (!CreatePipelineResources()) {
         return false;
     }
-    if (!LoadRiverShaderFromFile(shaderPath)) {
+
+    bool shaderOk = false;
+    std::error_code ec;
+    if (!shaderPath.empty() && std::filesystem::exists(shaderPath, ec) && !ec) {
+        shaderOk = LoadRiverShaderFromFile(shaderPath);
+        if (!shaderOk) {
+            LogWarn(
+                "D3DRenderer",
+                "External river shader override failed; falling back to embedded precompiled DXBC."
+            );
+        }
+    }
+    if (!shaderOk) {
+        shaderOk = LoadEmbeddedRiverShaders();
+    }
+    if (!shaderOk) {
         return false;
     }
+
     if (!CreateSurfaceAndSwapChain(widthPx, heightPx)) {
         return false;
     }
@@ -328,6 +346,58 @@ bool D3DRenderer::CreatePipelineResources() {
     }
 
     LogInfo("D3DRenderer", "River pipeline resources ready (416B cbuffer + 64x1 RGBA8 tide texture + linear clamp sampler).");
+    return true;
+}
+
+bool D3DRenderer::LoadEmbeddedRiverShaders() {
+    if (!device_) {
+        LogError("D3DRenderer", "LoadEmbeddedRiverShaders called before D3D11 device initialization.");
+        return false;
+    }
+
+    const auto startTime = std::chrono::steady_clock::now();
+
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> newVs;
+    HRESULT hr = device_->CreateVertexShader(
+        g_riverVsDxbc,
+        sizeof(g_riverVsDxbc),
+        nullptr,
+        newVs.GetAddressOf()
+    );
+    if (FAILED(hr)) {
+        LogError("D3DRenderer", "CreateVertexShader(embedded DXBC) failed: " + Logger::FormatHResult(hr));
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> newPs;
+    hr = device_->CreatePixelShader(
+        g_riverPsDxbc,
+        sizeof(g_riverPsDxbc),
+        nullptr,
+        newPs.GetAddressOf()
+    );
+    if (FAILED(hr)) {
+        LogError("D3DRenderer", "CreatePixelShader(embedded DXBC) failed: " + Logger::FormatHResult(hr));
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(shaderMutex_);
+        vertexShader_ = std::move(newVs);
+        pixelShader_ = std::move(newPs);
+        lastValidShaderSource_.clear();
+        lastValidShaderName_ = "embedded-dxbc";
+        flushDebugAfterDraw_ = true;
+    }
+
+    const double elapsedMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - startTime
+    ).count();
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "Loaded embedded precompiled river shaders (DXBC vs=" << sizeof(g_riverVsDxbc)
+        << "B, ps=" << sizeof(g_riverPsDxbc) << "B) in " << elapsedMs << " ms.";
+    LogInfo("D3DRenderer", oss.str());
     return true;
 }
 
@@ -639,8 +709,12 @@ bool D3DRenderer::RecoverDevice(
     bool shaderOk = false;
     if (!cachedSource.empty()) {
         shaderOk = ReloadRiverShaderFromSource(cachedSource, cachedName);
-    } else if (!lastShaderPath_.empty()) {
-        shaderOk = LoadRiverShaderFromFile(lastShaderPath_);
+        if (!shaderOk) {
+            LogWarn("D3DRenderer", "RecoverDevice: cached external shader recompile failed; falling back to embedded DXBC.");
+        }
+    }
+    if (!shaderOk) {
+        shaderOk = LoadEmbeddedRiverShaders();
     }
     if (!shaderOk) {
         LogError("D3DRenderer", "RecoverDevice: failed to rebuild river shaders.");

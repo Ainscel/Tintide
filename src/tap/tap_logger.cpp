@@ -25,6 +25,19 @@ TapLoggerState& GetTapLoggerState() {
     return state;
 }
 
+constexpr std::uintmax_t kMaxTapLogBytes = 2u * 1024u * 1024u;
+
+void RotateTapLogIfOversized(const std::filesystem::path& logFile) {
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(logFile, ec);
+    if (ec || size <= kMaxTapLogBytes) {
+        return;
+    }
+    std::filesystem::path prevFile = logFile;
+    prevFile.replace_extension(L".prev.log");
+    ::MoveFileExW(logFile.c_str(), prevFile.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
 std::filesystem::path ResolveTapLogPath() {
     wchar_t tempDir[MAX_PATH]{};
     const DWORD len = ::GetTempPathW(MAX_PATH, tempDir);
@@ -101,6 +114,7 @@ void TapLogger::Write(std::string_view level, std::string_view message) {
 
     if (!state.pathResolved) {
         state.logPath = ResolveTapLogPath();
+        RotateTapLogIfOversized(state.logPath);
         state.pathResolved = true;
     }
 

@@ -1,0 +1,19 @@
+#pragma once
+
+namespace tintide {
+
+inline constexpr int kAppVersionMajor = @PROJECT_VERSION_MAJOR@;
+inline constexpr int kAppVersionMinor = @PROJECT_VERSION_MINOR@;
+inline constexpr int kAppVersionPatch = @PROJECT_VERSION_PATCH@;
+
+inline constexpr char kAppVersionUtf8[] = "@PROJECT_VERSION@";
+inline constexpr wchar_t kAppVersionWide[] = L"@PROJECT_VERSION@";
+inline constexpr wchar_t kAppVersionLabelWide[] = L"v@PROJECT_VERSION@";
+
+#ifdef _DEBUG
+inline constexpr char kBuildConfigName[] = "Debug";
+#else
+inline constexpr char kBuildConfigName[] = "Release";
+#endif
+
+} // namespace tintide

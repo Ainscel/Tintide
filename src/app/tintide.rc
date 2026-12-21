@@ -1,7 +1,0 @@
-#include "resource.h"
-
-// Primary application icon (used by Explorer, shortcuts, taskbar, windows, and tray)
-IDI_TINTIDE_APP ICON "../../assets/tintide.ico"
-
-// Wide brand banner displayed on the Settings -> About page
-IDR_TINTIDE_BANNER RCDATA "../../assets/tintide_banner.jpg"
