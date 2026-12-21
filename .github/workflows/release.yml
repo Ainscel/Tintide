@@ -145,9 +145,34 @@ jobs:
           }
           exit 0
 
+      - name: Prepare release notes from annotated tag
+        id: notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $objType = (git cat-file -t "refs/tags/$tag" 2>$null | Out-String).Trim()
+          $notesText = ""
+          if ($objType -eq "tag") {
+            $notesText = (git for-each-ref --format="%(contents)" "refs/tags/$tag" | Out-String).Trim()
+          }
+          if (-not [string]::IsNullOrWhiteSpace($notesText)) {
+            $notesPath = "dist/release_notes.md"
+            Set-Content -Path $notesPath -Value $notesText -Encoding utf8NoBOM
+            Write-Host "Using annotated tag message as Release Notes:"
+            Write-Host $notesText
+            "has_notes=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "body_path=$notesPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            Write-Host "No annotated tag message found; falling back to GitHub generated release notes."
+            "has_notes=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "body_path=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
       - name: Publish GitHub Release (on tag push)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          body_path: ${{ steps.notes.outputs.body_path }}
+          generate_release_notes: ${{ steps.notes.outputs.has_notes != 'true' }}
           files: ${{ steps.package.outputs.installer_path }}
