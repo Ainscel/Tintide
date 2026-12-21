@@ -1,4 +1,5 @@
 *.md
+!README.md
 docs/
 temp/
 
@@ -6,6 +7,7 @@ temp/
 build/
 out/
 logs/
+resource/
 .vs/
 *.pdb
 *.ilk
