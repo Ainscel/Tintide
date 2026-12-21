@@ -619,7 +619,7 @@ void SettingsWindow::BuildRowDescriptors() {
 
     // 3. 高级 (6 rows)
     addSeg(NavTab::Advanced, L"取色探测", SettingId::WallpaperSampleAboveTaskbar, L"壁纸取色范围", L"是否纳入任务栏正上方临近窄带作顶边衔接", {L"仅任务栏", L"含上方临近区"});
-    addSeg(NavTab::Advanced, L"", SettingId::WindowSampleMode, L"窗口底边框融合", L"应对浅色圆角外壳配深色内容的窗口", {L"融顶 + 内容", L"仅取边框色"});
+    addSeg(NavTab::Advanced, L"", SettingId::WindowSampleMode, L"窗口带边框时取色", L"窗口外框与内部颜色不同时，决定是否带入内部内容色", {L"边框 + 内容", L"仅取边框"});
     addSeg(NavTab::Advanced, L"", SettingId::WindowBorderStartPx, L"有效底边框起点", L"跳过最底 1px 描边线可避免杂边干扰", {L"0 px", L"1 px"});
     addFloat(NavTab::Advanced, L"物理曲线", SettingId::SubmergedFullDepth, L"小窗涨满深度阈值", L"小窗伸入多少倍任务栏高度时局部水位涨满", 0.50f, 1.50f, 0.05f);
     addFloat(NavTab::Advanced, L"", SettingId::WindowPigmentStartTide, L"窗口色起流时机", L"全屏/分屏涨潮越过该水位后窗口色开始流入", 0.20f, 0.70f, 0.01f);
