@@ -77,6 +77,9 @@ private:
     void MountSurfaceOnUiThread(std::uint64_t sessionGen) noexcept;
     void SyncSpriteSizeOnUiThread(std::uint64_t sessionGen, float fallbackW, float fallbackH) noexcept;
     void SetVisualVisibleOnUiThread(bool visible) noexcept;
+    void SetTrayShadowOnUiThread(bool enabled, bool lightTheme) noexcept;
+    void RebuildTrayShadowsOnUiThread(bool forceRebuild) noexcept;
+    void ClearTrayShadowsOnUiThread() noexcept;
     void RestoreSessionAsync(
         std::uint64_t sessionGen,
         const char* reason,
@@ -118,12 +121,14 @@ private:
     InstanceHandle backgroundControlHandle_ = 0;
     InstanceHandle backgroundFillHandle_ = 0;
     InstanceHandle backgroundStrokeHandle_ = 0;
+    InstanceHandle systemTrayFrameHandle_ = 0;
 
     // UI-thread-owned WinRT objects (ONLY mutated/released on taskbarDispatcher_ UI thread)
     winrt::Windows::UI::Core::CoreDispatcher taskbarDispatcher_{nullptr};
     winrt::Windows::UI::Xaml::UIElement backgroundControl_{nullptr};
     winrt::Windows::UI::Xaml::UIElement backgroundFill_{nullptr};
     winrt::Windows::UI::Xaml::UIElement backgroundStroke_{nullptr};
+    winrt::Windows::UI::Xaml::UIElement systemTrayFrame_{nullptr};
 
     bool savedFillState_ = false;
     winrt::Windows::UI::Xaml::Visibility originalFillVisibility_ = winrt::Windows::UI::Xaml::Visibility::Visible;
@@ -136,15 +141,24 @@ private:
     winrt::Windows::UI::Composition::ICompositionSurface mountedSurface_{nullptr};
     winrt::Windows::UI::Composition::CompositionSurfaceBrush mountedBrush_{nullptr};
     winrt::Windows::UI::Composition::SpriteVisual mountedSprite_{nullptr};
+    winrt::Windows::UI::Composition::ContainerVisual rootContainer_{nullptr};
+    winrt::Windows::UI::Composition::ContainerVisual trayShadowContainer_{nullptr};
     winrt::event_token sizeChangedToken_{};
     bool hasSizeChangedToken_ = false;
+    winrt::event_token trayLayoutUpdatedToken_{};
+    bool hasTrayLayoutUpdatedToken_ = false;
     bool isMounted_ = false;
+    bool trayShadowEnabled_ = false;
+    bool trayShadowLightTheme_ = false;
+    std::uint64_t lastTrayShadowSignature_ = 0;
 
     // Pending surface parameters for next MountSurfaceOnUiThread (protected by mutex_)
     UniqueHandle pendingSurfaceHandle_;
     float requestedLogicalWidth_ = 0.0f;
     float requestedLogicalHeight_ = 0.0f;
     bool desiredVisible_ = true;
+    bool desiredTrayShadow_ = false;
+    bool desiredTrayShadowLightTheme_ = false;
 
     Watchdog watchdog_;
 };

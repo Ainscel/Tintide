@@ -27,9 +27,10 @@ enum class TapCommand : std::uint32_t {
     Hello = 1,
     MountSurface = 2,
     SetVisible = 3,
-    Detach = 4,      // Restores native taskbar; TAP stays dormant for instant reconnect
-    ShutdownTap = 5, // Restores native taskbar & stops dormant TAP server (DLL upgrade)
-    SyncSize = 6     // Verifies active mount health & syncs SpriteVisual logical size on UI thread
+    Detach = 4,       // Restores native taskbar; TAP stays dormant for instant reconnect
+    ShutdownTap = 5,  // Restores native taskbar & stops dormant TAP server (DLL upgrade)
+    SyncSize = 6,     // Verifies active mount health & syncs SpriteVisual logical size on UI thread
+    SetTrayShadow = 7 // Enables/disables contour-hugging DropShadow behind SystemTray text & icons
 };
 
 enum class TapStatus : std::uint32_t {
@@ -47,8 +48,8 @@ struct TapMessage {
     std::uint64_t dllHash = 0;                // Hello: FNV-1a 64-bit hash of host's Tintide.TaskbarTap.dll
     float logicalWidth = 0.0f;
     float logicalHeight = 0.0f;
-    std::uint32_t visible = 1;
-    std::uint32_t reserved = 0;
+    std::uint32_t visible = 1;                // MountSurface / SetVisible: visible; SetTrayShadow: enabled (0/1)
+    std::uint32_t reserved = 0;               // SetTrayShadow: lightTheme (0=dark/white text, 1=light/dark text)
 };
 
 struct TapReply {

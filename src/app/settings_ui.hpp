@@ -82,7 +82,7 @@ private:
         WindowColorPercent,
         StreamSharpness,
         EnableShoreline,
-        EnableTrayClamp,
+        TrayReadabilityMode,
         // Interaction
         FlowSpeed,
         Laziness,

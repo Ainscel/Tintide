@@ -13,9 +13,12 @@
 
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Numerics.h>
+#include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Composition.h>
 #include <winrt/Windows.UI.Core.h>
+#include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Hosting.h>
+#include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/Windows.UI.Xaml.h>
 
 #include <algorithm>
@@ -376,6 +379,8 @@ HRESULT STDMETHODCALLTYPE VisualTreeTap::OnVisualTreeChange(
                        backgroundStrokeHandle_ == 0 &&
                        IsDescendantOf(element.Handle, backgroundControlHandle_)) {
                 backgroundStrokeHandle_ = element.Handle;
+            } else if (typeName == "SystemTray.SystemTrayFrame" && systemTrayFrameHandle_ == 0) {
+                systemTrayFrameHandle_ = element.Handle;
             }
             return S_OK;
         }
@@ -445,17 +450,20 @@ bool VisualTreeTap::ResolveCapturedTargetsAfterScan(IXamlDiagnostics* diag) noex
         InstanceHandle bgHandle = 0;
         InstanceHandle fillHandle = 0;
         InstanceHandle strokeHandle = 0;
+        InstanceHandle trayHandle = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             bgHandle = backgroundControlHandle_;
             fillHandle = backgroundFillHandle_;
             strokeHandle = backgroundStrokeHandle_;
+            trayHandle = systemTrayFrameHandle_;
         }
 
         std::ostringstream scanMsg;
         scanMsg << "Scan handles: BackgroundControl=0x" << std::hex << bgHandle
                 << " BackgroundFill=0x" << fillHandle
-                << " BackgroundStroke=0x" << strokeHandle;
+                << " BackgroundStroke=0x" << strokeHandle
+                << " SystemTrayFrame=0x" << trayHandle;
         TapLogger::Instance().Info(scanMsg.str());
 
         if (bgHandle == 0) {
@@ -468,6 +476,7 @@ bool VisualTreeTap::ResolveCapturedTargetsAfterScan(IXamlDiagnostics* diag) noex
         }
         auto bgFill = TryResolveUiElement(diag, fillHandle, "BackgroundFill");
         auto bgStroke = TryResolveUiElement(diag, strokeHandle, "BackgroundStroke");
+        auto trayFrame = (trayHandle != 0) ? TryResolveUiElement(diag, trayHandle, "SystemTrayFrame") : nullptr;
 
         auto dispatcher = bgControl.Dispatcher();
         if (!dispatcher) {
@@ -480,6 +489,7 @@ bool VisualTreeTap::ResolveCapturedTargetsAfterScan(IXamlDiagnostics* diag) noex
             backgroundControl_ = bgControl;
             backgroundFill_ = bgFill;
             backgroundStroke_ = bgStroke;
+            systemTrayFrame_ = trayFrame;
             taskbarDispatcher_ = dispatcher;
         }
 
@@ -675,6 +685,29 @@ void VisualTreeTap::StartPersistentPipeServerThread() noexcept {
                     reply.status = TapStatus::Ok;
                     reply.dllHash = selfKeepAlive->dllHash_;
                     WriteExactBytes(pipe.Get(), &reply, static_cast<DWORD>(sizeof(reply)));
+                } else if (msg.command == TapCommand::SetTrayShadow) {
+                    const bool enabled = (msg.visible != 0);
+                    const bool lightTheme = (msg.reserved != 0);
+                    winrt::Windows::UI::Core::CoreDispatcher dispatcher{nullptr};
+                    {
+                        std::lock_guard<std::mutex> lock(selfKeepAlive->mutex_);
+                        selfKeepAlive->desiredTrayShadow_ = enabled;
+                        selfKeepAlive->desiredTrayShadowLightTheme_ = lightTheme;
+                        dispatcher = selfKeepAlive->taskbarDispatcher_;
+                    }
+                    if (dispatcher) {
+                        dispatcher.RunAsync(
+                            winrt::Windows::UI::Core::CoreDispatcherPriority::Normal,
+                            winrt::Windows::UI::Core::DispatchedHandler([selfKeepAlive, enabled, lightTheme]() {
+                                selfKeepAlive->SetTrayShadowOnUiThread(enabled, lightTheme);
+                            })
+                        );
+                    }
+                    TapReply reply{};
+                    reply.magic = kTapMessageMagic;
+                    reply.status = TapStatus::Ok;
+                    reply.dllHash = selfKeepAlive->dllHash_;
+                    WriteExactBytes(pipe.Get(), &reply, static_cast<DWORD>(sizeof(reply)));
                 } else if (msg.command == TapCommand::Detach) {
                     LARGE_INTEGER qpc{};
                     ::QueryPerformanceCounter(&qpc);
@@ -755,6 +788,8 @@ void VisualTreeTap::MountSurfaceOnUiThread(std::uint64_t sessionGen) noexcept {
         float fallbackW = 0.0f;
         float fallbackH = 0.0f;
         bool visible = true;
+        bool shadowEnabled = false;
+        bool shadowLightTheme = false;
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -765,6 +800,8 @@ void VisualTreeTap::MountSurfaceOnUiThread(std::uint64_t sessionGen) noexcept {
             fallbackW = requestedLogicalWidth_;
             fallbackH = requestedLogicalHeight_;
             visible = desiredVisible_;
+            shadowEnabled = desiredTrayShadow_;
+            shadowLightTheme = desiredTrayShadowLightTheme_;
         }
 
         if (!bgControl || !consumedSurface) {
@@ -871,12 +908,50 @@ void VisualTreeTap::MountSurfaceOnUiThread(std::uint64_t sessionGen) noexcept {
             hasSizeChangedToken_ = true;
         }
 
-        winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::SetElementChildVisual(bgControl, sprite);
+        auto rootContainer = compositor.CreateContainerVisual();
+        rootContainer.Children().InsertAtBottom(sprite);
+
+        auto shadowContainer = compositor.CreateContainerVisual();
+        shadowContainer.IsVisible(visible && shadowEnabled);
+        rootContainer.Children().InsertAtTop(shadowContainer);
+
+        winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::SetElementChildVisual(bgControl, rootContainer);
 
         mountedSurface_ = surface;
         mountedBrush_ = brush;
         mountedSprite_ = sprite;
+        rootContainer_ = rootContainer;
+        trayShadowContainer_ = shadowContainer;
         isMounted_ = true;
+        trayShadowEnabled_ = shadowEnabled;
+        trayShadowLightTheme_ = shadowLightTheme;
+        lastTrayShadowSignature_ = 0;
+
+        if (systemTrayFrame_) {
+            if (auto trayFe = systemTrayFrame_.try_as<winrt::Windows::UI::Xaml::FrameworkElement>()) {
+                if (hasTrayLayoutUpdatedToken_) {
+                    trayFe.LayoutUpdated(trayLayoutUpdatedToken_);
+                    hasTrayLayoutUpdatedToken_ = false;
+                }
+                winrt::com_ptr<VisualTreeTap> selfKeepAlive;
+                selfKeepAlive.copy_from(this);
+                trayLayoutUpdatedToken_ = trayFe.LayoutUpdated(
+                    [selfKeepAlive](
+                        const winrt::Windows::Foundation::IInspectable&,
+                        const winrt::Windows::Foundation::IInspectable&
+                    ) {
+                        if (selfKeepAlive->isMounted_ && selfKeepAlive->trayShadowEnabled_) {
+                            selfKeepAlive->RebuildTrayShadowsOnUiThread(false);
+                        }
+                    }
+                );
+                hasTrayLayoutUpdatedToken_ = true;
+            }
+        }
+
+        if (trayShadowEnabled_) {
+            RebuildTrayShadowsOnUiThread(true);
+        }
 
         const auto hvSize = hostVisual.Size();
         std::ostringstream oss;
@@ -931,6 +1006,9 @@ void VisualTreeTap::SyncSpriteSizeOnUiThread(
                 << " (hostHint=" << fallbackW << "x" << fallbackH << ")";
             TapLogger::Instance().Info(oss.str());
         }
+        if (trayShadowEnabled_) {
+            RebuildTrayShadowsOnUiThread(false);
+        }
     } catch (const winrt::hresult_error& ex) {
         TapLogger::Instance().Warn("SyncSpriteSizeOnUiThread exception: " + TapLogger::FormatHResult(ex.code()));
     } catch (...) {
@@ -943,10 +1021,222 @@ void VisualTreeTap::SetVisualVisibleOnUiThread(bool visible) noexcept {
         if (mountedSprite_) {
             mountedSprite_.IsVisible(visible);
         }
+        if (trayShadowContainer_) {
+            trayShadowContainer_.IsVisible(visible && trayShadowEnabled_);
+        }
     } catch (const winrt::hresult_error& ex) {
         TapLogger::Instance().Warn("SetVisualVisibleOnUiThread exception: " + TapLogger::FormatHResult(ex.code()));
     } catch (...) {
         TapLogger::Instance().Warn("SetVisualVisibleOnUiThread unknown exception.");
+    }
+}
+
+void VisualTreeTap::ClearTrayShadowsOnUiThread() noexcept {
+    try {
+        if (trayShadowContainer_) {
+            trayShadowContainer_.Children().RemoveAll();
+            trayShadowContainer_.IsVisible(false);
+        }
+        lastTrayShadowSignature_ = 0;
+    } catch (const winrt::hresult_error& ex) {
+        TapLogger::Instance().Warn("ClearTrayShadowsOnUiThread exception: " + TapLogger::FormatHResult(ex.code()));
+    } catch (...) {
+        TapLogger::Instance().Warn("ClearTrayShadowsOnUiThread unknown exception.");
+    }
+}
+
+void VisualTreeTap::SetTrayShadowOnUiThread(bool enabled, bool lightTheme) noexcept {
+    try {
+        const bool changed = (trayShadowEnabled_ != enabled) || (trayShadowLightTheme_ != lightTheme);
+        trayShadowEnabled_ = enabled;
+        trayShadowLightTheme_ = lightTheme;
+        if (!isMounted_ || !trayShadowContainer_) {
+            return;
+        }
+        if (!enabled) {
+            ClearTrayShadowsOnUiThread();
+            if (changed) {
+                TapLogger::Instance().Info("Tray shadows disabled and cleared.");
+            }
+            return;
+        }
+        RebuildTrayShadowsOnUiThread(changed);
+    } catch (const winrt::hresult_error& ex) {
+        TapLogger::Instance().Warn("SetTrayShadowOnUiThread exception: " + TapLogger::FormatHResult(ex.code()));
+    } catch (...) {
+        TapLogger::Instance().Warn("SetTrayShadowOnUiThread unknown exception.");
+    }
+}
+
+void VisualTreeTap::RebuildTrayShadowsOnUiThread(bool forceRebuild) noexcept {
+    try {
+        if (!isMounted_ || !trayShadowEnabled_ || !trayShadowContainer_ || !backgroundControl_ || !systemTrayFrame_) {
+            return;
+        }
+
+        struct ShadowTarget {
+            winrt::Windows::UI::Xaml::Controls::TextBlock textBlock{nullptr};
+            winrt::Windows::UI::Xaml::Controls::Image image{nullptr};
+            float x = 0.0f;
+            float y = 0.0f;
+            float w = 0.0f;
+            float h = 0.0f;
+        };
+
+        std::vector<ShadowTarget> targets;
+        targets.reserve(24);
+
+        struct WalkNode {
+            winrt::Windows::UI::Xaml::DependencyObject obj{nullptr};
+            int depth = 0;
+        };
+        std::vector<WalkNode> stack;
+        stack.reserve(64);
+        stack.push_back(WalkNode{systemTrayFrame_, 0});
+
+        int visited = 0;
+        while (!stack.empty() && visited < 512) {
+            WalkNode cur = std::move(stack.back());
+            stack.pop_back();
+            ++visited;
+
+            if (!cur.obj || cur.depth > 24) {
+                continue;
+            }
+
+            if (auto uie = cur.obj.try_as<winrt::Windows::UI::Xaml::UIElement>()) {
+                if (uie.Visibility() == winrt::Windows::UI::Xaml::Visibility::Collapsed ||
+                    uie.Opacity() <= 0.05) {
+                    continue;
+                }
+            }
+            if (auto fe = cur.obj.try_as<winrt::Windows::UI::Xaml::FrameworkElement>()) {
+                const auto name = fe.Name();
+                // AdaptiveTextBlock stacks Underlay / Base / AccentOverlay; shadow only Base to avoid triple-stacking.
+                if (name == L"Underlay" || name == L"AccentOverlay") {
+                    continue;
+                }
+            }
+
+            auto tb = cur.obj.try_as<winrt::Windows::UI::Xaml::Controls::TextBlock>();
+            auto img = tb ? winrt::Windows::UI::Xaml::Controls::Image{nullptr}
+                          : cur.obj.try_as<winrt::Windows::UI::Xaml::Controls::Image>();
+            if (tb || img) {
+                auto fe = cur.obj.try_as<winrt::Windows::UI::Xaml::FrameworkElement>();
+                auto uie = cur.obj.try_as<winrt::Windows::UI::Xaml::UIElement>();
+                if (fe && uie) {
+                    const float w = static_cast<float>(fe.ActualWidth());
+                    const float h = static_cast<float>(fe.ActualHeight());
+                    if (w >= 2.0f && h >= 2.0f && w <= 400.0f && h <= 120.0f) {
+                        const auto xform = uie.TransformToVisual(backgroundControl_);
+                        const auto pt = xform.TransformPoint(winrt::Windows::Foundation::Point{0.0f, 0.0f});
+                        if (pt.X >= -16.0f && pt.Y >= -16.0f && pt.X < 16384.0f && pt.Y < 512.0f) {
+                            ShadowTarget st{};
+                            st.textBlock = tb;
+                            st.image = img;
+                            st.x = pt.X;
+                            st.y = pt.Y;
+                            st.w = w;
+                            st.h = h;
+                            targets.push_back(std::move(st));
+                        }
+                    }
+                }
+                continue;
+            }
+
+            const std::int32_t childCount = winrt::Windows::UI::Xaml::Media::VisualTreeHelper::GetChildrenCount(cur.obj);
+            for (std::int32_t i = childCount - 1; i >= 0; --i) {
+                auto child = winrt::Windows::UI::Xaml::Media::VisualTreeHelper::GetChild(cur.obj, i);
+                if (child) {
+                    stack.push_back(WalkNode{std::move(child), cur.depth + 1});
+                }
+            }
+        }
+
+        // Compute fast layout signature so unchanged LayoutUpdated passes do zero Composition allocations.
+        std::uint64_t sig = 14695981039346656037ull;
+        auto mix = [&](std::uint64_t v) {
+            sig ^= v;
+            sig *= 1099511628211ull;
+        };
+        mix(trayShadowLightTheme_ ? 1ull : 0ull);
+        mix(static_cast<std::uint64_t>(targets.size()));
+        for (const auto& t : targets) {
+            mix(static_cast<std::uint64_t>(t.textBlock ? 1 : 2));
+            mix(static_cast<std::uint64_t>(static_cast<std::int32_t>(std::lround(t.x * 2.0f))));
+            mix(static_cast<std::uint64_t>(static_cast<std::int32_t>(std::lround(t.y * 2.0f))));
+            mix(static_cast<std::uint64_t>(static_cast<std::int32_t>(std::lround(t.w * 2.0f))));
+            mix(static_cast<std::uint64_t>(static_cast<std::int32_t>(std::lround(t.h * 2.0f))));
+        }
+
+        if (!forceRebuild && sig == lastTrayShadowSignature_) {
+            return;
+        }
+
+        trayShadowContainer_.Children().RemoveAll();
+        auto compositor = trayShadowContainer_.Compositor();
+
+        const winrt::Windows::UI::Color shadowColor = trayShadowLightTheme_
+            ? winrt::Windows::UI::ColorHelper::FromArgb(255, 255, 255, 255)
+            : winrt::Windows::UI::ColorHelper::FromArgb(255, 10, 14, 22);
+        const float blurRadius = trayShadowLightTheme_ ? 6.0f : 5.5f;
+        const float opacity = trayShadowLightTheme_ ? 0.78f : 0.62f;
+        const winrt::Windows::Foundation::Numerics::float3 offset = trayShadowLightTheme_
+            ? winrt::Windows::Foundation::Numerics::float3{0.0f, 0.0f, 0.0f}
+            : winrt::Windows::Foundation::Numerics::float3{0.0f, 0.6f, 0.0f};
+
+        std::size_t tbCount = 0;
+        std::size_t imgCount = 0;
+        for (const auto& t : targets) {
+            winrt::Windows::UI::Composition::CompositionBrush mask{nullptr};
+            if (t.textBlock) {
+                mask = t.textBlock.GetAlphaMask();
+            } else if (t.image) {
+                mask = t.image.GetAlphaMask();
+            }
+            if (!mask) {
+                continue;
+            }
+
+            auto shadow = compositor.CreateDropShadow();
+            shadow.Mask(mask);
+            shadow.Color(shadowColor);
+            shadow.BlurRadius(blurRadius);
+            shadow.Opacity(opacity);
+            shadow.Offset(offset);
+
+            auto sv = compositor.CreateSpriteVisual();
+            sv.Size(winrt::Windows::Foundation::Numerics::float2{t.w, t.h});
+            sv.Offset(winrt::Windows::Foundation::Numerics::float3{t.x, t.y, 0.0f});
+            sv.Shadow(shadow);
+            trayShadowContainer_.Children().InsertAtTop(sv);
+
+            if (t.textBlock) {
+                ++tbCount;
+            } else {
+                ++imgCount;
+            }
+        }
+
+        bool hostVisible = true;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            hostVisible = desiredVisible_;
+        }
+        trayShadowContainer_.IsVisible(hostVisible && trayShadowEnabled_);
+        lastTrayShadowSignature_ = sig;
+
+        std::ostringstream oss;
+        oss << "Tray shadows rebuilt (total=" << (tbCount + imgCount)
+            << ", textBlocks=" << tbCount
+            << ", images=" << imgCount
+            << ", lightTheme=" << (trayShadowLightTheme_ ? 1 : 0) << ")";
+        TapLogger::Instance().Info(oss.str());
+    } catch (const winrt::hresult_error& ex) {
+        TapLogger::Instance().Warn("RebuildTrayShadowsOnUiThread exception: " + TapLogger::FormatHResult(ex.code()));
+    } catch (...) {
+        TapLogger::Instance().Warn("RebuildTrayShadowsOnUiThread unknown exception.");
     }
 }
 
@@ -1003,6 +1293,14 @@ void VisualTreeTap::RestoreTaskbarOnUiThread(
     try {
         auto& log = TapLogger::Instance();
 
+        if (systemTrayFrame_ && hasTrayLayoutUpdatedToken_) {
+            if (auto trayFe = systemTrayFrame_.try_as<winrt::Windows::UI::Xaml::FrameworkElement>()) {
+                trayFe.LayoutUpdated(trayLayoutUpdatedToken_);
+            }
+            hasTrayLayoutUpdatedToken_ = false;
+        }
+        ClearTrayShadowsOnUiThread();
+
         if (backgroundControl_) {
             if (hasSizeChangedToken_) {
                 if (auto fe = backgroundControl_.try_as<winrt::Windows::UI::Xaml::FrameworkElement>()) {
@@ -1012,10 +1310,14 @@ void VisualTreeTap::RestoreTaskbarOnUiThread(
             }
             winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::SetElementChildVisual(backgroundControl_, nullptr);
         }
+        trayShadowContainer_ = nullptr;
+        rootContainer_ = nullptr;
         mountedSprite_ = nullptr;
         mountedBrush_ = nullptr;
         mountedSurface_ = nullptr;
         isMounted_ = false;
+        trayShadowEnabled_ = false;
+        lastTrayShadowSignature_ = 0;
 
         if (backgroundFill_ && savedFillState_) {
             backgroundFill_.Opacity(originalFillOpacity_);
@@ -1033,6 +1335,7 @@ void VisualTreeTap::RestoreTaskbarOnUiThread(
             backgroundControl_ = nullptr;
             backgroundFill_ = nullptr;
             backgroundStroke_ = nullptr;
+            systemTrayFrame_ = nullptr;
             taskbarDispatcher_ = nullptr;
         }
 

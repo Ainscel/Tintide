@@ -590,7 +590,7 @@ void SettingsWindow::BuildRowDescriptors() {
     addInt(NavTab::Appearance, L"画面质感", SettingId::WindowColorPercent, L"窗口色占比", L"调节窗口色与壁纸色的编织浓淡（默认 40%）", 10, 75);
     addFloat(NavTab::Appearance, L"", SettingId::StreamSharpness, L"丝流质感", L"柔雾融合  ↔  清晰编织", 0.00f, 1.00f, 0.02f);
     addToggle(NavTab::Appearance, L"", SettingId::EnableShoreline, L"底边流动细河", L"纯桌面静息时在屏幕底边保留 0~5px 微起伏细流");
-    addToggle(NavTab::Appearance, L"", SettingId::EnableTrayClamp, L"托盘文字可读性保护", L"在右侧托盘与时间区域平滑压制或托底亮度");
+    addSeg(NavTab::Appearance, L"", SettingId::TrayReadabilityMode, L"托盘文字可读性保护", L"为右侧托盘文字添加柔和投影，或轻微柔化背景亮度", {L"关闭", L"柔和投影", L"轻柔压色"});
 
     // 2. 交互 (5 rows)
     addFloat(NavTab::Interaction, L"流动节奏", SettingId::FlowSpeed, L"河流流速", L"丝流在河道内部向右缓慢流淌的速度", 0.10f, 1.00f, 0.01f);
@@ -816,7 +816,7 @@ bool SettingsWindow::IsRowModified(SettingId id) const noexcept {
         case SettingId::ColorDebounceLevel: return config_.colorDebounceLevel != def.colorDebounceLevel;
         case SettingId::EnableShoreline: return config_.enableShoreline != def.enableShoreline;
         case SettingId::EnableBowWave: return config_.enableBowWave != def.enableBowWave;
-        case SettingId::EnableTrayClamp: return config_.enableTrayClamp != def.enableTrayClamp;
+        case SettingId::TrayReadabilityMode: return config_.trayReadabilityMode != def.trayReadabilityMode;
         case SettingId::AutoStart: return autoStartEnabled_ != false;
         case SettingId::EnableVerboseLogs: return config_.enableVerboseLogs != def.enableVerboseLogs;
         case SettingId::WallpaperSampleAboveTaskbar: return config_.wallpaperSampleAboveTaskbar != def.wallpaperSampleAboveTaskbar;
@@ -869,6 +869,10 @@ int SettingsWindow::GetRowSegmentIndex(SettingId id) const noexcept {
             return (config_.windowSampleMode == "edge") ? 1 : 0;
         case SettingId::WindowBorderStartPx:
             return (config_.windowBorderStartPx == 0) ? 0 : 1;
+        case SettingId::TrayReadabilityMode:
+            if (config_.trayReadabilityMode == "shadow") return 1;
+            if (config_.trayReadabilityMode == "fluid") return 2;
+            return 0;
         default:
             return 0;
     }
@@ -878,7 +882,6 @@ bool SettingsWindow::GetRowToggleValue(SettingId id) const noexcept {
     switch (id) {
         case SettingId::EnableShoreline: return config_.enableShoreline;
         case SettingId::EnableBowWave: return config_.enableBowWave;
-        case SettingId::EnableTrayClamp: return config_.enableTrayClamp;
         case SettingId::AutoStart: return autoStartEnabled_;
         case SettingId::EnableVerboseLogs: return config_.enableVerboseLogs;
         case SettingId::AutoCheckUpdate: return config_.autoCheckUpdate;
@@ -1033,6 +1036,13 @@ void SettingsWindow::ApplySegmentClick(int rowIndex, int segmentIndex) {
             config_.windowBorderStartPx = target;
             break;
         }
+        case SettingId::TrayReadabilityMode: {
+            static constexpr const char* kModes[3] = {"off", "shadow", "fluid"};
+            const std::string target = kModes[std::clamp(segmentIndex, 0, 2)];
+            changed = (config_.trayReadabilityMode != target);
+            config_.trayReadabilityMode = target;
+            break;
+        }
         default:
             return;
     }
@@ -1070,9 +1080,6 @@ void SettingsWindow::ApplyToggleClick(int rowIndex) {
             break;
         case SettingId::EnableBowWave:
             config_.enableBowWave = !config_.enableBowWave;
-            break;
-        case SettingId::EnableTrayClamp:
-            config_.enableTrayClamp = !config_.enableTrayClamp;
             break;
         case SettingId::EnableVerboseLogs:
             config_.enableVerboseLogs = !config_.enableVerboseLogs;
@@ -1157,7 +1164,7 @@ void SettingsWindow::ResetSingleSetting(SettingId id) {
         case SettingId::ColorDebounceLevel: config_.colorDebounceLevel = def.colorDebounceLevel; break;
         case SettingId::EnableShoreline: config_.enableShoreline = def.enableShoreline; break;
         case SettingId::EnableBowWave: config_.enableBowWave = def.enableBowWave; break;
-        case SettingId::EnableTrayClamp: config_.enableTrayClamp = def.enableTrayClamp; break;
+        case SettingId::TrayReadabilityMode: config_.trayReadabilityMode = def.trayReadabilityMode; break;
         case SettingId::WallpaperSampleAboveTaskbar: config_.wallpaperSampleAboveTaskbar = def.wallpaperSampleAboveTaskbar; break;
         case SettingId::WindowSampleMode: config_.windowSampleMode = def.windowSampleMode; break;
         case SettingId::WindowBorderStartPx: config_.windowBorderStartPx = def.windowBorderStartPx; break;

@@ -35,7 +35,7 @@ void TestDefaultRoundTrip() {
     Check(Near(res.config.streamSharpness, defaults.streamSharpness), "RoundTrip: streamSharpness mismatch.");
     Check(res.config.enableShoreline == defaults.enableShoreline, "RoundTrip: enableShoreline mismatch.");
     Check(res.config.enableBowWave == defaults.enableBowWave, "RoundTrip: enableBowWave mismatch.");
-    Check(res.config.enableTrayClamp == defaults.enableTrayClamp, "RoundTrip: enableTrayClamp mismatch.");
+    Check(res.config.trayReadabilityMode == defaults.trayReadabilityMode, "RoundTrip: trayReadabilityMode mismatch.");
     Check(res.config.colorMode == defaults.colorMode, "RoundTrip: colorMode mismatch.");
     Check(
         res.config.wallpaperSampleAboveTaskbar == defaults.wallpaperSampleAboveTaskbar,
@@ -75,7 +75,7 @@ void TestBomPartialAndLegacyPreviewIgnored() {
     Check(Near(res.config.flowSpeed, 0.28f), "LegacyPreview: omitted flowSpeed should keep default 0.28.");
     Check(Near(res.config.tideSlopeWidth, 1.00f), "LegacyPreview: omitted tideSlopeWidth should keep default 1.00.");
     Check(res.config.colorPreset == "warm", "LegacyPreview: colorPreset should be 'warm'.");
-    Check(!res.config.enableTrayClamp, "LegacyPreview: enableTrayClamp should be false.");
+    Check(res.config.trayReadabilityMode == "off", "LegacyPreview: legacy enableTrayClamp=false should map to trayReadabilityMode='off'.");
     Check(res.config.autoCheckUpdate, "LegacyPreview: omitted autoCheckUpdate should keep default true.");
     Check(!res.config.enableVerboseLogs, "LegacyPreview: omitted enableVerboseLogs should keep default false.");
 }

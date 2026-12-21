@@ -12,7 +12,7 @@ struct AppConfig {
     float streamSharpness = 0.50f;    // [0.00, 1.00] 0=soft misty blend, 0.5=balanced default, 1=crisp weave
     bool enableShoreline = true;            // 0~5px flowing micro-river at bottom edge
     bool enableBowWave = true;              // Subtle bow-wave piling when submerged window moves horizontally
-    bool enableTrayClamp = true;            // Uniform luminance clamp/floor on right tray area
+    std::string trayReadabilityMode = "shadow"; // "off" | "shadow" (TAP DropShadow) | "fluid" (gentle shader softening)
     std::string colorMode = "live";           // "live" | "preset"
     bool wallpaperSampleAboveTaskbar = true;  // true = taskbar + 0.65xH above; false = taskbar area only
     std::string windowSampleMode = "hybrid";  // "hybrid" (border + content) | "edge" (border adjacent only)

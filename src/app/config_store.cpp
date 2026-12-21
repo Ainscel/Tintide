@@ -21,7 +21,7 @@ std::string SummarizeConfig(const AppConfig& cfg) {
         << ", sharp=" << cfg.streamSharpness
         << ", shoreline=" << (cfg.enableShoreline ? "on" : "off")
         << ", bowWave=" << (cfg.enableBowWave ? "on" : "off")
-        << ", trayClamp=" << (cfg.enableTrayClamp ? "on" : "off")
+        << ", trayMode=" << cfg.trayReadabilityMode
         << ", colorMode=" << cfg.colorMode
         << ", wpAbove=" << (cfg.wallpaperSampleAboveTaskbar ? "on" : "off")
         << ", winSample=" << cfg.windowSampleMode

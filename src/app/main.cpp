@@ -364,6 +364,16 @@ void SyncAutoUpdateTimer(HWND hwnd, HostContext& ctx, bool enabled) {
     }
 }
 
+void SyncTrayShadow(HostContext& ctx) {
+    if (!ctx.bridge.IsConnected() || ctx.configStore == nullptr) {
+        return;
+    }
+    const tintide::AppConfig cfg = ctx.configStore->CurrentConfig();
+    const bool enableShadow = (cfg.trayReadabilityMode == "shadow");
+    const bool isLight = ctx.themeSensor.IsLightTheme();
+    ctx.bridge.SetTrayShadow(enableShadow, isLight);
+}
+
 void SyncColorSamplerRequest(HostContext& ctx, bool forceImmediateWindow = false, bool forceImmediateWallpaper = false) {
     tintide::sensors::ColorSamplerRequest req{};
     const tintide::AppConfig cfg = (ctx.configStore != nullptr)
@@ -578,6 +588,7 @@ void AttemptRenderDeviceRecovery(HWND hwnd, HostContext& ctx) {
         ctx.windowSensor.UpdateTaskbarMetrics(metrics);
         ctx.colorSampler.NotifyDisplayTopologyChanged();
         SyncColorSamplerRequest(ctx, true, true);
+        SyncTrayShadow(ctx);
         PublishCurrentSnapshot(ctx);
         ctx.framePacer.Wake();
         tintide::LogInfo("Main", "GPU device & cross-process surface automatic recovery SUCCEEDED.");
@@ -675,6 +686,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         const bool isLight = ctx->themeSensor.IsLightTheme();
         ctx->trayIcon.SetLightTheme(isLight);
         ctx->settingsWindow.SetLightTheme(isLight);
+        SyncTrayShadow(*ctx);
         PublishCurrentSnapshot(*ctx);
         return 0;
     }
@@ -700,6 +712,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 );
             }
             ctx->settingsWindow.SyncExternalConfig(latestCfg);
+            SyncTrayShadow(*ctx);
             SyncAutoUpdateTimer(hwnd, *ctx, latestCfg.autoCheckUpdate);
         }
         return 0;
@@ -927,6 +940,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 ctx->windowSensor.UpdateTaskbarMetrics(metrics);
                 ctx->colorSampler.NotifyDisplayTopologyChanged();
                 SyncColorSamplerRequest(*ctx, true, true);
+                SyncTrayShadow(*ctx);
                 PublishCurrentSnapshot(*ctx);
                 ctx->framePacer.Wake();
                 tintide::LogInfo("Main", "Automatic non-blocking re-mount SUCCEEDED.");
@@ -1527,6 +1541,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
                 "); continuing startup and scheduling non-blocking remount retries."
         );
         needsInitialRemount = true;
+    } else {
+        SyncTrayShadow(ctx);
     }
 
     // Start live MTA color sampler (WIC static wallpaper + borderless WGC dynamic wallpaper & active window)

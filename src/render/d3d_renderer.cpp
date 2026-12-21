@@ -859,7 +859,7 @@ bool D3DRenderer::RenderRiver(const RenderFrame& frame, const AppConfig& config)
     cb.mouseX = frame.mouseX;
     cb.mouseE = frame.mouseEnergy;
     cb.lightTheme = frame.systemUsesLightTheme ? 1.0f : 0.0f;
-    cb.enableTrayClamp = config.enableTrayClamp ? 1.0f : 0.0f;
+    cb.enableTrayClamp = (config.trayReadabilityMode == "fluid") ? 1.0f : 0.0f;
 
     cb.taskbarWidthLogical = logicalWidth_;
     cb.taskbarHeightLogical = logicalHeight_;

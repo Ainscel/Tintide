@@ -420,7 +420,7 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
     bool seenStreamSharpness = false;
     bool seenEnableShoreline = false;
     bool seenEnableBowWave = false;
-    bool seenEnableTrayClamp = false;
+    bool seenTrayReadabilityMode = false;
     bool seenColorMode = false;
     bool seenWallpaperSampleAboveTaskbar = false;
     bool seenWindowSampleMode = false;
@@ -504,14 +504,31 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
                     return result;
                 }
                 result.config.enableBowWave = val;
+            } else if (key == "trayReadabilityMode") {
+                seenTrayReadabilityMode = true;
+                std::string val;
+                if (!reader.ParseString(val)) {
+                    result.error = reader.Error();
+                    return result;
+                }
+                if (val == "off" || val == "shadow" || val == "fluid") {
+                    result.config.trayReadabilityMode = val;
+                } else {
+                    result.warnings.push_back(
+                        "Unknown trayReadabilityMode '" + val + "', falling back to '" +
+                        result.config.trayReadabilityMode + "'."
+                    );
+                }
             } else if (key == "enableTrayClamp") {
-                seenEnableTrayClamp = true;
+                // Legacy v0.1/v0.2 boolean field migration (auto-upgraded to trayReadabilityMode on save)
                 bool val = true;
                 if (!reader.ParseBool(val)) {
                     result.error = reader.Error();
                     return result;
                 }
-                result.config.enableTrayClamp = val;
+                if (!seenTrayReadabilityMode) {
+                    result.config.trayReadabilityMode = val ? "shadow" : "off";
+                }
             } else if (key == "colorMode") {
                 seenColorMode = true;
                 std::string val;
@@ -656,7 +673,7 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
         seenStreamSharpness &&
         seenEnableShoreline &&
         seenEnableBowWave &&
-        seenEnableTrayClamp &&
+        seenTrayReadabilityMode &&
         seenColorMode &&
         seenWallpaperSampleAboveTaskbar &&
         seenWindowSampleMode &&
@@ -684,7 +701,7 @@ std::string SerializeConfigJson(const AppConfig& config) {
     oss << "  \"streamSharpness\": " << config.streamSharpness << ",\n";
     oss << "  \"enableShoreline\": " << (config.enableShoreline ? "true" : "false") << ",\n";
     oss << "  \"enableBowWave\": " << (config.enableBowWave ? "true" : "false") << ",\n";
-    oss << "  \"enableTrayClamp\": " << (config.enableTrayClamp ? "true" : "false") << ",\n";
+    oss << "  \"trayReadabilityMode\": " << EscapeJsonString(config.trayReadabilityMode) << ",\n";
     oss << "  \"colorMode\": " << EscapeJsonString(config.colorMode) << ",\n";
     oss << "  \"wallpaperSampleAboveTaskbar\": " << (config.wallpaperSampleAboveTaskbar ? "true" : "false") << ",\n";
     oss << "  \"windowSampleMode\": " << EscapeJsonString(config.windowSampleMode) << ",\n";

@@ -718,6 +718,19 @@ bool TapBridge::SetVisible(bool visible) {
     return TransactTap(pipeHandle_.Get(), msg, reply) && reply.status == tap::TapStatus::Ok;
 }
 
+bool TapBridge::SetTrayShadow(bool enabled, bool lightTheme) {
+    if (!pipeHandle_) {
+        return false;
+    }
+    tap::TapMessage msg{};
+    msg.magic = tap::kTapMessageMagic;
+    msg.command = tap::TapCommand::SetTrayShadow;
+    msg.visible = enabled ? 1u : 0u;
+    msg.reserved = lightTheme ? 1u : 0u;
+    tap::TapReply reply{};
+    return TransactTap(pipeHandle_.Get(), msg, reply) && reply.status == tap::TapStatus::Ok;
+}
+
 void TapBridge::Detach(bool shutdownTapServer) {
     if (!pipeHandle_) {
         return;

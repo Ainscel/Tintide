@@ -44,6 +44,7 @@ public:
     );
     bool SyncSizeAndHealth(float logicalWidth, float logicalHeight);
     bool SetVisible(bool visible);
+    bool SetTrayShadow(bool enabled, bool lightTheme);
     void Detach(bool shutdownTapServer = false);
     static void ShutdownDormantTapIfRunning();
 
