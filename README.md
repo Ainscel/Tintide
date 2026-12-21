@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/tintide_banner_wide.jpg" alt="Tintide" width="100%" />
+  <img src="assets/tintide_banner.jpg" alt="Tintide" width="100%" />
 </p>
 
 # Tintide
