@@ -1,5 +1,6 @@
 #include "app/tap_bridge.hpp"
 
+#include "core/app_paths.hpp"
 #include "core/logger.hpp"
 #include "core/tap_contract.hpp"
 
@@ -183,29 +184,13 @@ void LogExplorerXamlModules(DWORD explorerPid) {
     LogInfo("TapBridge", oss.str());
 }
 
-std::filesystem::path ResolveTapRuntimeDirectory(const std::filesystem::path& exeDir) {
-    wchar_t localAppData[MAX_PATH]{};
-    const DWORD localLen = ::GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
-    if (localLen > 0 && localLen < MAX_PATH) {
-        return std::filesystem::path(localAppData) / L"Tintide" / L"tap_runtime";
-    }
-
-    wchar_t tempDir[MAX_PATH]{};
-    const DWORD tempLen = ::GetTempPathW(MAX_PATH, tempDir);
-    if (tempLen > 0 && tempLen < MAX_PATH) {
-        return std::filesystem::path(tempDir) / L"Tintide" / L"tap_runtime";
-    }
-
-    return exeDir / L"tap_runtime";
-}
-
 std::filesystem::path StageTapDllForSession(
     const std::filesystem::path& exeDir,
     const std::filesystem::path& sourceDll,
     bool& outAclOk
 ) {
     outAclOk = false;
-    const std::filesystem::path runtimeDir = ResolveTapRuntimeDirectory(exeDir);
+    const std::filesystem::path runtimeDir = GetTapRuntimeDirectory();
     std::error_code ec;
     std::filesystem::create_directories(runtimeDir, ec);
     if (ec) {
@@ -733,18 +718,43 @@ bool TapBridge::SetVisible(bool visible) {
     return TransactTap(pipeHandle_.Get(), msg, reply) && reply.status == tap::TapStatus::Ok;
 }
 
-void TapBridge::Detach() {
+void TapBridge::Detach(bool shutdownTapServer) {
     if (!pipeHandle_) {
         return;
     }
     tap::TapMessage msg{};
     msg.magic = tap::kTapMessageMagic;
-    msg.command = tap::TapCommand::Detach;
+    msg.command = shutdownTapServer ? tap::TapCommand::ShutdownTap : tap::TapCommand::Detach;
     tap::TapReply reply{};
     TransactTap(pipeHandle_.Get(), msg, reply);
     pipeHandle_.Reset();
     connectedExplorerPid_ = 0;
-    LogInfo("TapBridge", "Sent Detach command (TAP returned to dormant sleep) and closed host pipe handle.");
+    if (shutdownTapServer) {
+        LogInfo("TapBridge", "Sent ShutdownTap command (TAP restored taskbar and stopped pipe server).");
+    } else {
+        LogInfo("TapBridge", "Sent Detach command (TAP returned to dormant sleep) and closed host pipe handle.");
+    }
+}
+
+void TapBridge::ShutdownDormantTapIfRunning() {
+    TaskbarMetrics metrics{};
+    if (!QueryPrimaryTaskbar(metrics) || metrics.explorerPid == 0) {
+        return;
+    }
+    const std::wstring pipeName = std::wstring(tap::kTapServerPipePrefix) + std::to_wstring(metrics.explorerPid);
+    UniqueHandle pipe = TryOpenTapPipe(pipeName, 2, 40);
+    if (!pipe) {
+        return;
+    }
+    tap::TapMessage msg{};
+    msg.magic = tap::kTapMessageMagic;
+    msg.command = tap::TapCommand::ShutdownTap;
+    tap::TapReply reply{};
+    if (TransactTap(pipe.Get(), msg, reply)) {
+        LogInfo("TapBridge", "Sent ShutdownTap to dormant TAP server in explorer.exe.");
+    } else {
+        LogWarn("TapBridge", "Failed to transact ShutdownTap with dormant TAP server.");
+    }
 }
 
 } // namespace tintide

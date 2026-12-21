@@ -5,6 +5,7 @@ temp/
 
 # Build outputs & runtime artifacts
 build/
+dist/
 out/
 logs/
 resource/

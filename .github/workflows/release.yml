@@ -56,7 +56,7 @@ jobs:
             }
           }
 
-      - name: Package portable ZIP and SHA256SUMS
+      - name: Build Inno Setup installer and SHA256SUMS
         id: package
         shell: pwsh
         run: |
@@ -65,33 +65,69 @@ jobs:
             throw "Failed to extract PROJECT_VERSION from CMakeLists.txt"
           }
           $version = $Matches[1]
-          $stageDir = "dist/Tintide-v$version-win64"
-          $zipName = "Tintide-v$version-win64.zip"
-          $zipPath = "dist/$zipName"
+
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+          if (-not $iscc) {
+            foreach ($candidate in @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe",
+              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+            )) {
+              if (Test-Path $candidate) {
+                $iscc = $candidate
+                break
+              }
+            }
+          }
+          if (-not $iscc) {
+            Write-Host "ISCC.exe not found; installing Inno Setup via Chocolatey..."
+            choco install innosetup -y --no-progress
+            foreach ($candidate in @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe",
+              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+            )) {
+              if (Test-Path $candidate) {
+                $iscc = $candidate
+                break
+              }
+            }
+          }
+          if (-not $iscc) {
+            throw "Failed to locate Inno Setup compiler (ISCC.exe)."
+          }
+
+          $distDir = Join-Path $PWD "dist"
+          $sourceDir = Join-Path $PWD "build\release-ci\bin"
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+
+          $setupName = "Tintide-Setup-v$version-win64.exe"
+          $setupPath = "dist/$setupName"
           $sumsPath = "dist/SHA256SUMS.txt"
 
-          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-          Copy-Item "build/release-ci/bin/Tintide.exe" "$stageDir/"
-          Copy-Item "build/release-ci/bin/Tintide.TaskbarTap.dll" "$stageDir/"
+          & $iscc "/DMyAppVersion=$version" "/DMySourceDir=$sourceDir" "/O$distDir" "installer\tintide.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC.exe failed with exit code $LASTEXITCODE"
+          }
+          if (-not (Test-Path $setupPath)) {
+            throw "Expected installer not produced: $setupPath"
+          }
 
-          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
-          Compress-Archive -Path "$stageDir/*" -DestinationPath $zipPath -CompressionLevel Optimal
-
-          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $zipName" | Set-Content -Path $sumsPath -Encoding ascii -NoNewline
+          $hash = (Get-FileHash -Path $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $setupName" | Set-Content -Path $sumsPath -Encoding ascii -NoNewline
           Add-Content -Path $sumsPath -Value "`n" -Encoding ascii -NoNewline
 
-          Write-Host "Packaged $zipPath (SHA256: $hash)"
+          Write-Host "Packaged $setupPath (SHA256: $hash)"
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "zip_path=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "installer_path=$setupPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "sums_path=$sumsPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Tintide-v${{ steps.package.outputs.version }}-win64
+          name: Tintide-Setup-v${{ steps.package.outputs.version }}-win64
           path: |
-            ${{ steps.package.outputs.zip_path }}
+            ${{ steps.package.outputs.installer_path }}
             ${{ steps.package.outputs.sums_path }}
 
       - name: Publish GitHub Release (on tag push)
@@ -100,5 +136,5 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            ${{ steps.package.outputs.zip_path }}
+            ${{ steps.package.outputs.installer_path }}
             ${{ steps.package.outputs.sums_path }}

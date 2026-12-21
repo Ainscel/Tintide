@@ -1,5 +1,6 @@
 #include "core/logger.hpp"
 
+#include "core/app_paths.hpp"
 #include "core/raii.hpp"
 
 #include <Windows.h>
@@ -56,12 +57,7 @@ std::string CurrentTimestamp() {
 }
 
 std::filesystem::path GetFallbackAppDataLogDir() {
-    wchar_t buf[MAX_PATH]{};
-    const DWORD len = ::GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
-    if (len > 0 && len < MAX_PATH) {
-        return std::filesystem::path(buf) / L"Tintide" / L"logs";
-    }
-    return std::filesystem::temp_directory_path() / L"Tintide" / L"logs";
+    return GetDefaultLogDirectory();
 }
 
 constexpr std::uintmax_t kMaxLogFileBytes = 2u * 1024u * 1024u;

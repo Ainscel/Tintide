@@ -13,8 +13,8 @@
 
 namespace tintide {
 
-// Manages portable <exeDir>/config.json: auto-creates defaults if missing,
-// watches changes (~80ms debounce), supports live in-memory updates and debounced
+// Manages user config (%LOCALAPPDATA%\Tintide\config.json by default): auto-creates defaults
+// if missing, watches changes (~80ms debounce), supports live in-memory updates and debounced
 // disk writes with self-write suppression, and retains the last valid AppConfig on errors.
 class ConfigStore {
 public:

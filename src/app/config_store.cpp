@@ -50,7 +50,7 @@ bool ConfigStore::Initialize(const std::filesystem::path& configPath) {
             out.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
             out.flush();
             if (out.good()) {
-                LogInfo("ConfigStore", "Created default portable config at '" + displayPath + "'.");
+                LogInfo("ConfigStore", "Created default config at '" + displayPath + "'.");
             } else {
                 LogWarn("ConfigStore", "Write stream error while creating default config '" + displayPath + "'.");
             }

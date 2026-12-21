@@ -127,9 +127,13 @@ tintide_apply_warnings(tintide_palette_extractor)
 # 3. Host structured logger & Win32 RAII helpers
 # ---------------------------------------------------------------------------
 add_library(tintide_logger STATIC
+  src/core/app_paths.cpp
   src/core/logger.cpp
 )
-target_link_libraries(tintide_logger PUBLIC tintide_core_types)
+target_link_libraries(tintide_logger
+  PUBLIC tintide_core_types
+  PRIVATE ole32.lib shell32.lib
+)
 target_compile_definitions(tintide_logger PRIVATE
   WIN32_LEAN_AND_MEAN
   NOMINMAX
@@ -213,6 +217,7 @@ target_link_libraries(Tintide PRIVATE
   ole32.lib
   oleaut32.lib
   shell32.lib
+  taskschd.lib
   user32.lib
   windowscodecs.lib
   windowsapp.lib

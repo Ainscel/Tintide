@@ -44,7 +44,8 @@ public:
     );
     bool SyncSizeAndHealth(float logicalWidth, float logicalHeight);
     bool SetVisible(bool visible);
-    void Detach();
+    void Detach(bool shutdownTapServer = false);
+    static void ShutdownDormantTapIfRunning();
 
     [[nodiscard]] bool IsConnected() const noexcept { return static_cast<bool>(pipeHandle_); }
     [[nodiscard]] long LastMountHResult() const noexcept { return lastMountHResult_; }

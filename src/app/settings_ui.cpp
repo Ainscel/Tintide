@@ -512,8 +512,8 @@ void SettingsWindow::BuildRowDescriptors() {
     addFloat(NavTab::Advanced, L"", SettingId::SlopeFlowFollow, L"坡面水流线弯折贴合度", L"丝流随局部水位坡面等比压缩弯折的紧贴程度", 0.20f, 1.00f, 0.02f);
 
     // 4. 系统 (4 rows)
-    addToggle(NavTab::System, L"常规", SettingId::AutoStart, L"开机自动启动", L"登录 Windows 时自动静默驻留系统托盘");
-    addAction(NavTab::System, L"配置与日志", SettingId::OpenConfig, L"配置文件", L"编辑便携目录中的 config.json，保存后实时热生效", L"打开文件");
+    addToggle(NavTab::System, L"常规", SettingId::AutoStart, L"开机自动启动", L"通过任务计划程序在登录 Windows 时无延迟启动");
+    addAction(NavTab::System, L"配置与日志", SettingId::OpenConfig, L"配置文件", L"编辑用户配置目录中的 config.json，保存后实时热生效", L"打开文件");
     addAction(NavTab::System, L"", SettingId::OpenLogs, L"运行日志", L"查看主程序与任务栏挂载模块的诊断日志目录", L"打开目录");
     addAction(NavTab::System, L"重置", SettingId::ResetAll, L"恢复默认设置", L"将所有外观、交互与高级参数还原为初始默认值", L"全部恢复默认");
 

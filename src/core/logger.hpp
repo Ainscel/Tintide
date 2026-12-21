@@ -18,8 +18,8 @@ class Logger {
 public:
     static Logger& Instance();
 
-    // Initializes log file path (preferring workspace/exe-adjacent logs/tintide.log,
-    // falling back to %LOCALAPPDATA%\Tintide\logs\tintide.log).
+    // Initializes log file path (defaulting to %LOCALAPPDATA%\Tintide\logs\tintide.log
+    // unless preferredLogDir overrides it, e.g., during local Debug builds).
     bool Initialize(const std::filesystem::path& preferredLogDir = {});
     void Shutdown();
 

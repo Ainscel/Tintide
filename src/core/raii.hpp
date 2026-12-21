@@ -9,7 +9,9 @@
 
 #include <Windows.h>
 #include <objbase.h>
+#include <oleauto.h>
 
+#include <string_view>
 #include <utility>
 
 namespace tintide {
@@ -248,6 +250,78 @@ public:
 
 private:
     BSTR value_ = nullptr;
+};
+
+class UniqueCoTaskMem {
+public:
+    UniqueCoTaskMem() noexcept = default;
+    explicit UniqueCoTaskMem(void* mem) noexcept : mem_(mem) {}
+    ~UniqueCoTaskMem() noexcept { Reset(); }
+
+    UniqueCoTaskMem(const UniqueCoTaskMem&) = delete;
+    UniqueCoTaskMem& operator=(const UniqueCoTaskMem&) = delete;
+
+    UniqueCoTaskMem(UniqueCoTaskMem&& other) noexcept
+        : mem_(std::exchange(other.mem_, nullptr)) {}
+
+    UniqueCoTaskMem& operator=(UniqueCoTaskMem&& other) noexcept {
+        if (this != &other) {
+            Reset();
+            mem_ = std::exchange(other.mem_, nullptr);
+        }
+        return *this;
+    }
+
+    void Reset(void* newMem = nullptr) noexcept {
+        if (mem_ != nullptr) {
+            ::CoTaskMemFree(mem_);
+        }
+        mem_ = newMem;
+    }
+
+    [[nodiscard]] void* Get() const noexcept { return mem_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return mem_ != nullptr; }
+
+private:
+    void* mem_ = nullptr;
+};
+
+class UniqueVariant {
+public:
+    UniqueVariant() noexcept {
+        ::VariantInit(&value_);
+    }
+
+    ~UniqueVariant() noexcept {
+        Reset();
+    }
+
+    UniqueVariant(const UniqueVariant&) = delete;
+    UniqueVariant& operator=(const UniqueVariant&) = delete;
+
+    void Reset() noexcept {
+        ::VariantClear(&value_);
+    }
+
+    bool SetBstr(std::wstring_view text) noexcept {
+        Reset();
+        BSTR bstr = ::SysAllocStringLen(text.data(), static_cast<UINT>(text.size()));
+        if (bstr == nullptr) {
+            return false;
+        }
+        value_.vt = VT_BSTR;
+        value_.bstrVal = bstr;
+        return true;
+    }
+
+    [[nodiscard]] const VARIANT& Get() const noexcept { return value_; }
+    [[nodiscard]] VARIANT* Put() noexcept {
+        Reset();
+        return &value_;
+    }
+
+private:
+    VARIANT value_{};
 };
 
 class UniqueIcon {

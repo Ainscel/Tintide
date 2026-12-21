@@ -4,6 +4,7 @@
 #include "app/startup_manager.hpp"
 #include "app/tap_bridge.hpp"
 #include "app/tray.hpp"
+#include "core/app_paths.hpp"
 #include "core/display_recovery.hpp"
 #include "core/logger.hpp"
 #include "core/raii.hpp"
@@ -50,6 +51,7 @@ constexpr UINT kMsgLiveColorsUpdated = WM_APP + 3;
 constexpr UINT kMsgConfigChanged = WM_APP + 4;
 constexpr UINT kMsgRenderRecoveryNeeded = WM_APP + 5;
 constexpr UINT kMsgShowSettings = WM_APP + 6;
+constexpr UINT kMsgQuitRequest = WM_APP + 7;
 
 constexpr UINT_PTR kTimerRemount = 1;
 constexpr UINT_PTR kTimerSensorCoalesce = 2;
@@ -107,38 +109,7 @@ std::filesystem::path GetExecutablePath() {
     return std::filesystem::path(buf);
 }
 
-std::filesystem::path GetExecutableDirectory() {
-    return GetExecutablePath().parent_path();
-}
-
-std::filesystem::path GetLocalAppDataTintideDir() {
-    wchar_t buf[MAX_PATH]{};
-    const DWORD len = ::GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
-    if (len > 0 && len < MAX_PATH) {
-        return std::filesystem::path(buf) / L"Tintide";
-    }
-    return std::filesystem::temp_directory_path() / L"Tintide";
-}
-
-bool IsDirectoryWritable(const std::filesystem::path& dir) {
-    if (dir.empty()) {
-        return false;
-    }
-    const std::filesystem::path probe =
-        dir / (L".tintide_write_probe_" + std::to_wstring(::GetCurrentProcessId()) + L".tmp");
-    tintide::UniqueHandle h(::CreateFileW(
-        probe.c_str(),
-        GENERIC_WRITE,
-        0,
-        nullptr,
-        CREATE_ALWAYS,
-        FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
-        nullptr
-    ));
-    return static_cast<bool>(h);
-}
-
-std::filesystem::path ResolveLogDirectory(const std::filesystem::path& exeDir, bool exeDirWritable) {
+std::filesystem::path ResolveLogDirectory() {
 #ifdef TINTIDE_SOURCE_DIR
     std::error_code ec;
     const std::filesystem::path sourceRoot = tintide::Logger::Utf8ToWide(TINTIDE_SOURCE_DIR);
@@ -146,30 +117,37 @@ std::filesystem::path ResolveLogDirectory(const std::filesystem::path& exeDir, b
         return sourceRoot / L"logs";
     }
 #endif
-    if (exeDirWritable) {
-        return exeDir / L"logs";
-    }
-    return GetLocalAppDataTintideDir() / L"logs";
+    return tintide::GetDefaultLogDirectory();
 }
 
-std::filesystem::path ResolveConfigPath(const std::filesystem::path& exeDir, bool exeDirWritable) {
-    const std::filesystem::path portableCfg = exeDir / L"config.json";
-    if (exeDirWritable) {
-        return portableCfg;
+std::filesystem::path ResolveConfigPath(const std::filesystem::path& configOverride) {
+    if (!configOverride.empty()) {
+        std::error_code ec;
+        if (configOverride.has_parent_path()) {
+            std::filesystem::create_directories(configOverride.parent_path(), ec);
+        }
+        return configOverride;
     }
 
-    const std::filesystem::path fallbackDir = GetLocalAppDataTintideDir();
+    const std::filesystem::path configPath = tintide::GetDefaultConfigPath();
     std::error_code ec;
-    std::filesystem::create_directories(fallbackDir, ec);
-    const std::filesystem::path fallbackCfg = fallbackDir / L"config.json";
-    if (!std::filesystem::exists(fallbackCfg, ec) && std::filesystem::exists(portableCfg, ec)) {
-        std::filesystem::copy_file(portableCfg, fallbackCfg, std::filesystem::copy_options::none, ec);
-    }
-    return fallbackCfg;
+    std::filesystem::create_directories(configPath.parent_path(), ec);
+    return configPath;
 }
 
-std::filesystem::path ResolveExternalRiverShaderPath(const std::filesystem::path& exeDir) {
+std::filesystem::path ResolveExternalRiverShaderPath(const std::filesystem::path& shaderOverride) {
     std::error_code ec;
+    if (!shaderOverride.empty()) {
+        if (std::filesystem::exists(shaderOverride, ec) && !ec) {
+            return shaderOverride;
+        }
+        tintide::LogWarn(
+            "Main",
+            "Explicit --shader path does not exist: " + tintide::Logger::WideToUtf8(shaderOverride.wstring()) +
+                "; falling back to embedded DXBC."
+        );
+        return {};
+    }
 #ifdef TINTIDE_SOURCE_DIR
     const std::filesystem::path sourceShader =
         std::filesystem::path(tintide::Logger::Utf8ToWide(TINTIDE_SOURCE_DIR)) / L"shaders" / L"river.hlsl";
@@ -177,11 +155,11 @@ std::filesystem::path ResolveExternalRiverShaderPath(const std::filesystem::path
         return sourceShader;
     }
 #endif
-    const std::filesystem::path localOverride = exeDir / L"shaders" / L"river.hlsl";
-    if (std::filesystem::exists(localOverride, ec) && !ec) {
-        return localOverride;
-    }
     return {};
+}
+
+bool IsValidTaskbarMetrics(const tintide::TaskbarMetrics& m) noexcept {
+    return m.hwnd != nullptr && m.explorerPid != 0 && m.widthPx > 1 && m.heightPx > 1;
 }
 
 DWORD QueryWindowsBuildNumber() {
@@ -291,6 +269,7 @@ struct HostContext {
     bool qunsRecheckTimerArmed = false;
     bool renderRecoveryTimerArmed = false;
     int remountAttemptsRemaining = 0;
+    bool shutdownTapOnExit = false;
     std::atomic<bool> renderRecoveryPending{false};
 
     // Live palette bridge (written on ColorSampler MTA thread, read on UI thread)
@@ -675,6 +654,21 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return 0;
     }
 
+    if (msg == kMsgQuitRequest) {
+        const bool shutdownTap = (wParam != 0);
+        if (shutdownTap) {
+            ctx->shutdownTapOnExit = true;
+        }
+        tintide::LogInfo(
+            "Main",
+            std::string("Received kMsgQuitRequest (shutdownTap=") + (shutdownTap ? "true" : "false") +
+                "); closing Settings window and requesting clean exit."
+        );
+        ctx->settingsWindow.Close();
+        ::PostQuitMessage(0);
+        return 0;
+    }
+
     if (msg == WM_WTSSESSION_CHANGE) {
         tintide::SuppressionFlags next = ctx->suppression;
         switch (wParam) {
@@ -749,6 +743,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     if (msg == WM_ENDSESSION) {
         if (wParam != FALSE) {
             tintide::LogInfo("Main", "Received WM_ENDSESSION; requesting clean shutdown.");
+            ctx->settingsWindow.Close();
             ::PostQuitMessage(0);
         }
         return 0;
@@ -784,20 +779,21 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
             bool sizeOrDpiChanged = false;
             bool explorerChanged = false;
-            if (!ctx->taskbarTracker.Refresh(sizeOrDpiChanged, explorerChanged)) {
+            const bool refreshed = ctx->taskbarTracker.Refresh(sizeOrDpiChanged, explorerChanged);
+            const tintide::TaskbarMetrics& metrics = ctx->taskbarTracker.CurrentMetrics();
+            if (!refreshed || !IsValidTaskbarMetrics(metrics)) {
                 --ctx->remountAttemptsRemaining;
                 if (ctx->remountAttemptsRemaining > 0) {
                     ::SetTimer(hwnd, kTimerRemount, 150, nullptr);
                 } else {
-                    tintide::LogError("Main", "TaskbarCreated re-mount timed out: Shell_TrayWnd not found.");
+                    tintide::LogError(
+                        "Main",
+                        "Automatic non-blocking re-mount timed out: Shell_TrayWnd unavailable or invalid geometry."
+                    );
                 }
                 return 0;
             }
 
-            ctx->remountAttemptsRemaining = 0;
-            const tintide::TaskbarMetrics& metrics = ctx->taskbarTracker.CurrentMetrics();
-            ctx->trayIcon.UpdateDpi(metrics.dpi);
-            ctx->trayIcon.Rebuild();
             ctx->snapshotChannel.PublishSurfaceSpec(tintide::TaskbarTracker::ToSurfaceSpec(metrics));
 
             bool mounted = false;
@@ -824,12 +820,31 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             }
 
             if (mounted) {
-                tintide::LogInfo("Main", "TaskbarCreated automatic non-blocking re-mount SUCCEEDED.");
+                ctx->remountAttemptsRemaining = 0;
+                ctx->trayIcon.UpdateDpi(metrics.dpi);
+                ctx->trayIcon.Rebuild();
+                ctx->windowSensor.UpdateTaskbarMetrics(metrics);
+                ctx->colorSampler.NotifyDisplayTopologyChanged();
+                SyncColorSamplerRequest(*ctx, true, true);
+                PublishCurrentSnapshot(*ctx);
+                ctx->framePacer.Wake();
+                tintide::LogInfo("Main", "Automatic non-blocking re-mount SUCCEEDED.");
             } else {
-                tintide::LogError("Main", "TaskbarCreated automatic re-mount failed during surface recreate or TapBridge::Mount.");
+                --ctx->remountAttemptsRemaining;
+                if (ctx->remountAttemptsRemaining > 0) {
+                    tintide::LogWarn(
+                        "Main",
+                        "Automatic non-blocking re-mount attempt failed; retrying in 150 ms (" +
+                            std::to_string(ctx->remountAttemptsRemaining) + " attempts remaining)."
+                    );
+                    ::SetTimer(hwnd, kTimerRemount, 150, nullptr);
+                } else {
+                    tintide::LogError(
+                        "Main",
+                        "Automatic non-blocking re-mount exhausted all retries; surface recreate or TapBridge::Mount failed."
+                    );
+                }
             }
-            ctx->windowSensor.UpdateTaskbarMetrics(metrics);
-            ctx->framePacer.Wake();
             return 0;
         }
     }
@@ -840,33 +855,158 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 enum class LaunchMode {
     Normal = 0,
     ProbeTap = 1,
-    ProbeWallpaper = 2
+    ProbeWallpaper = 2,
+    Quit = 3,
+    EnableStartup = 4,
+    DisableStartup = 5,
+    CleanupAllStartups = 6
 };
 
-LaunchMode ParseLaunchMode() {
+struct LaunchOptions {
+    LaunchMode mode = LaunchMode::Normal;
+    bool autostart = false;
+    bool shutdownTap = false;
+    std::filesystem::path configOverride;
+    std::filesystem::path shaderOverride;
+};
+
+LaunchOptions ParseLaunchOptions() {
+    LaunchOptions opts{};
     int argc = 0;
     LPWSTR* argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
     tintide::UniqueLocalMem argvGuard(argv);
     if (argv == nullptr) {
-        return LaunchMode::Normal;
+        return opts;
     }
     for (int i = 1; i < argc; ++i) {
         const std::wstring_view arg(argv[i]);
         if (arg == L"--probe-wallpaper") {
-            return LaunchMode::ProbeWallpaper;
-        }
-        if (arg == L"--probe") {
-            return LaunchMode::ProbeTap;
+            opts.mode = LaunchMode::ProbeWallpaper;
+        } else if (arg == L"--probe") {
+            opts.mode = LaunchMode::ProbeTap;
+        } else if (arg == L"--quit") {
+            opts.mode = LaunchMode::Quit;
+        } else if (arg == L"--shutdown-tap") {
+            opts.shutdownTap = true;
+        } else if (arg == L"--enable-startup") {
+            opts.mode = LaunchMode::EnableStartup;
+        } else if (arg == L"--disable-startup") {
+            opts.mode = LaunchMode::DisableStartup;
+        } else if (arg == L"--cleanup-all-startups") {
+            opts.mode = LaunchMode::CleanupAllStartups;
+        } else if (arg == L"--autostart") {
+            opts.autostart = true;
+        } else if (arg == L"--config" && i + 1 < argc) {
+            opts.configOverride = argv[++i];
+        } else if (arg == L"--shader" && i + 1 < argc) {
+            opts.shaderOverride = argv[++i];
         }
     }
-    return LaunchMode::Normal;
+    return opts;
+}
+
+int RunQuitCommand(bool shutdownTap) {
+    HWND targetHwnd = ::FindWindowW(kHostWindowClass, nullptr);
+    if (targetHwnd == nullptr) {
+        tintide::LogInfo("Main", "--quit: no running Tintide instance found in current session.");
+        if (shutdownTap) {
+            tintide::TapBridge::ShutdownDormantTapIfRunning();
+        }
+        return 0;
+    }
+
+    DWORD targetPid = 0;
+    ::GetWindowThreadProcessId(targetHwnd, &targetPid);
+    tintide::UniqueHandle procHandle;
+    if (targetPid != 0) {
+        procHandle.Reset(::OpenProcess(SYNCHRONIZE, FALSE, targetPid));
+        if (!procHandle) {
+            tintide::LogWarn(
+                "Main",
+                "--quit: OpenProcess(SYNCHRONIZE, pid=" + std::to_string(targetPid) + ") failed: " +
+                    tintide::Logger::FormatWin32Error(::GetLastError())
+            );
+        }
+    }
+
+    tintide::LogInfo(
+        "Main",
+        "--quit: sending kMsgQuitRequest to PID " + std::to_string(targetPid) +
+            " (shutdownTap=" + (shutdownTap ? "true" : "false") + ")."
+    );
+    if (!::PostMessageW(targetHwnd, kMsgQuitRequest, shutdownTap ? 1u : 0u, 0)) {
+        const DWORD err = ::GetLastError();
+        if (err == ERROR_INVALID_WINDOW_HANDLE) {
+            tintide::LogInfo("Main", "--quit: target host window already closed.");
+            return 0;
+        }
+        tintide::LogError("Main", "--quit: PostMessageW(kMsgQuitRequest) failed: " + tintide::Logger::FormatWin32Error(err));
+        return 1;
+    }
+
+    if (procHandle) {
+        const DWORD waitRc = ::WaitForSingleObject(procHandle.Get(), 5000);
+        if (waitRc == WAIT_OBJECT_0) {
+            tintide::LogInfo("Main", "--quit: target Tintide process exited cleanly.");
+            return 0;
+        }
+        tintide::LogError(
+            "Main",
+            "--quit: timed out waiting for target Tintide process (PID " + std::to_string(targetPid) +
+                ", waitRc=" + std::to_string(waitRc) + ")."
+        );
+        return 1;
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (!::IsWindow(targetHwnd)) {
+            tintide::LogInfo("Main", "--quit: target host window closed.");
+            return 0;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    tintide::LogError("Main", "--quit: timed out waiting for target host window to close.");
+    return 1;
+}
+
+bool WaitForValidPrimaryTaskbar(tintide::TaskbarTracker& tracker, std::chrono::milliseconds maxWait) {
+    tintide::TaskbarMetrics probed{};
+    if (tintide::TaskbarTracker::QueryPrimaryTaskbar(probed) && IsValidTaskbarMetrics(probed)) {
+        return tracker.Initialize() && IsValidTaskbarMetrics(tracker.CurrentMetrics());
+    }
+
+    tintide::LogInfo(
+        "Main",
+        "Primary taskbar (Shell_TrayWnd) not ready yet; waiting up to " +
+            std::to_string(maxWait.count()) + " ms..."
+    );
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + maxWait;
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (tintide::TaskbarTracker::QueryPrimaryTaskbar(probed) && IsValidTaskbarMetrics(probed)) {
+            if (tracker.Initialize() && IsValidTaskbarMetrics(tracker.CurrentMetrics())) {
+                const auto waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start
+                ).count();
+                tintide::LogInfo(
+                    "Main",
+                    "Primary taskbar became ready after " + std::to_string(waitedMs) + " ms."
+                );
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lpCmdLine*/, int /*nCmdShow*/) {
-    const LaunchMode launchMode = ParseLaunchMode();
-    const bool isProbeMode = (launchMode != LaunchMode::Normal);
+    const LaunchOptions launchOpts = ParseLaunchOptions();
+    const bool isProbeMode =
+        (launchOpts.mode == LaunchMode::ProbeTap || launchOpts.mode == LaunchMode::ProbeWallpaper);
 
     if (isProbeMode && ::AttachConsole(ATTACH_PARENT_PROCESS)) {
         FILE* dummyOut = nullptr;
@@ -875,26 +1015,40 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
 
     const std::filesystem::path exePath = GetExecutablePath();
     const std::filesystem::path exeDir = exePath.parent_path();
-    const bool exeDirWritable = IsDirectoryWritable(exeDir);
-    const std::filesystem::path preferredLogDir = ResolveLogDirectory(exeDir, exeDirWritable);
+    const std::filesystem::path preferredLogDir = ResolveLogDirectory();
     tintide::Logger::Instance().Initialize(preferredLogDir);
     const std::filesystem::path actualLogDir = tintide::Logger::Instance().LogFilePath().parent_path();
 
     const std::string versionTag =
         std::string("Tintide v") + tintide::kAppVersionUtf8 + " (" + tintide::kBuildConfigName + ")";
     tintide::LogInfo("Main", "================================================================");
-    if (launchMode == LaunchMode::ProbeTap) {
-        tintide::LogInfo("Main", versionTag + " started in --probe mode.");
-    } else if (launchMode == LaunchMode::ProbeWallpaper) {
-        tintide::LogInfo("Main", versionTag + " started in --probe-wallpaper mode.");
-    } else {
-        tintide::LogInfo("Main", versionTag + " started.");
+    switch (launchOpts.mode) {
+        case LaunchMode::ProbeTap:
+            tintide::LogInfo("Main", versionTag + " started in --probe mode.");
+            break;
+        case LaunchMode::ProbeWallpaper:
+            tintide::LogInfo("Main", versionTag + " started in --probe-wallpaper mode.");
+            break;
+        case LaunchMode::Quit:
+            tintide::LogInfo("Main", versionTag + " started in --quit mode.");
+            break;
+        case LaunchMode::EnableStartup:
+            tintide::LogInfo("Main", versionTag + " started in --enable-startup mode.");
+            break;
+        case LaunchMode::DisableStartup:
+            tintide::LogInfo("Main", versionTag + " started in --disable-startup mode.");
+            break;
+        case LaunchMode::CleanupAllStartups:
+            tintide::LogInfo("Main", versionTag + " started in --cleanup-all-startups mode.");
+            break;
+        case LaunchMode::Normal:
+            tintide::LogInfo(
+                "Main",
+                versionTag + (launchOpts.autostart ? " started (--autostart)." : " started.")
+            );
+            break;
     }
-    tintide::LogInfo(
-        "Main",
-        "Executable dir: " + tintide::Logger::WideToUtf8(exeDir.wstring()) +
-            (exeDirWritable ? " (writable)" : " (read-only; using %LOCALAPPDATA%\\Tintide fallback)")
-    );
+    tintide::LogInfo("Main", "Executable dir: " + tintide::Logger::WideToUtf8(exeDir.wstring()));
     tintide::LogInfo("Main", "Host log file : " + tintide::Logger::WideToUtf8(tintide::Logger::Instance().LogFilePath().wstring()));
 
     tintide::CoInitGuard coInit(COINIT_APARTMENTTHREADED);
@@ -902,13 +1056,39 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         tintide::LogWarn("Main", "CoInitializeEx returned: " + tintide::Logger::FormatHResult(coInit.Result()));
     }
 
-    if (launchMode == LaunchMode::ProbeWallpaper) {
+    // CLI maintenance & diagnostic modes bypass single-instance mutex so installers/uninstallers
+    // never trigger "bring existing Settings window to front".
+    if (launchOpts.mode == LaunchMode::Quit) {
+        const int rc = RunQuitCommand(launchOpts.shutdownTap);
+        tintide::Logger::Instance().Shutdown();
+        return rc;
+    }
+
+    if (launchOpts.mode == LaunchMode::EnableStartup) {
+        const bool ok = tintide::StartupManager::SetEnabled(true, exePath);
+        tintide::Logger::Instance().Shutdown();
+        return ok ? 0 : 1;
+    }
+
+    if (launchOpts.mode == LaunchMode::DisableStartup) {
+        const bool ok = tintide::StartupManager::SetEnabled(false, exePath);
+        tintide::Logger::Instance().Shutdown();
+        return ok ? 0 : 1;
+    }
+
+    if (launchOpts.mode == LaunchMode::CleanupAllStartups) {
+        const bool ok = tintide::StartupManager::CleanupAllStartups();
+        tintide::Logger::Instance().Shutdown();
+        return ok ? 0 : 1;
+    }
+
+    if (launchOpts.mode == LaunchMode::ProbeWallpaper) {
         const auto summary = tintide::sensors::RunWallpaperAndWgcProbe();
         tintide::Logger::Instance().Shutdown();
         return summary.wgcSupported ? 0 : 1;
     }
 
-    if (launchMode == LaunchMode::ProbeTap) {
+    if (launchOpts.mode == LaunchMode::ProbeTap) {
         const tintide::ProbeResult res = tintide::TapBridge::RunReadOnlyProbe(exeDir);
         std::cout << "[Tintide - XAML Visual Tree Read-Only Probe]\n";
         std::cout << "  Host Log : " << tintide::Logger::WideToUtf8(tintide::Logger::Instance().LogFilePath().wstring()) << "\n";
@@ -924,16 +1104,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     // Single-instance guard: if already running, bring the existing instance's Settings window to front.
     tintide::UniqueHandle singleInstance(::CreateMutexW(nullptr, TRUE, kSingleInstanceMutex));
     if (!singleInstance || ::GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (HWND existingHwnd = ::FindWindowW(kHostWindowClass, nullptr); existingHwnd != nullptr) {
-            DWORD existingPid = 0;
-            ::GetWindowThreadProcessId(existingHwnd, &existingPid);
-            if (existingPid != 0) {
-                ::AllowSetForegroundWindow(existingPid);
+        if (!launchOpts.autostart) {
+            if (HWND existingHwnd = ::FindWindowW(kHostWindowClass, nullptr); existingHwnd != nullptr) {
+                DWORD existingPid = 0;
+                ::GetWindowThreadProcessId(existingHwnd, &existingPid);
+                if (existingPid != 0) {
+                    ::AllowSetForegroundWindow(existingPid);
+                }
+                ::PostMessageW(existingHwnd, kMsgShowSettings, 0, 0);
+                tintide::LogInfo("Main", "Another Tintide instance is already running; signaled it to open Settings.");
+            } else {
+                tintide::LogWarn("Main", "Another Tintide instance is already running (host window not found); exiting.");
             }
-            ::PostMessageW(existingHwnd, kMsgShowSettings, 0, 0);
-            tintide::LogInfo("Main", "Another Tintide instance is already running; signaled it to open Settings.");
         } else {
-            tintide::LogWarn("Main", "Another Tintide instance is already running (host window not found); exiting.");
+            tintide::LogInfo("Main", "Another Tintide instance is already running during --autostart; exiting quietly.");
         }
         tintide::Logger::Instance().Shutdown();
         return 0;
@@ -943,10 +1127,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     const DWORD osBuild = QueryWindowsBuildNumber();
     if (osBuild > 0 && osBuild < 22000) {
         tintide::LogError("Main", "Unsupported Windows version: Build " + std::to_string(osBuild) + " (Windows 11 Build >= 22000 required).");
-        ShowFatalStartupError(
-            L"Tintide 仅支持 Windows 11（内部版本 22000 及以上）。\n当前系统内部版本：" + std::to_wstring(osBuild) + L"。",
-            actualLogDir
-        );
+        if (!launchOpts.autostart) {
+            ShowFatalStartupError(
+                L"Tintide 仅支持 Windows 11（内部版本 22000 及以上）。\n当前系统内部版本：" + std::to_wstring(osBuild) + L"。",
+                actualLogDir
+            );
+        }
         tintide::Logger::Instance().Shutdown();
         return 1;
     }
@@ -956,10 +1142,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         const std::filesystem::path tapDllPath = exeDir / tintide::tap::kTapDllFileName;
         if (!std::filesystem::exists(tapDllPath, dllEc)) {
             tintide::LogError("Main", "Required component missing: " + tintide::Logger::WideToUtf8(tapDllPath.wstring()));
-            ShowFatalStartupError(
-                L"未找到必需的组件文件 Tintide.TaskbarTap.dll。\n请确认已完整解压压缩包，并保持 Tintide.exe 与 Tintide.TaskbarTap.dll 位于同一目录。",
-                actualLogDir
-            );
+            if (!launchOpts.autostart) {
+                ShowFatalStartupError(
+                    L"未找到必需的组件文件 Tintide.TaskbarTap.dll。\n请尝试重新安装 Tintide 或查看诊断日志排查。",
+                    actualLogDir
+                );
+            }
             tintide::Logger::Instance().Shutdown();
             return 1;
         }
@@ -968,15 +1156,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     HostContext ctx{};
     ctx.exePath = exePath;
     ctx.exeDir = exeDir;
-    ctx.configPath = ResolveConfigPath(exeDir, exeDirWritable);
+    ctx.configPath = ResolveConfigPath(launchOpts.configOverride);
     ctx.logDir = actualLogDir;
     ctx.taskbarCreatedMsg = ::RegisterWindowMessageW(L"TaskbarCreated");
 
-    tintide::StartupManager::ReconcilePathIfMoved(ctx.exePath);
-
     if (!ctx.framePacer.Initialize()) {
         tintide::LogError("Main", "FramePacer::Initialize failed; aborting.");
-        ShowFatalStartupError(L"初始化帧率调度器失败，请查看日志了解详情。", actualLogDir);
+        if (!launchOpts.autostart) {
+            ShowFatalStartupError(L"初始化帧率调度器失败，请查看日志了解详情。", actualLogDir);
+        }
         tintide::Logger::Instance().Shutdown();
         return 1;
     }
@@ -985,16 +1173,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         ctx.framePacer.Wake();
     });
 
-    if (!ctx.taskbarTracker.Initialize()) {
-        tintide::LogError("Main", "Primary taskbar (Shell_TrayWnd) not found.");
-        ShowFatalStartupError(L"未检测到 Windows 11 主任务栏（Shell_TrayWnd），请确认资源管理器正在运行后重试。", actualLogDir);
+    // Cold-start Stage A: poll up to 15s for Shell_TrayWnd with valid non-degenerate geometry.
+    if (!WaitForValidPrimaryTaskbar(ctx.taskbarTracker, std::chrono::seconds(15))) {
+        tintide::LogError("Main", "Primary taskbar (Shell_TrayWnd) not ready after 15s cold-start wait.");
+        if (!launchOpts.autostart) {
+            ShowFatalStartupError(L"未检测到 Windows 11 主任务栏（Shell_TrayWnd），请确认资源管理器正在运行后重试。", actualLogDir);
+        }
         tintide::Logger::Instance().Shutdown();
         return 1;
     }
     const tintide::TaskbarMetrics initialMetrics = ctx.taskbarTracker.CurrentMetrics();
     ctx.snapshotChannel.PublishSurfaceSpec(tintide::TaskbarTracker::ToSurfaceSpec(initialMetrics));
 
-    const std::filesystem::path shaderPath = ResolveExternalRiverShaderPath(exeDir);
+    const std::filesystem::path shaderPath = ResolveExternalRiverShaderPath(launchOpts.shaderOverride);
     if (shaderPath.empty()) {
         tintide::LogInfo("Main", "River shader  : <embedded precompiled DXBC>");
     } else {
@@ -1072,6 +1263,28 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     hostHwndForConfig = hostHwnd;
     ctx.hostHwnd = hostHwnd;
 
+    // Allow cross-integrity --quit (e.g., elevated installer/uninstaller -> standard user Tintide)
+    // and secondary launch Settings activation messages through UIPI.
+    {
+        CHANGEFILTERSTRUCT filterStruct{};
+        filterStruct.cbSize = sizeof(filterStruct);
+        if (!::ChangeWindowMessageFilterEx(hostHwnd, kMsgQuitRequest, MSGFLT_ALLOW, &filterStruct)) {
+            tintide::LogWarn(
+                "Main",
+                "ChangeWindowMessageFilterEx(kMsgQuitRequest) failed: " +
+                    tintide::Logger::FormatWin32Error(::GetLastError())
+            );
+        }
+        filterStruct.cbSize = sizeof(filterStruct);
+        if (!::ChangeWindowMessageFilterEx(hostHwnd, kMsgShowSettings, MSGFLT_ALLOW, &filterStruct)) {
+            tintide::LogWarn(
+                "Main",
+                "ChangeWindowMessageFilterEx(kMsgShowSettings) failed: " +
+                    tintide::Logger::FormatWin32Error(::GetLastError())
+            );
+        }
+    }
+
     // Register lock-screen (WTS) and monitor-off (PowerSetting) system avoidance notifications.
     UniqueWtsSessionNotify wtsNotify;
     if (!wtsNotify.Register(hostHwnd)) {
@@ -1134,10 +1347,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         ::DestroyWindow(hostHwnd);
         ::UnregisterClassW(kHostWindowClass, hInstance);
         configStore.Stop();
-        ShowFatalStartupError(
-            L"初始化 Direct3D 11 图形渲染器失败。\n请确认显卡驱动正常且支持 Direct3D 11。",
-            actualLogDir
-        );
+        if (!launchOpts.autostart) {
+            ShowFatalStartupError(
+                L"初始化 Direct3D 11 图形渲染器失败。\n请确认显卡驱动正常且支持 Direct3D 11。",
+                actualLogDir
+            );
+        }
         tintide::Logger::Instance().Shutdown();
         return 1;
     }
@@ -1174,31 +1389,40 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         }
     }
 
+    // Cold-start Stage B: fatal exit only on explicit ACL/permission error; transient mount failures
+    // (e.g., Explorer XAML visual tree still booting at logon) proceed into the message pump and retry.
+    bool needsInitialRemount = false;
     if (!ctx.bridge.Mount(exeDir, ctx.renderer.SharedSurfaceHandle(), initialMetrics)) {
         const long mountHr = ctx.bridge.LastMountHResult();
         const bool aclIssue = (mountHr == E_ACCESSDENIED) || ctx.bridge.LastAclFixFailed();
-        tintide::LogError("Main", "TapBridge::Mount failed; see logs above.");
-        ctx.windowSensor.Stop();
-        ctx.themeSensor.Stop();
-        displayPowerNotify.Reset();
-        wtsNotify.Reset();
-        ::DestroyWindow(hostHwnd);
-        ::UnregisterClassW(kHostWindowClass, hInstance);
-        configStore.Stop();
         if (aclIssue) {
-            ShowFatalStartupError(
-                L"无法将任务栏渲染组件挂载到资源管理器（权限不足 / E_ACCESSDENIED）。\n"
-                L"请将 Tintide 文件夹移动到普通用户可写目录（如桌面或文档），并确保当前目录允许“所有应用程序包（ALL APPLICATION PACKAGES）”读取和执行权限后重试。",
-                actualLogDir
+            tintide::LogError(
+                "Main",
+                "TapBridge::Mount failed with permission/ACL error (" + tintide::Logger::FormatHResult(mountHr) + "); aborting."
             );
-        } else {
-            ShowFatalStartupError(
-                L"挂载 Windows 11 任务栏背景失败。\n请确认已退出其他任务栏透明/美化工具，并查看日志排查原因。",
-                actualLogDir
-            );
+            ctx.windowSensor.Stop();
+            ctx.themeSensor.Stop();
+            displayPowerNotify.Reset();
+            wtsNotify.Reset();
+            ::DestroyWindow(hostHwnd);
+            ::UnregisterClassW(kHostWindowClass, hInstance);
+            configStore.Stop();
+            if (!launchOpts.autostart) {
+                ShowFatalStartupError(
+                    L"无法将任务栏渲染组件挂载到资源管理器（权限不足 / E_ACCESSDENIED）。\n请尝试重新安装 Tintide 或查看诊断日志排查。",
+                    actualLogDir
+                );
+            }
+            tintide::Logger::Instance().Shutdown();
+            return 1;
         }
-        tintide::Logger::Instance().Shutdown();
-        return 1;
+
+        tintide::LogWarn(
+            "Main",
+            "Initial TapBridge::Mount failed (" + tintide::Logger::FormatHResult(mountHr) +
+                "); continuing startup and scheduling non-blocking remount retries."
+        );
+        needsInitialRemount = true;
     }
 
     // Start live MTA color sampler (WIC static wallpaper + borderless WGC dynamic wallpaper & active window)
@@ -1492,6 +1716,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         }
     });
 
+    if (needsInitialRemount) {
+        ScheduleNonBlockingRemount(hostHwnd, ctx, 150);
+    }
+
     // Main UI / sensor / tray message pump
     MSG msg{};
     while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -1527,7 +1755,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
 
     {
         std::lock_guard<std::mutex> lock(ctx.renderMutex);
-        ctx.bridge.Detach();
+        ctx.bridge.Detach(ctx.shutdownTapOnExit);
         ctx.renderer.FlushDebugMessages();
     }
 
