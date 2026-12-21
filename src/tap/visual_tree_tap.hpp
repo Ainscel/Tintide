@@ -75,6 +75,7 @@ private:
     void StartPersistentPipeServerThread() noexcept;
     void DispatchMountOnUiThread(std::uint64_t sessionGen) noexcept;
     void MountSurfaceOnUiThread(std::uint64_t sessionGen) noexcept;
+    void SyncSpriteSizeOnUiThread(std::uint64_t sessionGen, float fallbackW, float fallbackH) noexcept;
     void SetVisualVisibleOnUiThread(bool visible) noexcept;
     void RestoreSessionAsync(
         std::uint64_t sessionGen,

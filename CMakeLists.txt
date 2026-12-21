@@ -238,3 +238,11 @@ target_link_libraries(palette_tests PRIVATE tintide_palette_extractor)
 tintide_apply_warnings(palette_tests)
 
 add_test(NAME palette_tests COMMAND palette_tests)
+
+add_executable(recovery_tests
+  tests/recovery_tests.cpp
+)
+target_link_libraries(recovery_tests PRIVATE tintide_core_types)
+tintide_apply_warnings(recovery_tests)
+
+add_test(NAME recovery_tests COMMAND recovery_tests)

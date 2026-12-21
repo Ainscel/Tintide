@@ -37,6 +37,7 @@ public:
         HANDLE sharedSurfaceHandle,
         const TaskbarMetrics& metrics
     );
+    bool SyncSizeAndHealth(float logicalWidth, float logicalHeight);
     bool SetVisible(bool visible);
     void Detach();
 

@@ -28,7 +28,8 @@ enum class TapCommand : std::uint32_t {
     MountSurface = 2,
     SetVisible = 3,
     Detach = 4,      // Restores native taskbar; TAP stays dormant for instant reconnect
-    ShutdownTap = 5  // Restores native taskbar & stops dormant TAP server (DLL upgrade)
+    ShutdownTap = 5, // Restores native taskbar & stops dormant TAP server (DLL upgrade)
+    SyncSize = 6     // Verifies active mount health & syncs SpriteVisual logical size on UI thread
 };
 
 enum class TapStatus : std::uint32_t {

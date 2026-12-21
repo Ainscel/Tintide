@@ -65,6 +65,7 @@ public:
     );
 
     void NotifyStaticWallpaperChanged();
+    void NotifyDisplayTopologyChanged();
 
 private:
     void WorkerMain(std::stop_token stopToken);
@@ -77,6 +78,7 @@ private:
     bool agileSecondaryCommit_ = false;
     bool forceImmediateWallpaper_ = false;
     bool staticWallpaperDirty_ = true;
+    bool topologyResetRequested_ = false;
     std::uint64_t requestGen_ = 0;
 
     UpdateCallback onUpdate_;

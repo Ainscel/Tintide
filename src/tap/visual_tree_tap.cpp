@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <iomanip>
 #include <sstream>
 #include <thread>
@@ -607,6 +608,46 @@ void VisualTreeTap::StartPersistentPipeServerThread() noexcept {
                     reply.status = TapStatus::Ok;
                     reply.dllHash = selfKeepAlive->dllHash_;
                     WriteExactBytes(pipe.Get(), &reply, static_cast<DWORD>(sizeof(reply)));
+                } else if (msg.command == TapCommand::SyncSize) {
+                    winrt::Windows::UI::Core::CoreDispatcher dispatcher{nullptr};
+                    bool hasTarget = false;
+                    {
+                        std::lock_guard<std::mutex> lock(selfKeepAlive->mutex_);
+                        dispatcher = selfKeepAlive->taskbarDispatcher_;
+                        hasTarget = static_cast<bool>(selfKeepAlive->backgroundControl_);
+                        if (msg.logicalWidth > 0.0f) {
+                            selfKeepAlive->requestedLogicalWidth_ = msg.logicalWidth;
+                        }
+                        if (msg.logicalHeight > 0.0f) {
+                            selfKeepAlive->requestedLogicalHeight_ = msg.logicalHeight;
+                        }
+                    }
+
+                    const bool sessionActive =
+                        (currentSessionGen != 0) &&
+                        (selfKeepAlive->activeSessionGen_.load() == currentSessionGen) &&
+                        !selfKeepAlive->shutdownRequested_.load();
+
+                    TapReply reply{};
+                    reply.magic = kTapMessageMagic;
+                    reply.dllHash = selfKeepAlive->dllHash_;
+
+                    if (!sessionActive || !dispatcher || !hasTarget) {
+                        reply.status = TapStatus::NotReady;
+                        log.Warn("SyncSize requested but TAP session/target is not ready; reporting NotReady.");
+                    } else {
+                        const std::uint64_t gen = currentSessionGen;
+                        const float fallbackW = msg.logicalWidth;
+                        const float fallbackH = msg.logicalHeight;
+                        dispatcher.RunAsync(
+                            winrt::Windows::UI::Core::CoreDispatcherPriority::Normal,
+                            winrt::Windows::UI::Core::DispatchedHandler([selfKeepAlive, gen, fallbackW, fallbackH]() {
+                                selfKeepAlive->SyncSpriteSizeOnUiThread(gen, fallbackW, fallbackH);
+                            })
+                        );
+                        reply.status = TapStatus::Ok;
+                    }
+                    WriteExactBytes(pipe.Get(), &reply, static_cast<DWORD>(sizeof(reply)));
                 } else if (msg.command == TapCommand::SetVisible) {
                     const bool visible = (msg.visible != 0);
                     winrt::Windows::UI::Core::CoreDispatcher dispatcher{nullptr};
@@ -807,9 +848,16 @@ void VisualTreeTap::MountSurfaceOnUiThread(std::uint64_t sessionGen) noexcept {
                     if (selfKeepAlive->mountedSprite_) {
                         const auto sz = args.NewSize();
                         if (sz.Width > 0.0f && sz.Height > 0.0f) {
-                            selfKeepAlive->mountedSprite_.Size(
-                                winrt::Windows::Foundation::Numerics::float2{sz.Width, sz.Height}
-                            );
+                            const auto prev = selfKeepAlive->mountedSprite_.Size();
+                            if (std::fabs(prev.x - sz.Width) > 0.25f || std::fabs(prev.y - sz.Height) > 0.25f) {
+                                selfKeepAlive->mountedSprite_.Size(
+                                    winrt::Windows::Foundation::Numerics::float2{sz.Width, sz.Height}
+                                );
+                                std::ostringstream oss;
+                                oss << "FrameworkElement.SizeChanged synced SpriteVisual: "
+                                    << prev.x << "x" << prev.y << " -> " << sz.Width << "x" << sz.Height;
+                                TapLogger::Instance().Info(oss.str());
+                            }
                         }
                     }
                 }
@@ -838,6 +886,49 @@ void VisualTreeTap::MountSurfaceOnUiThread(std::uint64_t sessionGen) noexcept {
         );
     } catch (...) {
         TapLogger::Instance().Error("MountSurfaceOnUiThread unknown exception.");
+    }
+}
+
+void VisualTreeTap::SyncSpriteSizeOnUiThread(
+    std::uint64_t sessionGen,
+    float fallbackW,
+    float fallbackH
+) noexcept {
+    try {
+        if (activeSessionGen_.load() != sessionGen || shutdownRequested_.load()) {
+            return;
+        }
+        if (!mountedSprite_ || !backgroundControl_) {
+            TapLogger::Instance().Warn("SyncSpriteSizeOnUiThread: mountedSprite_ or backgroundControl_ is null.");
+            return;
+        }
+
+        float targetW = fallbackW;
+        float targetH = fallbackH;
+        if (auto fe = backgroundControl_.try_as<winrt::Windows::UI::Xaml::FrameworkElement>()) {
+            if (fe.ActualWidth() > 0.0) {
+                targetW = static_cast<float>(fe.ActualWidth());
+            }
+            if (fe.ActualHeight() > 0.0) {
+                targetH = static_cast<float>(fe.ActualHeight());
+            }
+        }
+        targetW = std::max(1.0f, targetW);
+        targetH = std::max(1.0f, targetH);
+
+        const auto prev = mountedSprite_.Size();
+        if (std::fabs(prev.x - targetW) > 0.25f || std::fabs(prev.y - targetH) > 0.25f) {
+            mountedSprite_.Size(winrt::Windows::Foundation::Numerics::float2{targetW, targetH});
+            std::ostringstream oss;
+            oss << "SyncSize updated SpriteVisual: " << prev.x << "x" << prev.y
+                << " -> " << targetW << "x" << targetH
+                << " (hostHint=" << fallbackW << "x" << fallbackH << ")";
+            TapLogger::Instance().Info(oss.str());
+        }
+    } catch (const winrt::hresult_error& ex) {
+        TapLogger::Instance().Warn("SyncSpriteSizeOnUiThread exception: " + TapLogger::FormatHResult(ex.code()));
+    } catch (...) {
+        TapLogger::Instance().Warn("SyncSpriteSizeOnUiThread unknown exception.");
     }
 }
 

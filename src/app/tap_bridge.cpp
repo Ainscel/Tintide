@@ -554,6 +554,37 @@ bool TapBridge::WritePipeMessage(const void* data, std::uint32_t size) {
     return WriteExact(pipeHandle_.Get(), data, static_cast<DWORD>(size));
 }
 
+bool TapBridge::SyncSizeAndHealth(float logicalWidth, float logicalHeight) {
+    if (!pipeHandle_) {
+        LogWarn("TapBridge", "SyncSizeAndHealth called while pipe is disconnected.");
+        return false;
+    }
+
+    tap::TapMessage msg{};
+    msg.magic = tap::kTapMessageMagic;
+    msg.command = tap::TapCommand::SyncSize;
+    msg.logicalWidth = logicalWidth;
+    msg.logicalHeight = logicalHeight;
+
+    tap::TapReply reply{};
+    if (!TransactTap(pipeHandle_.Get(), msg, reply)) {
+        LogWarn("TapBridge", "SyncSizeAndHealth pipe transaction failed; closing stale pipe handle.");
+        pipeHandle_.Reset();
+        connectedExplorerPid_ = 0;
+        return false;
+    }
+
+    if (reply.status != tap::TapStatus::Ok) {
+        LogWarn(
+            "TapBridge",
+            "SyncSizeAndHealth rejected by TAP (status=" +
+                std::to_string(static_cast<std::uint32_t>(reply.status)) + "); remount required."
+        );
+        return false;
+    }
+    return true;
+}
+
 bool TapBridge::SetVisible(bool visible) {
     if (!pipeHandle_) {
         return false;

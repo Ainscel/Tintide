@@ -1125,6 +1125,29 @@ public:
         }
     }
 
+    bool RecoverIfDeviceLost() {
+        if (!d3dDevice_) {
+            return Initialize();
+        }
+        const HRESULT reason = d3dDevice_->GetDeviceRemovedReason();
+        if (reason == S_OK) {
+            return true;
+        }
+        LogWarn(
+            "ColorSampler",
+            "WGC sampler D3D11 device lost (" + Logger::FormatHResult(reason) + "); recreating sampler D3D11 device."
+        );
+        CloseAll("d3d-device-lost");
+        stagingTex_.Reset();
+        stagingW_ = 0;
+        stagingH_ = 0;
+        stagingFmt_ = DXGI_FORMAT_UNKNOWN;
+        winrtDevice_ = nullptr;
+        d3dContext_.Reset();
+        d3dDevice_.Reset();
+        return Initialize();
+    }
+
     template <typename RoiBuilderFn>
     CaptureStatus CaptureRegion(
         WgcStreamSlot slot,
@@ -1666,6 +1689,21 @@ void ColorSampler::NotifyStaticWallpaperChanged() {
     }
 }
 
+void ColorSampler::NotifyDisplayTopologyChanged() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        staticWallpaperDirty_ = true;
+        forceImmediateWallpaper_ = true;
+        forceImmediateWindow_ = true;
+        forceImmediateSecondary_ = true;
+        topologyResetRequested_ = true;
+        ++requestGen_;
+    }
+    if (wakeEvent_) {
+        ::SetEvent(wakeEvent_.Get());
+    }
+}
+
 void ColorSampler::WorkerMain(std::stop_token stopToken) {
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
@@ -1691,7 +1729,7 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
 
     PrintWindowCapturer printWinCapturer;
     WgcPersistentCapturer wgc;
-    const bool wgcReady = wgc.Initialize();
+    bool wgcReady = wgc.Initialize();
     LogInfo(
         "ColorSampler",
         std::string("ColorSampler MTA init complete: windowPrimary=PrintWindow(PW_RENDERFULLCONTENT), wgcPersistentReady=") +
@@ -1738,6 +1776,7 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
         bool agileSecCommit = false;
         bool immediateWp = false;
         bool staticDirty = false;
+        bool topologyReset = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             req = request_;
@@ -1747,12 +1786,14 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
             agileSecCommit = agileSecondaryCommit_;
             immediateWp = forceImmediateWallpaper_;
             staticDirty = staticWallpaperDirty_;
+            topologyReset = topologyResetRequested_;
             forceImmediateWindow_ = false;
             agileWindowCommit_ = false;
             forceImmediateSecondary_ = false;
             agileSecondaryCommit_ = false;
             forceImmediateWallpaper_ = false;
             staticWallpaperDirty_ = false;
+            topologyResetRequested_ = false;
         }
 
         // Completely sleep (0% CPU/GPU, 0 open WGC sessions) when preset mode or display avoidance / user pause is active.
@@ -1761,6 +1802,15 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
             printWinCapturer.ReleaseBuffers();
             ::WaitForSingleObject(wakeEvent_.Get(), INFINITE);
             continue;
+        }
+
+        if (topologyReset) {
+            LogInfo("ColorSampler", "Display topology / wake reset requested — resetting WGC streams & print buffers.");
+            wgc.CloseAll("topology-reset");
+            printWinCapturer.ReleaseBuffers();
+            wgcReady = wgc.RecoverIfDeviceLost();
+            nextModeDetectAt = Clock::now();
+            nextWallpaperSampleAt = Clock::now();
         }
 
         const auto now = Clock::now();
@@ -1826,6 +1876,7 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                     // Dynamic wallpaper did not present a new frame since last poll; keep existing palette quietly.
                 } else {
                     LogWarn("ColorSampler", "Dynamic wallpaper WGC sample failed: " + err);
+                    wgcReady = wgc.RecoverIfDeviceLost();
                     // Force re-detect next cycle in case Wallpaper Engine restarted or closed
                     nextModeDetectAt = now;
                 }

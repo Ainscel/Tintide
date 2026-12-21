@@ -42,6 +42,12 @@ public:
         float logicalWidth,
         float logicalHeight
     );
+    bool RecoverDevice(
+        std::uint32_t widthPx,
+        std::uint32_t heightPx,
+        float logicalWidth,
+        float logicalHeight
+    );
 
     bool LoadRiverShaderFromFile(const std::filesystem::path& shaderPath);
     bool ReloadRiverShaderFromSource(std::string_view hlslSource, std::string_view sourceName);
@@ -54,8 +60,11 @@ public:
     [[nodiscard]] HANDLE SharedSurfaceHandle() const noexcept { return surfaceHandle_.Get(); }
     [[nodiscard]] std::uint32_t Width() const noexcept { return widthPx_; }
     [[nodiscard]] std::uint32_t Height() const noexcept { return heightPx_; }
+    [[nodiscard]] float LogicalWidth() const noexcept { return logicalWidth_; }
+    [[nodiscard]] float LogicalHeight() const noexcept { return logicalHeight_; }
+    [[nodiscard]] bool IsDeviceLost() const noexcept { return deviceLost_; }
     [[nodiscard]] bool IsReady() const noexcept {
-        return device_ && context_ && swapChain_ && rtv_ && surfaceHandle_ && HasActiveShaders();
+        return !deviceLost_ && device_ && context_ && swapChain_ && rtv_ && surfaceHandle_ && HasActiveShaders();
     }
 
 private:
@@ -63,6 +72,8 @@ private:
     bool CreatePipelineResources();
     bool CreateSurfaceAndSwapChain(std::uint32_t widthPx, std::uint32_t heightPx);
     bool CreateRenderTargetView();
+    void NoteDeviceError(const char* stage, HRESULT hr);
+    void ReleaseAllDeviceResources() noexcept;
     [[nodiscard]] bool HasActiveShaders() const noexcept;
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
@@ -75,7 +86,11 @@ private:
     mutable std::mutex shaderMutex_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vertexShader_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> pixelShader_;
+    std::string lastValidShaderSource_;
+    std::string lastValidShaderName_;
+    std::filesystem::path lastShaderPath_;
     bool flushDebugAfterDraw_ = true;
+    bool deviceLost_ = false;
 
     Microsoft::WRL::ComPtr<ID3D11Buffer> riverConstantBuffer_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> tideTexture_;

@@ -4,6 +4,7 @@
 #include "app/startup_manager.hpp"
 #include "app/tap_bridge.hpp"
 #include "app/tray.hpp"
+#include "core/display_recovery.hpp"
 #include "core/logger.hpp"
 #include "core/raii.hpp"
 #include "core/snapshot_channel.hpp"
@@ -44,12 +45,15 @@ constexpr UINT kMsgThemeChanged = WM_APP + 1;
 constexpr UINT kMsgTrayIcon = WM_APP + 2;
 constexpr UINT kMsgLiveColorsUpdated = WM_APP + 3;
 constexpr UINT kMsgConfigChanged = WM_APP + 4;
+constexpr UINT kMsgRenderRecoveryNeeded = WM_APP + 5;
 
 constexpr UINT_PTR kTimerRemount = 1;
 constexpr UINT_PTR kTimerSensorCoalesce = 2;
 constexpr UINT_PTR kTimerVelocityDecay = 3;
 constexpr UINT_PTR kTimerQunsRecheck = 4;
 constexpr UINT_PTR kTimerSensorSettle = 5;
+constexpr UINT_PTR kTimerGeometrySettle = 6;
+constexpr UINT_PTR kTimerRenderRecovery = 7;
 
 constexpr int kMaxRemountAttempts = 25;
 constexpr UINT kQunsRecheckIntervalMs = 400;
@@ -188,6 +192,7 @@ struct HostContext {
     std::filesystem::path exeDir;
     std::filesystem::path configPath;
     std::filesystem::path logDir;
+    HWND hostHwnd = nullptr;
     UINT taskbarCreatedMsg = 0;
 
     // UI-thread-owned sensors, tray, settings window & suppression state
@@ -200,8 +205,12 @@ struct HostContext {
     tintide::SettingsWindow settingsWindow;
     tintide::sensors::DesktopClassification latestClassification{};
     tintide::SuppressionFlags suppression{};
+    tintide::GeometrySettleScheduler geometrySettle{};
+    tintide::RecoveryBackoff recoveryBackoff{};
     bool qunsRecheckTimerArmed = false;
+    bool renderRecoveryTimerArmed = false;
     int remountAttemptsRemaining = 0;
+    std::atomic<bool> renderRecoveryPending{false};
 
     // Live palette bridge (written on ColorSampler MTA thread, read on UI thread)
     mutable std::mutex liveColorMutex;
@@ -300,6 +309,16 @@ void PublishCurrentSnapshot(HostContext& ctx) {
     ctx.snapshotChannel.PublishSnapshot(std::move(snap));
 }
 
+void ScheduleNonBlockingRemount(HWND hwnd, HostContext& ctx, UINT initialDelayMs);
+void HandleTaskbarGeometryRefresh(
+    HWND hwnd,
+    HostContext& ctx,
+    const char* reason,
+    bool verifyTapHealth = false,
+    bool resetColorTopology = false
+);
+void ArmGeometrySettle(HWND hwnd, HostContext& ctx, const char* reason);
+
 void ApplySuppressionUpdate(
     HWND hwnd,
     HostContext& ctx,
@@ -315,6 +334,10 @@ void ApplySuppressionUpdate(
     const bool nowFrozen = nextFlags.IsDisplayFrozen();
     const bool wasPaused = prevFlags.IsUserPaused();
     const bool nowPaused = nextFlags.IsUserPaused();
+    const bool wokeFromSystemDisplaySleep =
+        (prevFlags.sessionLocked && !nextFlags.sessionLocked) ||
+        (prevFlags.displayOff && !nextFlags.displayOff) ||
+        (prevFlags.systemSuspended && !nextFlags.systemSuspended);
     ctx.suppression = nextFlags;
     ctx.SetSleepReason("frozen: " + ctx.suppression.DescribeFrozenReasons());
 
@@ -330,6 +353,11 @@ void ApplySuppressionUpdate(
     PublishCurrentSnapshot(ctx);
 
     const bool wokeFromFreezeOrPause = (wasFrozen && !nowFrozen) || (wasPaused && !nowPaused);
+    if (wokeFromSystemDisplaySleep && !nowFrozen) {
+        tintide::LogInfo("Main", "System unlock / display-on / resume detected — running taskbar & TAP self-healing check.");
+        HandleTaskbarGeometryRefresh(hwnd, ctx, "WAKE_SELF_HEAL", true, true);
+        ArmGeometrySettle(hwnd, ctx, "WAKE_SELF_HEAL");
+    }
     if (wokeFromFreezeOrPause && triggerSensorScanOnWake) {
         ctx.windowSensor.ScanNow("WAKE");
     }
@@ -340,7 +368,133 @@ void ScheduleNonBlockingRemount(HWND hwnd, HostContext& ctx, UINT initialDelayMs
     ::SetTimer(hwnd, kTimerRemount, initialDelayMs, nullptr);
 }
 
-void HandleTaskbarGeometryRefresh(HWND hwnd, HostContext& ctx, const char* reason) {
+void ArmGeometrySettle(HWND hwnd, HostContext& ctx, const char* reason) {
+    if (hwnd == nullptr) {
+        return;
+    }
+    const std::uint32_t delayMs = ctx.geometrySettle.Trigger();
+    if (::SetTimer(hwnd, kTimerGeometrySettle, delayMs, nullptr) == 0) {
+        tintide::LogWarn(
+            "Main",
+            std::string("Failed to arm geometry settle timer (") + reason + "): " +
+                tintide::Logger::FormatWin32Error(::GetLastError())
+        );
+        ctx.geometrySettle.Cancel();
+    }
+}
+
+void VerifyTapHealthOrRemount(
+    HWND hwnd,
+    HostContext& ctx,
+    const tintide::TaskbarMetrics& metrics,
+    const char* reason
+) {
+    if (ctx.remountAttemptsRemaining > 0 || ctx.renderRecoveryPending.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    bool healthy = false;
+    {
+        std::lock_guard<std::mutex> lock(ctx.renderMutex);
+        healthy = ctx.bridge.SyncSizeAndHealth(metrics.logicalWidth, metrics.logicalHeight);
+    }
+    if (!healthy) {
+        tintide::LogWarn(
+            "Main",
+            std::string("TAP health/size check failed during ") + reason + " — scheduling non-blocking re-mount."
+        );
+        ScheduleNonBlockingRemount(hwnd, ctx, 150);
+    }
+}
+
+void AttemptRenderDeviceRecovery(HWND hwnd, HostContext& ctx) {
+    if (ctx.renderRecoveryTimerArmed) {
+        ::KillTimer(hwnd, kTimerRenderRecovery);
+        ctx.renderRecoveryTimerArmed = false;
+    }
+
+    bool sizeOrDpiChanged = false;
+    bool explorerChanged = false;
+    if (!ctx.taskbarTracker.Refresh(sizeOrDpiChanged, explorerChanged)) {
+        const auto delayOpt = ctx.recoveryBackoff.NextDelayMs();
+        if (delayOpt.has_value()) {
+            tintide::LogWarn(
+                "Main",
+                "Render recovery deferred: Shell_TrayWnd unavailable; retrying in " +
+                    std::to_string(*delayOpt) + " ms."
+            );
+            if (::SetTimer(hwnd, kTimerRenderRecovery, *delayOpt, nullptr) != 0) {
+                ctx.renderRecoveryTimerArmed = true;
+            }
+        } else {
+            tintide::LogError("Main", "Render recovery exhausted retries while waiting for Shell_TrayWnd.");
+            ctx.renderRecoveryPending.store(false, std::memory_order_release);
+        }
+        return;
+    }
+
+    const tintide::TaskbarMetrics& metrics = ctx.taskbarTracker.CurrentMetrics();
+    ctx.trayIcon.UpdateDpi(metrics.dpi);
+    ctx.snapshotChannel.PublishSurfaceSpec(tintide::TaskbarTracker::ToSurfaceSpec(metrics));
+
+    bool recovered = false;
+    {
+        std::lock_guard<std::mutex> lock(ctx.renderMutex);
+        ctx.bridge.Detach();
+        if (ctx.renderer.RecoverDevice(
+                metrics.widthPx,
+                metrics.heightPx,
+                metrics.logicalWidth,
+                metrics.logicalHeight)) {
+            const bool shouldShowClear =
+                (ctx.suppression.IsUserPaused() || !ctx.lastConfig.enableShoreline) &&
+                ctx.lastFrame.targetFpsTier == tintide::FrameRateTier::Sleep0Fps &&
+                ctx.lastFrame.maxTide < 0.001f &&
+                ctx.lastFrame.shorelineSmooth < 0.001f;
+            if (shouldShowClear) {
+                ctx.renderer.RenderClearTransparent();
+            } else {
+                ctx.renderer.RenderRiver(ctx.lastFrame, ctx.lastConfig);
+            }
+            recovered = ctx.bridge.Mount(ctx.exeDir, ctx.renderer.SharedSurfaceHandle(), metrics);
+        }
+    }
+
+    if (recovered) {
+        ctx.recoveryBackoff.Reset();
+        ctx.renderRecoveryPending.store(false, std::memory_order_release);
+        ctx.windowSensor.UpdateTaskbarMetrics(metrics);
+        ctx.colorSampler.NotifyDisplayTopologyChanged();
+        SyncColorSamplerRequest(ctx, true, true);
+        PublishCurrentSnapshot(ctx);
+        ctx.framePacer.Wake();
+        tintide::LogInfo("Main", "GPU device & cross-process surface automatic recovery SUCCEEDED.");
+        return;
+    }
+
+    const auto delayOpt = ctx.recoveryBackoff.NextDelayMs();
+    if (delayOpt.has_value()) {
+        tintide::LogWarn(
+            "Main",
+            "GPU device recovery attempt " + std::to_string(ctx.recoveryBackoff.AttemptCount()) +
+                " failed; retrying in " + std::to_string(*delayOpt) + " ms."
+        );
+        if (::SetTimer(hwnd, kTimerRenderRecovery, *delayOpt, nullptr) != 0) {
+            ctx.renderRecoveryTimerArmed = true;
+        }
+    } else {
+        tintide::LogError("Main", "GPU device recovery exhausted maximum retries; stopping automatic recovery loop.");
+        ctx.renderRecoveryPending.store(false, std::memory_order_release);
+    }
+}
+
+void HandleTaskbarGeometryRefresh(
+    HWND hwnd,
+    HostContext& ctx,
+    const char* reason,
+    bool verifyTapHealth,
+    bool resetColorTopology
+) {
     bool sizeOrDpiChanged = false;
     bool explorerChanged = false;
     if (!ctx.taskbarTracker.Refresh(sizeOrDpiChanged, explorerChanged)) {
@@ -360,13 +514,22 @@ void HandleTaskbarGeometryRefresh(HWND hwnd, HostContext& ctx, const char* reaso
     if (sizeOrDpiChanged) {
         tintide::LogInfo(
             "Main",
-            std::string("Taskbar size/DPI changed (") + reason + ") — notifying render thread to resize surface."
+            std::string("Taskbar size/DPI changed (") + reason + ") — notifying render thread & TAP to sync surface."
         );
         ctx.trayIcon.UpdateDpi(metrics.dpi);
         ctx.snapshotChannel.PublishSurfaceSpec(tintide::TaskbarTracker::ToSurfaceSpec(metrics));
+        PublishCurrentSnapshot(ctx);
     }
+
+    if (sizeOrDpiChanged || verifyTapHealth) {
+        VerifyTapHealthOrRemount(hwnd, ctx, metrics, reason);
+    }
+
     ctx.windowSensor.UpdateTaskbarMetrics(metrics);
-    SyncColorSamplerRequest(ctx, false, sizeOrDpiChanged);
+    if (sizeOrDpiChanged || resetColorTopology) {
+        ctx.colorSampler.NotifyDisplayTopologyChanged();
+    }
+    SyncColorSamplerRequest(ctx, false, sizeOrDpiChanged || resetColorTopology);
 }
 
 LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -417,6 +580,12 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return 0;
     }
 
+    if (msg == kMsgRenderRecoveryNeeded) {
+        tintide::LogWarn("Main", "Received kMsgRenderRecoveryNeeded from render thread; starting GPU recovery.");
+        AttemptRenderDeviceRecovery(hwnd, *ctx);
+        return 0;
+    }
+
     if (msg == WM_WTSSESSION_CHANGE) {
         tintide::SuppressionFlags next = ctx->suppression;
         switch (wParam) {
@@ -460,7 +629,9 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
 
     if (msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED) {
-        HandleTaskbarGeometryRefresh(hwnd, *ctx, msg == WM_DISPLAYCHANGE ? "WM_DISPLAYCHANGE" : "WM_DPICHANGED");
+        const char* reason = (msg == WM_DISPLAYCHANGE) ? "WM_DISPLAYCHANGE" : "WM_DPICHANGED";
+        HandleTaskbarGeometryRefresh(hwnd, *ctx, reason, true, true);
+        ArmGeometrySettle(hwnd, *ctx, reason);
         return 0;
     }
 
@@ -472,7 +643,8 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             PublishCurrentSnapshot(*ctx);
         }
         if (wParam == SPI_SETWORKAREA) {
-            HandleTaskbarGeometryRefresh(hwnd, *ctx, "SPI_SETWORKAREA");
+            HandleTaskbarGeometryRefresh(hwnd, *ctx, "SPI_SETWORKAREA", true, false);
+            ArmGeometrySettle(hwnd, *ctx, "SPI_SETWORKAREA");
         }
         if (wParam == SPI_SETDESKWALLPAPER) {
             tintide::LogInfo("Main", "Received SPI_SETDESKWALLPAPER; refreshing static wallpaper sample.");
@@ -500,6 +672,19 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
         if (wParam == kTimerQunsRecheck) {
             ctx->windowSensor.ScanNow("QUNS_RECHECK");
+            return 0;
+        }
+        if (wParam == kTimerGeometrySettle) {
+            ::KillTimer(hwnd, kTimerGeometrySettle);
+            const auto nextDelayOpt = ctx->geometrySettle.AdvanceOnTimer();
+            HandleTaskbarGeometryRefresh(hwnd, *ctx, "GEOMETRY_SETTLE", true, false);
+            if (nextDelayOpt.has_value()) {
+                ::SetTimer(hwnd, kTimerGeometrySettle, *nextDelayOpt, nullptr);
+            }
+            return 0;
+        }
+        if (wParam == kTimerRenderRecovery) {
+            AttemptRenderDeviceRecovery(hwnd, *ctx);
             return 0;
         }
         if (wParam == kTimerRemount) {
@@ -611,7 +796,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     } else if (launchMode == LaunchMode::ProbeWallpaper) {
         tintide::LogInfo("Main", "Tintide started in --probe-wallpaper (Step 2A Build 26300 read-only probe) mode.");
     } else {
-        tintide::LogInfo("Main", "Tintide started in Step 2B (live sampling + Direct2D settings UI + styled tray).");
+        tintide::LogInfo("Main", "Tintide started in Step 2C (single-display hot DPI/display change & resume self-healing).");
     }
     tintide::LogInfo("Main", "Executable dir: " + tintide::Logger::WideToUtf8(exeDir.wstring()));
     tintide::LogInfo("Main", "Host log file : " + tintide::Logger::WideToUtf8(tintide::Logger::Instance().LogFilePath().wstring()));
@@ -747,6 +932,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         return 1;
     }
     hostHwndForConfig = hostHwnd;
+    ctx.hostHwnd = hostHwnd;
 
     // Register lock-screen (WTS) and monitor-off (PowerSetting) system avoidance notifications.
     UniqueWtsSessionNotify wtsNotify;
@@ -1012,27 +1198,56 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
                 }
             }
 
+            auto requestRenderRecovery = [&ctx]() {
+                if (!ctx.renderRecoveryPending.exchange(true, std::memory_order_acq_rel)) {
+                    if (ctx.hostHwnd != nullptr) {
+                        ::PostMessageW(ctx.hostHwnd, kMsgRenderRecoveryNeeded, 0, 0);
+                    }
+                }
+            };
+
+            if (ctx.renderRecoveryPending.load(std::memory_order_acquire)) {
+                const auto paceRes = ctx.framePacer.WaitForNextFrame(
+                    tintide::FrameRateTier::Sleep0Fps,
+                    frameStart,
+                    stopFlag,
+                    "gpu-recovery-pending"
+                );
+                if (paceRes == tintide::render::PaceResult::WokenFromSleep) {
+                    wokeFromSleep = true;
+                    lastFrameTime = std::chrono::steady_clock::now();
+                }
+                continue;
+            }
+
             if (ctx.snapshotChannel.PollSurfaceSpec(seenSurfaceGen, activeSurface)) {
                 std::lock_guard<std::mutex> lock(ctx.renderMutex);
-                if (ctx.renderer.IsReady() &&
-                    (ctx.renderer.Width() != activeSurface.widthPx ||
-                     ctx.renderer.Height() != activeSurface.heightPx)) {
-                    ctx.renderer.Resize(
-                        activeSurface.widthPx,
-                        activeSurface.heightPx,
-                        activeSurface.logicalWidth,
-                        activeSurface.logicalHeight
-                    );
-                    if (activeSnapshot.isSuppressed) {
-                        // ResizeBuffers clears SwapChain pixels; repaint frozen frame once so exiting
-                        // fullscreen after a resolution change never flashes a blank taskbar.
-                        if (clearedForSleep) {
-                            ctx.renderer.RenderClearTransparent();
+                if (ctx.renderer.IsReady()) {
+                    const tintide::SurfaceSpec currentSpec{
+                        ctx.renderer.Width(),
+                        ctx.renderer.Height(),
+                        ctx.renderer.LogicalWidth(),
+                        ctx.renderer.LogicalHeight()
+                    };
+                    if (tintide::SurfaceSpecChanged(currentSpec, activeSurface)) {
+                        if (!ctx.renderer.Resize(
+                                activeSurface.widthPx,
+                                activeSurface.heightPx,
+                                activeSurface.logicalWidth,
+                                activeSurface.logicalHeight)) {
+                            requestRenderRecovery();
+                        } else if (activeSnapshot.isSuppressed) {
+                            // ResizeBuffers clears SwapChain pixels; repaint frozen frame once so exiting
+                            // fullscreen after a resolution change never flashes a blank taskbar.
+                            const bool repainted = clearedForSleep
+                                ? ctx.renderer.RenderClearTransparent()
+                                : ctx.renderer.RenderRiver(ctx.lastFrame, ctx.lastConfig);
+                            if (!repainted && ctx.renderer.IsDeviceLost()) {
+                                requestRenderRecovery();
+                            }
                         } else {
-                            ctx.renderer.RenderRiver(ctx.lastFrame, ctx.lastConfig);
+                            clearedForSleep = false;
                         }
-                    } else {
-                        clearedForSleep = false;
                     }
                 }
             }
@@ -1082,7 +1297,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
                     ctx.lastFrame = frame;
                     ctx.lastConfig = activeConfig;
                     if (ctx.renderer.IsReady()) {
-                        ctx.renderer.RenderClearTransparent();
+                        if (!ctx.renderer.RenderClearTransparent() && ctx.renderer.IsDeviceLost()) {
+                            requestRenderRecovery();
+                        }
                     }
                     clearedForSleep = true;
                 }
@@ -1106,7 +1323,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
                 ctx.lastFrame = frame;
                 ctx.lastConfig = activeConfig;
                 if (ctx.renderer.IsReady()) {
-                    ctx.renderer.RenderRiver(frame, activeConfig);
+                    if (!ctx.renderer.RenderRiver(frame, activeConfig) && ctx.renderer.IsDeviceLost()) {
+                        requestRenderRecovery();
+                    }
                 }
             }
 
@@ -1126,6 +1345,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         ::KillTimer(hostHwnd, kTimerQunsRecheck);
         ctx.qunsRecheckTimerArmed = false;
     }
+    if (ctx.renderRecoveryTimerArmed) {
+        ::KillTimer(hostHwnd, kTimerRenderRecovery);
+        ctx.renderRecoveryTimerArmed = false;
+    }
+    ctx.geometrySettle.Cancel();
+    ::KillTimer(hostHwnd, kTimerGeometrySettle);
 
     ctx.settingsWindow.Close();
     ctx.trayIcon.Shutdown();
@@ -1152,7 +1377,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     ::DestroyWindow(hostHwnd);
     ::UnregisterClassW(kHostWindowClass, hInstance);
 
-    tintide::LogInfo("Main", "Tintide Step 2B exited cleanly.");
+    tintide::LogInfo("Main", "Tintide Step 2C exited cleanly.");
     tintide::Logger::Instance().Shutdown();
     return 0;
 }

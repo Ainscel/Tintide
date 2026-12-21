@@ -1,5 +1,6 @@
 #include "render/d3d_renderer.hpp"
 
+#include "core/display_recovery.hpp"
 #include "core/file_watcher.hpp"
 #include "core/logger.hpp"
 
@@ -8,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <iomanip>
@@ -330,6 +332,7 @@ bool D3DRenderer::CreatePipelineResources() {
 }
 
 bool D3DRenderer::LoadRiverShaderFromFile(const std::filesystem::path& shaderPath) {
+    lastShaderPath_ = shaderPath;
     std::string source;
     std::string readErr;
     if (!FileWatcher::ReadFileWithRetry(shaderPath, source, readErr)) {
@@ -449,6 +452,8 @@ bool D3DRenderer::ReloadRiverShaderFromSource(std::string_view hlslSource, std::
         wasReload = (vertexShader_ != nullptr && pixelShader_ != nullptr);
         vertexShader_ = std::move(newVs);
         pixelShader_ = std::move(newPs);
+        lastValidShaderSource_.assign(hlslSource.data(), hlslSource.size());
+        lastValidShaderName_ = nameStr;
         flushDebugAfterDraw_ = true;
     }
 
@@ -552,7 +557,49 @@ bool D3DRenderer::CreateRenderTargetView() {
     return true;
 }
 
-bool D3DRenderer::Resize(
+void D3DRenderer::NoteDeviceError(const char* stage, HRESULT hr) {
+    if (!IsDeviceLostHResult(hr)) {
+        return;
+    }
+    deviceLost_ = true;
+    std::string reasonStr = "N/A";
+    if (device_) {
+        reasonStr = Logger::FormatHResult(device_->GetDeviceRemovedReason());
+    }
+    LogError(
+        "D3DRenderer",
+        std::string(stage) + " detected GPU device loss (" + Logger::FormatHResult(hr) +
+            ", GetDeviceRemovedReason=" + reasonStr + "); scheduling full device recovery."
+    );
+}
+
+void D3DRenderer::ReleaseAllDeviceResources() noexcept {
+    if (context_) {
+        context_->OMSetRenderTargets(0, nullptr, nullptr);
+        context_->ClearState();
+        context_->Flush();
+    }
+    {
+        std::lock_guard<std::mutex> lock(shaderMutex_);
+        vertexShader_.Reset();
+        pixelShader_.Reset();
+    }
+    rtv_.Reset();
+    swapChain_.Reset();
+    surfaceHandle_.Reset();
+    blendState_.Reset();
+    rasterizerState_.Reset();
+    linearClampSampler_.Reset();
+    tideSrv_.Reset();
+    tideTexture_.Reset();
+    riverConstantBuffer_.Reset();
+    infoQueue_.Reset();
+    factoryMedia_.Reset();
+    context_.Reset();
+    device_.Reset();
+}
+
+bool D3DRenderer::RecoverDevice(
     std::uint32_t widthPx,
     std::uint32_t heightPx,
     float logicalWidth,
@@ -561,9 +608,80 @@ bool D3DRenderer::Resize(
     logicalWidth_ = std::max(1.0f, logicalWidth);
     logicalHeight_ = std::max(1.0f, logicalHeight);
 
+    LogWarn(
+        "D3DRenderer",
+        "RecoverDevice: tearing down and recreating D3D11 device, shaders, and shared surface (" +
+            std::to_string(widthPx) + "x" + std::to_string(heightPx) + " px, " +
+            std::to_string(static_cast<int>(logicalWidth_)) + "x" +
+            std::to_string(static_cast<int>(logicalHeight_)) + " logical)."
+    );
+
+    ReleaseAllDeviceResources();
+    deviceLost_ = false;
+
+    if (!CreateDeviceAndFactory()) {
+        deviceLost_ = true;
+        return false;
+    }
+    if (!CreatePipelineResources()) {
+        deviceLost_ = true;
+        return false;
+    }
+
+    std::string cachedSource;
+    std::string cachedName;
+    {
+        std::lock_guard<std::mutex> lock(shaderMutex_);
+        cachedSource = lastValidShaderSource_;
+        cachedName = lastValidShaderName_;
+    }
+
+    bool shaderOk = false;
+    if (!cachedSource.empty()) {
+        shaderOk = ReloadRiverShaderFromSource(cachedSource, cachedName);
+    } else if (!lastShaderPath_.empty()) {
+        shaderOk = LoadRiverShaderFromFile(lastShaderPath_);
+    }
+    if (!shaderOk) {
+        LogError("D3DRenderer", "RecoverDevice: failed to rebuild river shaders.");
+        deviceLost_ = true;
+        return false;
+    }
+
+    if (!CreateSurfaceAndSwapChain(widthPx, heightPx)) {
+        deviceLost_ = true;
+        return false;
+    }
+
+    FlushDebugMessages();
+    LogInfo("D3DRenderer", "RecoverDevice SUCCEEDED; new cross-process surface ready for re-mount.");
+    return true;
+}
+
+bool D3DRenderer::Resize(
+    std::uint32_t widthPx,
+    std::uint32_t heightPx,
+    float logicalWidth,
+    float logicalHeight
+) {
+    const float nextLogicalW = std::max(1.0f, logicalWidth);
+    const float nextLogicalH = std::max(1.0f, logicalHeight);
+    const bool logicalChanged =
+        std::fabs(logicalWidth_ - nextLogicalW) > 0.25f ||
+        std::fabs(logicalHeight_ - nextLogicalH) > 0.25f;
+    logicalWidth_ = nextLogicalW;
+    logicalHeight_ = nextLogicalH;
+
     const std::uint32_t targetW = std::max<std::uint32_t>(1u, widthPx);
     const std::uint32_t targetH = std::max<std::uint32_t>(1u, heightPx);
     if (targetW == widthPx_ && targetH == heightPx_) {
+        if (logicalChanged) {
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(1)
+                << "Updated logical taskbar dimensions without backbuffer resize: "
+                << logicalWidth_ << "x" << logicalHeight_ << " DIP (" << widthPx_ << "x" << heightPx_ << " px).";
+            LogInfo("D3DRenderer", oss.str());
+        }
         return true;
     }
     if (!swapChain_) {
@@ -576,6 +694,7 @@ bool D3DRenderer::Resize(
     const HRESULT hr = swapChain_->ResizeBuffers(0, targetW, targetH, DXGI_FORMAT_UNKNOWN, 0);
     if (FAILED(hr)) {
         LogError("D3DRenderer", "IDXGISwapChain1::ResizeBuffers failed: " + Logger::FormatHResult(hr));
+        NoteDeviceError("ResizeBuffers", hr);
         return false;
     }
 
@@ -585,12 +704,16 @@ bool D3DRenderer::Resize(
         return false;
     }
 
-    LogInfo("D3DRenderer", "SwapChain resized to " + std::to_string(widthPx_) + "x" + std::to_string(heightPx_) + ".");
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(1)
+        << "SwapChain resized to " << widthPx_ << "x" << heightPx_
+        << " px (" << logicalWidth_ << "x" << logicalHeight_ << " logical).";
+    LogInfo("D3DRenderer", oss.str());
     return true;
 }
 
 bool D3DRenderer::RenderClearTransparent() {
-    if (!device_ || !context_ || !swapChain_ || !rtv_) {
+    if (deviceLost_ || !device_ || !context_ || !swapChain_ || !rtv_) {
         return false;
     }
     const float clearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -601,6 +724,7 @@ bool D3DRenderer::RenderClearTransparent() {
     const HRESULT hr = swapChain_->Present(0, 0);
     if (FAILED(hr)) {
         LogError("D3DRenderer", "RenderClearTransparent Present failed: " + Logger::FormatHResult(hr));
+        NoteDeviceError("RenderClearTransparent::Present", hr);
         return false;
     }
     return true;
@@ -618,7 +742,7 @@ bool D3DRenderer::RenderRiver(const RenderFrame& frame, const AppConfig& config)
         flushDebugAfterDraw_ = false;
     }
 
-    if (!device_ || !context_ || !swapChain_ || !rtv_ || !activeVs || !activePs) {
+    if (deviceLost_ || !device_ || !context_ || !swapChain_ || !rtv_ || !activeVs || !activePs) {
         return false;
     }
 
@@ -627,6 +751,7 @@ bool D3DRenderer::RenderRiver(const RenderFrame& frame, const AppConfig& config)
     const HRESULT hrTex = context_->Map(tideTexture_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedTex);
     if (FAILED(hrTex)) {
         LogError("D3DRenderer", "Map(tideTexture) failed: " + Logger::FormatHResult(hrTex));
+        NoteDeviceError("Map(tideTexture)", hrTex);
         return false;
     }
     if (mappedTex.RowPitch >= frame.tideTexBytes.size()) {
@@ -647,6 +772,7 @@ bool D3DRenderer::RenderRiver(const RenderFrame& frame, const AppConfig& config)
     const HRESULT hrCb = context_->Map(riverConstantBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedCb);
     if (FAILED(hrCb)) {
         LogError("D3DRenderer", "Map(riverConstantBuffer) failed: " + Logger::FormatHResult(hrCb));
+        NoteDeviceError("Map(riverConstantBuffer)", hrCb);
         return false;
     }
 
@@ -729,6 +855,7 @@ bool D3DRenderer::RenderRiver(const RenderFrame& frame, const AppConfig& config)
     const HRESULT hrPresent = swapChain_->Present(0, 0);
     if (FAILED(hrPresent)) {
         LogError("D3DRenderer", "SwapChain::Present failed: " + Logger::FormatHResult(hrPresent));
+        NoteDeviceError("RenderRiver::Present", hrPresent);
         FlushDebugMessages();
         return false;
     }
