@@ -2,7 +2,7 @@
 ; Pass /DMyAppVersion=x.y.z /DMySourceDir=<bin_dir> /O<out_dir> via ISCC.exe
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "1.0.0"
 #endif
 
 #ifndef MySourceDir
