@@ -544,7 +544,7 @@ void SettingsWindow::RecomputeLayout() {
     aboutHeroRect_ = D2D1::RectF(0, 0, 0, 0);
     if (activeTab_ == NavTab::About) {
         const float heroW = innerRight - innerLeft;
-        const float bannerH = std::clamp(heroW * 0.34f, 156.0f, 198.0f);
+        const float bannerH = std::clamp(heroW * 0.25f, 124.0f, 168.0f);
         constexpr float kAboutMetaBarH = 38.0f;
         const float heroH = bannerH + kAboutMetaBarH;
         aboutHeroRect_ = D2D1::RectF(innerLeft, y, innerRight, y + heroH);
