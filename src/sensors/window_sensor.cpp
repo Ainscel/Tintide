@@ -89,7 +89,7 @@ std::string QueryWindowClassUtf8(HWND hwnd) {
     return Logger::WideToUtf8(std::wstring_view(classBuf, static_cast<std::size_t>(classLen)));
 }
 
-bool IsRealForegroundAppWindow(HWND hwnd, HWND hostHwnd, DWORD ownPid) noexcept {
+bool IsRealForegroundAppWindow(HWND hwnd, HWND hostHwnd) noexcept {
     if (hwnd == nullptr || hwnd == hostHwnd || !::IsWindow(hwnd)) {
         return false;
     }
@@ -99,7 +99,7 @@ bool IsRealForegroundAppWindow(HWND hwnd, HWND hostHwnd, DWORD ownPid) noexcept 
 
     DWORD pid = 0;
     ::GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == 0 || pid == ownPid) {
+    if (pid == 0) {
         return false;
     }
 
@@ -164,7 +164,6 @@ struct EnumWindowsContext {
     HWND foregroundHwnd = nullptr;
     HWND movingHwnd = nullptr;
     HWND prevMaximizedHwnd = nullptr;
-    DWORD ownPid = 0;
     bool prevMaxSeenAboveDesktopShell = false;
     bool hitDesktopShell = false;
     std::vector<ObservedWindow>* outWindows = nullptr;
@@ -281,7 +280,7 @@ BOOL CALLBACK EnumTopLevelWindowsProc(HWND hwnd, LPARAM lParam) {
 
     DWORD pid = 0;
     ::GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == 0 || pid == ctx->ownPid) {
+    if (pid == 0) {
         return TRUE;
     }
 
@@ -379,7 +378,6 @@ bool WindowSensor::Start(
 
     hostHwnd_ = hostHwnd;
     taskbarHwnd_ = initialMetrics.hwnd;
-    ownPid_ = ::GetCurrentProcessId();
     coalesceTimerId_ = coalesceTimerId;
     decayTimerId_ = decayTimerId;
     settleTimerId_ = settleTimerId;
@@ -416,6 +414,9 @@ bool WindowSensor::Start(
 
     std::size_t installed = 0;
     for (std::size_t i = 0; i < kRanges.size(); ++i) {
+        // Omit WINEVENT_SKIPOWNPROCESS so Tintide's own top-level Settings window
+        // triggers dipping, snapping, maximize, and pigment sampling just like other apps.
+        // Hidden hostHwnd_ is filtered explicitly and TrayMenu is filtered via WS_EX_TOOLWINDOW.
         HWINEVENTHOOK h = ::SetWinEventHook(
             kRanges[i].minEvent,
             kRanges[i].maxEvent,
@@ -423,7 +424,7 @@ bool WindowSensor::Start(
             &WindowSensor::WinEventProc,
             0,
             0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+            WINEVENT_OUTOFCONTEXT
         );
         if (h != nullptr) {
             hooks_[i].Reset(h);
@@ -682,7 +683,6 @@ void WindowSensor::ScanNow(const char* trigger) {
     enumCtx.foregroundHwnd = ::GetForegroundWindow();
     enumCtx.movingHwnd = movingHwnd_;
     enumCtx.prevMaximizedHwnd = prevMaxHwnd;
-    enumCtx.ownPid = ownPid_;
     enumCtx.outWindows = &observed;
 
     ::EnumWindows(&EnumTopLevelWindowsProc, reinterpret_cast<LPARAM>(&enumCtx));
@@ -701,7 +701,7 @@ void WindowSensor::ScanNow(const char* trigger) {
         lastQunsQueryFailed_ = false;
     }
 
-    const bool fgIsRealApp = IsRealForegroundAppWindow(enumCtx.foregroundHwnd, hostHwnd_, ownPid_);
+    const bool fgIsRealApp = IsRealForegroundAppWindow(enumCtx.foregroundHwnd, hostHwnd_);
     const bool qunsFullscreen = ShouldSuppressForUserNotification(qunsState, fgIsRealApp);
     const double nowSec = NowSeconds();
     const DesktopClassification raw = EvaluateDesktopWindows(

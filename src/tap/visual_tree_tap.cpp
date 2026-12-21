@@ -84,8 +84,14 @@ bool IsInterestingTaskbarNode(std::string_view typeName, std::string_view elemNa
            has(n, "taskbar") ||
            has(n, "frame") ||
            has(n, "chrome") ||
+           has(n, "systemtray") ||
+           has(n, "clock") ||
+           has(n, "notify") ||
            has(t, "taskbar") ||
-           has(t, "rootgrid");
+           has(t, "rootgrid") ||
+           has(t, "systemtray") ||
+           has(t, "clock") ||
+           has(t, "textblock");
 }
 
 double ElapsedMsSinceQpc(std::int64_t startQpc) {

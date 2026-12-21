@@ -64,7 +64,6 @@ private:
 
     HWND hostHwnd_ = nullptr;
     HWND taskbarHwnd_ = nullptr;
-    DWORD ownPid_ = 0;
     UINT_PTR coalesceTimerId_ = 0;
     UINT_PTR decayTimerId_ = 0;
     UINT_PTR settleTimerId_ = 0;

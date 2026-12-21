@@ -81,11 +81,11 @@ struct EvaluatedLayer {
 };
 
 // Tunable tray readability constants (logical pixels & Rec.709 relative luminance)
-static const float kTrayFullWidthLogical  = 210.0f; // Full clamp coverage from right edge
-static const float kTrayFadeEndLogical    = 380.0f; // Soft borderless fade-out end from right edge
-static const float kTrayWhiteTextMaxLuma  = 0.44f;  // Ceiling for white taskbar text (dark system theme)
-static const float kTrayBlackTextMinLuma  = 0.66f;  // Floor for dark taskbar text (light system theme)
-static const float kTraySoftKnee          = 0.16f;  // C1-continuous soft-knee transition width
+static const float kTrayFullWidthLogical  = 150.0f; // Core tray + clock coverage from right edge
+static const float kTrayFadeEndLogical    = 255.0f; // Soft borderless fade-out end from right edge
+static const float kTrayWhiteTextMaxLuma  = 0.62f;  // Gentle ceiling for white taskbar text (dark system theme)
+static const float kTrayBlackTextMinLuma  = 0.56f;  // Gentle floor for dark taskbar text (light system theme)
+static const float kTraySoftKnee          = 0.09f;  // Tight C1-continuous soft-knee so mid-tones stay untouched
 
 VSOut VSMain(uint vid : SV_VertexID) {
     VSOut o;
@@ -356,47 +356,68 @@ float LongStream(
     return result;
 }
 
-float3 ApplyTrayLuminanceProtection(float3 col, float x) {
+float EvalTrayReadabilityMask(float x, float y) {
+    if (u_enableTrayClamp < 0.5f) {
+        return 0.0f;
+    }
+    float tbWidth = max(320.0f, u_taskbarWidthLogical);
+    float distFromRight = (1.0f - x) * tbWidth;
+
+    float fullSpan = min(kTrayFullWidthLogical, tbWidth * 0.16f);
+    float fadeSpan = max(fullSpan + 48.0f, min(kTrayFadeEndLogical, tbWidth * 0.26f));
+    float hMask = 1.0f - SafeSmoothstep(fullSpan, fadeSpan, distFromRight);
+    // Preserve bottom shoreline micro-river shimmer while covering tray icons & 2-line clock cleanly.
+    float vMask = lerp(0.32f, 1.0f, SafeSmoothstep(0.05f, 0.24f, y));
+    return hMask * vMask;
+}
+
+// Returns how strongly a pigment color conflicts with the taskbar tray text polarity (0 = harmonious, 1 = high conflict).
+float EvalTrayPigmentConflict(float3 rgb) {
+    const float3 kLumaWeights = float3(0.2126f, 0.7152f, 0.0722f);
+    float luma = dot(rgb, kLumaWeights);
+    if (u_lightTheme < 0.5f) {
+        return SafeSmoothstep(0.56f, 0.88f, luma);
+    }
+    return SafeSmoothstep(0.44f, 0.12f, luma);
+}
+
+float3 ApplyTrayLuminanceProtection(float3 col, float trayMask) {
     float3 outputCol = col;
-    if (u_enableTrayClamp >= 0.5f) {
-        float tbWidth = max(320.0f, u_taskbarWidthLogical);
-        float distFromRight = (1.0f - x) * tbWidth;
+    if (trayMask > 0.001f) {
+        const float3 kLumaWeights = float3(0.2126f, 0.7152f, 0.0722f);
+        float luma = dot(col, kLumaWeights);
+        float3 adjusted = col;
 
-        float fullSpan = min(kTrayFullWidthLogical, tbWidth * 0.22f);
-        float fadeSpan = max(fullSpan + 40.0f, min(kTrayFadeEndLogical, tbWidth * 0.36f));
-        float trayMask = 1.0f - SafeSmoothstep(fullSpan, fadeSpan, distFromRight);
-        if (trayMask > 0.001f) {
-            const float3 kLumaWeights = float3(0.2126f, 0.7152f, 0.0722f);
-            float luma = dot(col, kLumaWeights);
-            float3 adjusted = col;
+        if (u_lightTheme < 0.5f) {
+            // White taskbar text mode: only gently rein in blinding highlights while keeping water luminous.
+            float targetLuma = SoftMin(luma, kTrayWhiteTextMaxLuma, kTraySoftKnee);
+            float compress = saturate((luma - targetLuma) / max(luma, 1e-4f));
 
-            if (u_lightTheme < 0.5f) {
-                // White taskbar text mode: smoothly compress highlights below kTrayWhiteTextMaxLuma.
-                float targetLuma = SoftMin(luma, kTrayWhiteTextMaxLuma, kTraySoftKnee);
-                float compress = saturate((luma - targetLuma) / max(luma, 1e-4f));
+            // Preserve chroma slightly when darkening so bright tints stay aquatic instead of turning muddy gray.
+            float3 scaled = col * (targetLuma / max(luma, 1e-4f));
+            float scaledLuma = dot(scaled, kLumaWeights);
+            float3 chromaPreserved = saturate(lerp(float3(scaledLuma, scaledLuma, scaledLuma), scaled, 1.0f + compress * 0.22f));
 
-                float3 scaled = col * (targetLuma / max(luma, 1e-4f));
-                float3 wpDarkTone = lerp(u_wpDeep, u_wpBlue, 0.35f);
-                float wpDarkLuma = max(1e-4f, dot(wpDarkTone, kLumaWeights));
-                float3 wpMatched = saturate(wpDarkTone * (targetLuma / wpDarkLuma));
+            float3 wpDarkTone = lerp(u_wpDeep, u_wpBlue, 0.45f);
+            float wpDarkLuma = max(1e-4f, dot(wpDarkTone, kLumaWeights));
+            float3 wpMatched = saturate(wpDarkTone * (targetLuma / wpDarkLuma));
 
-                float maxC = max(col.r, max(col.g, col.b));
-                float minC = min(col.r, min(col.g, col.b));
-                float chroma = maxC - minC;
-                float achromatic = 1.0f - SafeSmoothstep(0.06f, 0.28f, chroma);
+            float maxC = max(col.r, max(col.g, col.b));
+            float minC = min(col.r, min(col.g, col.b));
+            float chroma = maxC - minC;
+            float achromatic = 1.0f - SafeSmoothstep(0.06f, 0.26f, chroma);
 
-                adjusted = lerp(scaled, wpMatched, compress * (0.18f + 0.24f * achromatic));
-            } else {
-                // Dark taskbar text mode: smoothly lift shadows above kTrayBlackTextMinLuma with a soft mist tint.
-                float targetLuma = SoftMax(luma, kTrayBlackTextMinLuma, kTraySoftKnee);
-                float3 lightMist = lerp(float3(0.95f, 0.97f, 0.99f), u_wpSkyMist, 0.22f);
-                float lightMistLuma = max(0.80f, dot(lightMist, kLumaWeights));
-                float lift = saturate((targetLuma - luma) / max(1e-4f, lightMistLuma - luma));
-                adjusted = lerp(col, lightMist, lift);
-            }
-
-            outputCol = lerp(col, adjusted, trayMask);
+            adjusted = lerp(chromaPreserved, wpMatched, compress * (0.12f + 0.16f * achromatic));
+        } else {
+            // Dark taskbar text mode: gently lift very dark shadows with a translucent sky-mist glaze.
+            float targetLuma = SoftMax(luma, kTrayBlackTextMinLuma, kTraySoftKnee);
+            float3 lightMist = lerp(float3(0.95f, 0.97f, 0.99f), u_wpSkyMist, 0.26f);
+            float lightMistLuma = max(0.80f, dot(lightMist, kLumaWeights));
+            float lift = saturate((targetLuma - luma) / max(1e-4f, lightMistLuma - luma));
+            adjusted = lerp(col, lightMist, lift);
         }
+
+        outputCol = lerp(col, adjusted, trayMask);
     }
     return outputCol;
 }
@@ -527,6 +548,9 @@ float4 PSMain(VSOut i) : SV_Target {
         );
     }
 
+    // Right-side tray readability spatial mask (computed once for fluid pigment thinning + gentle safety backstop)
+    float trayMask = EvalTrayReadabilityMask(x, y);
+
     // Layer 0: Wallpaper bottom bed + bottom micro-river internal shimmer
     float bedCurrent = ValueNoise(float2(x * 3.8f - tFlow * 0.26f, y * 1.6f));
     float3 col = lerp(u_wpDeep, u_wpBlue, saturate(0.42f + 0.36f * bedCurrent + 0.22f * y));
@@ -585,7 +609,8 @@ float4 PSMain(VSOut i) : SV_Target {
         float w = pLayers[k].wMain * leftMainWidthMul;
         if (w > 0.004f) {
             float s = LongStream(uv, tFlow, tDrift, -0.35f + pLayers[k].driftX, pLayers[k].endMainX, leftMainBaseY, 0.11f, 0.58f, 4.1f + pLayers[k].seed, 0.15f * winWidthScale, 0.64f, liftWinMain, w, waterTop, pLayers[k].follow);
-            col = lerp(col, pLayers[k].winRgb, saturate(s * 0.86f * winAlphaScale * saturate(w)));
+            float trayThin = 1.0f - 0.42f * trayMask * EvalTrayPigmentConflict(pLayers[k].winRgb);
+            col = lerp(col, pLayers[k].winRgb, saturate(s * 0.86f * winAlphaScale * saturate(w) * trayThin));
         }
     }
 
@@ -607,7 +632,8 @@ float4 PSMain(VSOut i) : SV_Target {
             float wM = sLayers[k].wMid;
             if (wM > 0.004f) {
                 float sM = LongStream(uv, tFlow, tDrift, splitX - 0.05f + sLayers[k].driftX * 0.92f, sLayers[k].endMidX, rightMidBaseY, 0.16f, 0.68f, 3.2f + sLayers[k].seed, 0.13f * winWidthScale, 0.68f, liftWinMid, wM, waterTop, sLayers[k].follow);
-                col = lerp(col, sLayers[k].midUpperRgb, saturate(sM * 0.74f * winAlphaScale * saturate(wM)));
+                float trayThinM = 1.0f - 0.30f * trayMask * EvalTrayPigmentConflict(sLayers[k].midUpperRgb);
+                col = lerp(col, sLayers[k].midUpperRgb, saturate(sM * 0.74f * winAlphaScale * saturate(wM) * trayThinM));
             }
         }
         [unroll]
@@ -615,7 +641,8 @@ float4 PSMain(VSOut i) : SV_Target {
             float wT = sLayers[k].wMain;
             if (wT > 0.004f) {
                 float sT = LongStream(uv, tFlow, tDrift, splitX - 0.08f + sLayers[k].driftX, sLayers[k].endMainX, rightMainBaseY, 0.11f, 0.60f, 4.7f + sLayers[k].seed, 0.15f * winWidthScale, 0.64f, liftWinMain, wT, waterTop, sLayers[k].follow);
-                col = lerp(col, sLayers[k].winRgb, saturate(sT * 0.86f * winAlphaScale * saturate(wT)));
+                float trayThinT = 1.0f - 0.42f * trayMask * EvalTrayPigmentConflict(sLayers[k].winRgb);
+                col = lerp(col, sLayers[k].winRgb, saturate(sT * 0.86f * winAlphaScale * saturate(wT) * trayThinT));
             }
         }
     }
@@ -657,11 +684,12 @@ float4 PSMain(VSOut i) : SV_Target {
             sideR
         );
         float seamMelt = SafeSmoothstep(0.87f, 1.0f, y) * liftWinMain * attachHere * saturate(seamStrength);
-        col = lerp(col, seamWinCol, saturate(seamMelt * 0.62f * winSeamScale));
+        float traySeamThin = 1.0f - 0.48f * trayMask * EvalTrayPigmentConflict(seamWinCol);
+        col = lerp(col, seamWinCol, saturate(seamMelt * 0.62f * winSeamScale * traySeamThin));
     }
 
-    // Right-side system tray readability protection (uniform soft-knee clamp/floor)
-    col = ApplyTrayLuminanceProtection(col, x);
+    // Right-side system tray readability protection (fluid pigment thinning + gentle hue-preserving backstop)
+    col = ApplyTrayLuminanceProtection(col, trayMask);
 
     // Presence: allow 0~5px micro-river to fade naturally to 0 in its deepest troughs
     float shorePresence = u_shoreline * SafeSmoothstep(0.008f, 0.045f, shoreH) * 0.94f;
