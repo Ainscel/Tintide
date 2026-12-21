@@ -248,6 +248,72 @@ inline void DrawInteractIcon(
     drawLineWave(halfSize * 0.38f);
 }
 
+// Interaction / Response nav icon: clean ripple pulse (center dot + concentric arcs).
+inline void DrawResponseIcon(
+    ID2D1RenderTarget* rt,
+    ID2D1Factory* factory,
+    ID2D1Brush* brush,
+    float cx,
+    float cy,
+    float halfSize
+) {
+    if (rt == nullptr || factory == nullptr || brush == nullptr) {
+        return;
+    }
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 1.8f, 1.8f), brush);
+    rt->DrawEllipse(
+        D2D1::Ellipse(D2D1::Point2F(cx, cy), halfSize * 0.56f, halfSize * 0.56f),
+        brush,
+        1.2f
+    );
+    rt->DrawEllipse(
+        D2D1::Ellipse(D2D1::Point2F(cx, cy), halfSize * 0.96f, halfSize * 0.96f),
+        brush,
+        1.1f
+    );
+}
+
+// Crisp chevron icon for collapsible section headers (right when collapsed, down when expanded).
+inline void DrawChevronIcon(
+    ID2D1RenderTarget* rt,
+    ID2D1Brush* brush,
+    float cx,
+    float cy,
+    float halfSize,
+    bool expanded
+) {
+    if (rt == nullptr || brush == nullptr) {
+        return;
+    }
+    if (expanded) {
+        rt->DrawLine(
+            D2D1::Point2F(cx - halfSize, cy - halfSize * 0.45f),
+            D2D1::Point2F(cx, cy + halfSize * 0.55f),
+            brush,
+            1.45f
+        );
+        rt->DrawLine(
+            D2D1::Point2F(cx, cy + halfSize * 0.55f),
+            D2D1::Point2F(cx + halfSize, cy - halfSize * 0.45f),
+            brush,
+            1.45f
+        );
+    } else {
+        rt->DrawLine(
+            D2D1::Point2F(cx - halfSize * 0.45f, cy - halfSize),
+            D2D1::Point2F(cx + halfSize * 0.55f, cy),
+            brush,
+            1.45f
+        );
+        rt->DrawLine(
+            D2D1::Point2F(cx + halfSize * 0.55f, cy),
+            D2D1::Point2F(cx - halfSize * 0.45f, cy + halfSize),
+            brush,
+            1.45f
+        );
+    }
+}
+
 // Advanced / Settings sliders icon.
 inline void DrawSlidersIcon(
     ID2D1RenderTarget* rt,

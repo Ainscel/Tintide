@@ -34,6 +34,7 @@ constexpr float kContentPadLeftDip = 30.0f;
 constexpr float kContentPadRightDip = 28.0f;
 constexpr float kScrollbarReserveDip = 12.0f;
 constexpr float kGroupHeaderHDip = 32.0f;
+constexpr float kCollapsibleHeaderHDip = 36.0f;
 constexpr float kGroupGapDip = 18.0f;
 constexpr float kRowHeightDip = 58.0f;
 constexpr float kResetBtnSizeDip = 24.0f;
@@ -229,10 +230,10 @@ Microsoft::WRL::ComPtr<ID2D1Bitmap> LoadAboutBannerBitmap(ID2D1RenderTarget* rt)
 
 const wchar_t* GetNavLabel(int index) noexcept {
     switch (index) {
-        case 0: return L"外观";
-        case 1: return L"交互";
-        case 2: return L"高级";
-        case 3: return L"系统";
+        case 0: return L"色彩外观";
+        case 1: return L"流动效果";
+        case 2: return L"交互响应";
+        case 3: return L"系统设置";
         case 4: return L"关于";
         default: return L"";
     }
@@ -240,11 +241,11 @@ const wchar_t* GetNavLabel(int index) noexcept {
 
 const wchar_t* GetTabSubtitle(int index) noexcept {
     switch (index) {
-        case 0: return L"调整颜色河的取色来源、丝流质感与任务栏底边表现";
-        case 1: return L"控制颜色河的流动节奏、切色防抖与窗口浸水响应";
-        case 2: return L"微调壁纸与窗口取色边界、水位阈值与丝流弯折曲线";
-        case 3: return L"管理开机自启、配置文件、诊断日志与默认参数重置";
-        case 4: return L"了解 Tintide 版本信息、开源项目仓库与自动更新";
+        case 0: return L"设置颜色来源、窗口颜色占比与任务栏文字清晰度";
+        case 1: return L"调整河流的流动速度、柔和质感与纯桌面时的底边细河";
+        case 2: return L"设置拖入窗口、鼠标划过或播放音乐时，颜色河的互动效果";
+        case 3: return L"管理开机自启、配置文件、运行日志与恢复默认";
+        case 4: return L"查看版本信息、开源仓库与软件更新";
         default: return L"";
     }
 }
@@ -431,7 +432,10 @@ void SettingsWindow::ShowOrFocus(
     const int winX = workArea.left + ((workArea.right - workArea.left) - winW) / 2;
     const int winY = workArea.top + ((workArea.bottom - workArea.top) - winH) / 2;
 
-    activeTab_ = NavTab::Appearance;
+    activeTab_ = NavTab::Color;
+    for (bool& expanded : groupExpanded_) {
+        expanded = false;
+    }
     scrollY_ = 0.0f;
     hovered_ = {};
     hoveredRowIndex_ = -1;
@@ -498,14 +502,9 @@ void SettingsWindow::SyncExternalConfig(const AppConfig& config) {
     if (draggingSliderRow_ >= 0) {
         return;
     }
-    const bool layoutChanged =
-        (config_.colorMode != config.colorMode) ||
-        (config_.enableShoreline != config.enableShoreline);
     config_ = config;
     if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
-        if (layoutChanged) {
-            RecomputeLayout();
-        }
+        RecomputeLayout();
         ::InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
@@ -520,25 +519,27 @@ void SettingsWindow::SyncUpdateStatus(const UpdateStatus& status) {
 
 void SettingsWindow::BuildRowDescriptors() {
     rows_.clear();
-    rows_.reserve(26);
+    rows_.reserve(32);
 
-    auto addSeg = [&](NavTab tab, const wchar_t* grp, SettingId id, const wchar_t* title, const wchar_t* sub, std::vector<std::wstring> opts) {
+    auto addSeg = [&](NavTab tab, const wchar_t* grp, SettingId id, const wchar_t* title, const wchar_t* sub, std::vector<std::wstring> opts, CollapsibleGroup parent = CollapsibleGroup::None) {
         RowLayout r{};
         r.tab = tab;
         r.groupTitle = grp;
         r.id = id;
         r.kind = ControlKind::Segmented;
+        r.parentGroup = parent;
         r.title = title;
         r.subtitle = sub;
         r.options = std::move(opts);
         rows_.push_back(std::move(r));
     };
-    auto addFloat = [&](NavTab tab, const wchar_t* grp, SettingId id, const wchar_t* title, const wchar_t* sub, float mn, float mx, float st) {
+    auto addFloat = [&](NavTab tab, const wchar_t* grp, SettingId id, const wchar_t* title, const wchar_t* sub, float mn, float mx, float st, CollapsibleGroup parent = CollapsibleGroup::None) {
         RowLayout r{};
         r.tab = tab;
         r.groupTitle = grp;
         r.id = id;
         r.kind = ControlKind::SliderFloat;
+        r.parentGroup = parent;
         r.title = title;
         r.subtitle = sub;
         r.minVal = mn;
@@ -546,12 +547,13 @@ void SettingsWindow::BuildRowDescriptors() {
         r.stepVal = st;
         rows_.push_back(std::move(r));
     };
-    auto addInt = [&](NavTab tab, const wchar_t* grp, SettingId id, const wchar_t* title, const wchar_t* sub, int mn, int mx) {
+    auto addInt = [&](NavTab tab, const wchar_t* grp, SettingId id, const wchar_t* title, const wchar_t* sub, int mn, int mx, CollapsibleGroup parent = CollapsibleGroup::None) {
         RowLayout r{};
         r.tab = tab;
         r.groupTitle = grp;
         r.id = id;
         r.kind = ControlKind::SliderInt;
+        r.parentGroup = parent;
         r.title = title;
         r.subtitle = sub;
         r.minVal = static_cast<float>(mn);
@@ -559,12 +561,13 @@ void SettingsWindow::BuildRowDescriptors() {
         r.stepVal = 1.0f;
         rows_.push_back(std::move(r));
     };
-    auto addRangeInt = [&](NavTab tab, const wchar_t* grp, SettingId id, const wchar_t* title, const wchar_t* sub, int mn, int mx) {
+    auto addRangeInt = [&](NavTab tab, const wchar_t* grp, SettingId id, const wchar_t* title, const wchar_t* sub, int mn, int mx, CollapsibleGroup parent = CollapsibleGroup::None) {
         RowLayout r{};
         r.tab = tab;
         r.groupTitle = grp;
         r.id = id;
         r.kind = ControlKind::RangeSliderInt;
+        r.parentGroup = parent;
         r.title = title;
         r.subtitle = sub;
         r.minVal = static_cast<float>(mn);
@@ -572,12 +575,13 @@ void SettingsWindow::BuildRowDescriptors() {
         r.stepVal = 1.0f;
         rows_.push_back(std::move(r));
     };
-    auto addToggle = [&](NavTab tab, const wchar_t* grp, SettingId id, const wchar_t* title, const wchar_t* sub, bool placeholder = false, const wchar_t* badge = L"") {
+    auto addToggle = [&](NavTab tab, const wchar_t* grp, SettingId id, const wchar_t* title, const wchar_t* sub, bool placeholder = false, const wchar_t* badge = L"", CollapsibleGroup parent = CollapsibleGroup::None) {
         RowLayout r{};
         r.tab = tab;
         r.groupTitle = grp;
         r.id = id;
         r.kind = ControlKind::Toggle;
+        r.parentGroup = parent;
         r.title = title;
         r.subtitle = sub;
         r.isPlaceholder = placeholder;
@@ -600,42 +604,55 @@ void SettingsWindow::BuildRowDescriptors() {
         r.hasReset = false;
         rows_.push_back(std::move(r));
     };
+    auto addCollapsible = [&](NavTab tab, CollapsibleGroup group, const wchar_t* title) {
+        RowLayout r{};
+        r.tab = tab;
+        r.id = SettingId::None;
+        r.kind = ControlKind::CollapsibleHeader;
+        r.collapsibleGroup = group;
+        r.title = title;
+        r.hasReset = false;
+        rows_.push_back(std::move(r));
+    };
 
-    // 1. 外观 (ColorPreset collapses when colorMode == "live"; ShorelineHeightRange collapses when !enableShoreline)
-    addSeg(NavTab::Appearance, L"配色来源", SettingId::ColorMode, L"色彩模式", L"实时取色自壁纸与当前窗口，或使用固定配色方案", {L"实时取色", L"固定配色"});
-    addSeg(NavTab::Appearance, L"", SettingId::ColorPreset, L"固定配色", L"选择固定的任务栏河流配色方案", {L"洁白", L"暖阳", L"深夜", L"薄荷"});
-    addInt(NavTab::Appearance, L"画面质感", SettingId::WindowColorPercent, L"窗口色占比", L"调节窗口色与壁纸色的编织浓淡（默认 40%）", 10, 75);
-    addFloat(NavTab::Appearance, L"", SettingId::StreamSharpness, L"丝流质感", L"柔雾融合  ↔  清晰编织", 0.00f, 1.00f, 0.02f);
-    addToggle(NavTab::Appearance, L"", SettingId::EnableShoreline, L"底边流动细河", L"纯桌面静息时在屏幕底边保留柔和起伏的细微水痕");
-    addRangeInt(NavTab::Appearance, L"", SettingId::ShorelineHeightRange, L"细河高度范围", L"同时调整桌面状态下底边细微水痕起伏的下限与上限", 0, 20);
-    addSeg(NavTab::Appearance, L"", SettingId::TrayReadabilityMode, L"托盘文字可读性保护", L"为右侧托盘文字添加柔和阴影，或轻微柔化背景亮度", {L"关闭", L"文字阴影", L"柔化色彩"});
+    // 1. 色彩外观
+    addSeg(NavTab::Color, L"颜色来源", SettingId::ColorMode, L"色彩模式", L"自动从壁纸与窗口取色，或使用固定配色", {L"实时取色", L"固定配色"});
+    addSeg(NavTab::Color, L"", SettingId::ColorPreset, L"固定配色", L"选择固定的任务栏河流配色方案", {L"洁白", L"暖阳", L"深夜", L"薄荷"});
+    addInt(NavTab::Color, L"窗口融合", SettingId::WindowColorPercent, L"窗口颜色占比", L"窗口颜色与壁纸颜色混合时的浓淡比例（默认 40%）", 10, 75);
+    addInt(NavTab::Color, L"", SettingId::ColorDebounceLevel, L"防频繁换色", L"数值越高，越不容易因页面滚动或画面微动而误换色", 0, 10);
+    addSeg(NavTab::Color, L"文字清晰度", SettingId::TrayReadabilityMode, L"托盘与时间文字保护", L"避免右侧托盘图标和时间文字在亮色背景下看不清", {L"关闭", L"文字阴影", L"柔化背景"});
+    addCollapsible(NavTab::Color, CollapsibleGroup::ColorFineTune, L"取色微调");
+    addSeg(NavTab::Color, L"", SettingId::WallpaperSampleAboveTaskbar, L"壁纸取色范围", L"取色时是否带上任务栏正上方一小条壁纸颜色", {L"仅任务栏", L"含上方边缘"}, CollapsibleGroup::ColorFineTune);
+    addSeg(NavTab::Color, L"", SettingId::WindowSampleMode, L"带边框窗口取色", L"窗口外框与内容颜色不同时，是否混入内部页面颜色", {L"边框 + 内容", L"仅取边框"}, CollapsibleGroup::ColorFineTune);
+    addSeg(NavTab::Color, L"", SettingId::WindowBorderStartPx, L"跳过窗口底边描边", L"取色时避开窗口最底端 1 像素细边，减少杂色干扰", {L"不跳过", L"跳过 1 px"}, CollapsibleGroup::ColorFineTune);
+    addFloat(NavTab::Color, L"", SettingId::WindowPigmentStartTide, L"全屏窗口色出现时机", L"涨潮超过该高度后，再开始流入窗口颜色", 0.20f, 0.70f, 0.01f, CollapsibleGroup::ColorFineTune);
 
-    // 2. 交互 (5 rows)
-    addFloat(NavTab::Interaction, L"流动节奏", SettingId::FlowSpeed, L"河流流速", L"丝流在河道内部向右缓慢流淌的速度", 0.10f, 1.00f, 0.01f);
-    addFloat(NavTab::Interaction, L"", SettingId::Laziness, L"水位涨落舒缓度", L"数值越大，涨退潮与换色过渡越舒缓", 0.40f, 1.60f, 0.02f);
-    addInt(NavTab::Interaction, L"", SettingId::ColorDebounceLevel, L"窗口内容取色延迟", L"数值越高，越不容易因窗口画面微动而频繁换色", 0, 10);
-    addFloat(NavTab::Interaction, L"水面响应", SettingId::TideSlopeWidth, L"局部水位过渡坡度", L"小窗与分屏波峰向两侧回落的舒缓宽度", 0.30f, 5.00f, 0.05f);
-    addToggle(NavTab::Interaction, L"", SettingId::EnableBowWave, L"窗口平移推动水浪效果", L"窗口伸入任务栏并左右拖动时，前进一侧的水面会微微涌起");
+    // 2. 流动效果
+    addFloat(NavTab::Flow, L"流动与质感", SettingId::FlowSpeed, L"河流流速", L"色彩丝流向右缓缓流淌的速度", 0.10f, 1.00f, 0.01f);
+    addFloat(NavTab::Flow, L"", SettingId::StreamSharpness, L"丝流质感", L"柔雾融合  ↔  清晰编织", 0.00f, 1.00f, 0.02f);
+    addFloat(NavTab::Flow, L"", SettingId::Laziness, L"涨落舒缓度", L"数值越大，水位涨退与换色过渡越从容缓慢", 0.40f, 1.60f, 0.02f);
+    addToggle(NavTab::Flow, L"纯桌面时", SettingId::EnableShoreline, L"底边流动细河", L"回到桌面时，在屏幕最底边保留一条微微起伏的细水带");
+    addRangeInt(NavTab::Flow, L"", SettingId::ShorelineHeightRange, L"细河高度范围", L"设置底边细河起伏的最低与最高高度", 0, 20);
+    addCollapsible(NavTab::Flow, CollapsibleGroup::FlowFineTune, L"流动微调");
+    addFloat(NavTab::Flow, L"", SettingId::SlopeFlowFollow, L"水流随波峰弯曲程度", L"水面起伏时，彩色丝流跟着波峰一起弯曲贴合的程度", 0.20f, 1.00f, 0.02f, CollapsibleGroup::FlowFineTune);
 
-    // 3. 高级 (6 rows)
-    addSeg(NavTab::Advanced, L"取色逻辑", SettingId::WallpaperSampleAboveTaskbar, L"壁纸取色范围", L"是否纳入任务栏正上方临近窄带作顶边衔接", {L"仅任务栏", L"含上方临近区"});
-    addSeg(NavTab::Advanced, L"", SettingId::WindowSampleMode, L"窗口带边框时取色", L"窗口外框与内部颜色不同时，决定是否带入内部内容色", {L"边框 + 内容", L"仅取边框"});
-    addSeg(NavTab::Advanced, L"", SettingId::WindowBorderStartPx, L"跳过窗口描边线", L"取色时跳过窗口最底部 1 像素描边，避免杂边干扰", {L"不跳过", L"跳过 1 px"});
-    addFloat(NavTab::Advanced, L"水位与流动", SettingId::SubmergedFullDepth, L"小窗伸入任务栏带动水位上涨", L"水位涨满所需小窗下探深度（按任务栏高度倍数计算）", 0.50f, 1.50f, 0.05f);
-    addFloat(NavTab::Advanced, L"", SettingId::WindowPigmentStartTide, L"全屏下窗口色流入时机", L"窗口最大化或分屏涨潮超过该水位后，开始流入窗口颜色", 0.20f, 0.70f, 0.01f);
-    addFloat(NavTab::Advanced, L"", SettingId::SlopeFlowFollow, L"水流线随波峰弯曲度", L"水位高低起伏时，彩色丝流跟着水面一起弯曲贴合的程度", 0.20f, 1.00f, 0.02f);
+    // 3. 交互响应
+    addToggle(NavTab::Interaction, L"窗口互动", SettingId::EnableBowWave, L"拖动窗口推起水浪", L"窗口伸入任务栏并左右拖动时，前方水面会微微涌起");
+    addFloat(NavTab::Interaction, L"", SettingId::TideSlopeWidth, L"小窗两侧水面坡度", L"小窗或分屏局部涨起时，向两侧平缓回落的宽度", 0.30f, 5.00f, 0.05f);
+    addCollapsible(NavTab::Interaction, CollapsibleGroup::WindowFineTune, L"窗口响应微调");
+    addFloat(NavTab::Interaction, L"", SettingId::SubmergedFullDepth, L"小窗涨满所需深度", L"小窗向下拖入任务栏多深时，局部水位涨满（按任务栏高度倍数计）", 0.50f, 1.50f, 0.05f, CollapsibleGroup::WindowFineTune);
 
-    // 4. 系统 (5 rows)
-    addToggle(NavTab::System, L"常规", SettingId::AutoStart, L"开机自动启动", L"登录 Windows 时自动启动");
-    addAction(NavTab::System, L"配置与日志", SettingId::OpenConfig, L"配置文件", L"编辑用户配置目录中的 config.json，保存后立即生效", L"打开文件");
-    addAction(NavTab::System, L"", SettingId::OpenLogs, L"运行日志", L"查看主程序与任务栏挂载模块的诊断日志目录", L"打开目录");
-    addToggle(NavTab::System, L"", SettingId::EnableVerboseLogs, L"详细诊断日志", L"记录窗口探测与实时取色的详细记录，仅建议排查问题时开启");
-    addAction(NavTab::System, L"重置", SettingId::ResetAll, L"恢复默认设置", L"将所有外观、交互与高级参数还原为初始默认值", L"全部恢复默认");
+    // 4. 系统设置
+    addToggle(NavTab::System, L"常规", SettingId::AutoStart, L"开机自动启动", L"登录 Windows 时自动在后台启动");
+    addAction(NavTab::System, L"配置与日志", SettingId::OpenConfig, L"配置文件", L"直接编辑 config.json，保存后立即生效", L"打开文件");
+    addAction(NavTab::System, L"", SettingId::OpenLogs, L"运行日志", L"查看程序运行与排错日志所在文件夹", L"打开目录");
+    addToggle(NavTab::System, L"", SettingId::EnableVerboseLogs, L"详细诊断日志", L"记录更详细的取色与窗口状态日志，仅排查问题时开启");
+    addAction(NavTab::System, L"重置", SettingId::ResetAll, L"恢复默认设置", L"将所有外观、流动与交互参数还原为初始值", L"全部恢复默认");
 
-    // 5. 关于 (3 rows)
+    // 5. 关于
     addAction(NavTab::About, L"项目与更新", SettingId::OpenProjectUrl, L"项目地址", L"https://github.com/Ainscel/Tintide", L"打开 GitHub", false, L"", true);
     addAction(NavTab::About, L"", SettingId::CheckUpdate, L"检查更新", L"", L"检查更新");
-    addToggle(NavTab::About, L"", SettingId::AutoCheckUpdate, L"自动检查更新", L"启动后与每 24 小时后台静默检测正式版本，不打扰日常使用");
+    addToggle(NavTab::About, L"", SettingId::AutoCheckUpdate, L"自动检查更新", L"后台静默检查新版本，不打扰日常使用");
 }
 
 void SettingsWindow::RecomputeLayout() {
@@ -679,6 +696,36 @@ void SettingsWindow::RecomputeLayout() {
             row.badgeRect = D2D1::RectF(0, 0, 0, 0);
             row.resetBtnRect = D2D1::RectF(0, 0, 0, 0);
             row.showTopDivider = false;
+            continue;
+        }
+
+        if (row.kind == ControlKind::CollapsibleHeader) {
+            if (!firstGroup) {
+                y += kGroupGapDip;
+            }
+            firstGroup = false;
+            row.groupHeaderRect = D2D1::RectF(0, 0, 0, 0);
+            row.showTopDivider = false;
+            row.rowRect = D2D1::RectF(innerLeft, y, innerRight, y + kCollapsibleHeaderHDip);
+            row.controlRect = row.rowRect;
+            row.valueRect = D2D1::RectF(0, 0, 0, 0);
+            row.resetBtnRect = D2D1::RectF(0, 0, 0, 0);
+            const bool expanded = groupExpanded_[static_cast<int>(row.collapsibleGroup)];
+            if (!expanded && IsGroupModified(row.collapsibleGroup)) {
+                const float midY = y + kCollapsibleHeaderHDip * 0.5f;
+                const float badgeW = 48.0f;
+                const float badgeH = 20.0f;
+                row.badgeRect = D2D1::RectF(
+                    innerRight - badgeW - 6.0f,
+                    midY - badgeH * 0.5f,
+                    innerRight - 6.0f,
+                    midY + badgeH * 0.5f
+                );
+            } else {
+                row.badgeRect = D2D1::RectF(0, 0, 0, 0);
+            }
+            y += kCollapsibleHeaderHDip;
+            prevRowInSameGroup = false;
             continue;
         }
 
@@ -816,13 +863,45 @@ bool SettingsWindow::IsRowVisible(const RowLayout& row) const noexcept {
     if (row.tab != activeTab_) {
         return false;
     }
+    if (row.parentGroup != CollapsibleGroup::None &&
+        !groupExpanded_[static_cast<int>(row.parentGroup)]) {
+        return false;
+    }
     if (row.id == SettingId::ColorPreset && config_.colorMode != "preset") {
+        return false;
+    }
+    if (config_.colorMode == "preset" &&
+        (row.id == SettingId::ColorDebounceLevel ||
+         row.id == SettingId::WallpaperSampleAboveTaskbar ||
+         row.id == SettingId::WindowSampleMode ||
+         row.id == SettingId::WindowBorderStartPx)) {
         return false;
     }
     if (row.id == SettingId::ShorelineHeightRange && !config_.enableShoreline) {
         return false;
     }
     return true;
+}
+
+bool SettingsWindow::IsGroupModified(CollapsibleGroup group) const noexcept {
+    if (group == CollapsibleGroup::None) {
+        return false;
+    }
+    for (const RowLayout& r : rows_) {
+        if (r.parentGroup != group || !r.hasReset) {
+            continue;
+        }
+        if (config_.colorMode == "preset" &&
+            (r.id == SettingId::WallpaperSampleAboveTaskbar ||
+             r.id == SettingId::WindowSampleMode ||
+             r.id == SettingId::WindowBorderStartPx)) {
+            continue;
+        }
+        if (IsRowModified(r.id)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool SettingsWindow::IsRowModified(SettingId id) const noexcept {
@@ -1565,7 +1644,7 @@ void SettingsWindow::Render() {
         switch (i) {
             case 0: ui::DrawAppearanceIcon(renderTarget_.Get(), d2dFactory_.Get(), brush.Get(), iconCx, iconCy, 6.2f); break;
             case 1: ui::DrawInteractIcon(renderTarget_.Get(), d2dFactory_.Get(), brush.Get(), iconCx, iconCy, 6.0f); break;
-            case 2: ui::DrawSlidersIcon(renderTarget_.Get(), brush.Get(), iconCx, iconCy, 5.8f); break;
+            case 2: ui::DrawResponseIcon(renderTarget_.Get(), d2dFactory_.Get(), brush.Get(), iconCx, iconCy, 6.0f); break;
             case 3: ui::DrawSystemIcon(renderTarget_.Get(), brush.Get(), iconCx, iconCy, 5.8f); break;
             case 4: ui::DrawAboutIcon(renderTarget_.Get(), brush.Get(), iconCx, iconCy, 6.0f); break;
             default: break;
@@ -1787,6 +1866,54 @@ void SettingsWindow::Render() {
     for (int i = 0; i < static_cast<int>(rows_.size()); ++i) {
         const RowLayout& row = rows_[i];
         if (!IsRowVisible(row)) {
+            continue;
+        }
+
+        if (row.kind == ControlKind::CollapsibleHeader) {
+            const bool expanded = groupExpanded_[static_cast<int>(row.collapsibleGroup)];
+            const bool isHot = (hovered_.zone == HitZone::RowControl && hovered_.index == i);
+            const D2D1_RECT_F bgRect = D2D1::RectF(
+                row.rowRect.left - 6.0f,
+                row.rowRect.top + 2.0f,
+                row.rowRect.right + 6.0f,
+                row.rowRect.bottom - 2.0f
+            );
+            if (isHot) {
+                brush->SetColor(pal.itemHover);
+                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(bgRect, 6.0f, 6.0f), brush.Get());
+            }
+
+            const float midY = (row.rowRect.top + row.rowRect.bottom) * 0.5f;
+            brush->SetColor((expanded || isHot) ? pal.textPrimary : pal.textSecondary);
+            ui::DrawChevronIcon(
+                renderTarget_.Get(),
+                brush.Get(),
+                row.rowRect.left + 6.0f,
+                midY,
+                3.6f,
+                expanded
+            );
+            renderTarget_->DrawTextW(
+                row.title.c_str(),
+                static_cast<UINT32>(row.title.size()),
+                groupFormat_.Get(),
+                D2D1::RectF(row.rowRect.left + 18.0f, row.rowRect.top, row.rowRect.right - 60.0f, row.rowRect.bottom),
+                brush.Get()
+            );
+
+            if (!expanded && row.badgeRect.right > row.badgeRect.left) {
+                brush->SetColor(pal.badgeBg);
+                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(row.badgeRect, 10.0f, 10.0f), brush.Get());
+                brush->SetColor(pal.textSecondary);
+                const wchar_t* modLabel = L"已调整";
+                renderTarget_->DrawTextW(
+                    modLabel,
+                    static_cast<UINT32>(::wcslen(modLabel)),
+                    centerSmallFormat_.Get(),
+                    row.badgeRect,
+                    brush.Get()
+                );
+            }
             continue;
         }
 
@@ -2217,7 +2344,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (dipX >= kSidebarWidthDip && dipY >= kPageHeaderHeightDip) {
                 const float contentY = dipY - kPageHeaderHeightDip + scrollY_;
                 for (int i = 0; i < static_cast<int>(rows_.size()); ++i) {
-                    if (rows_[i].tab == activeTab_ && PointInRect(dipX, contentY, rows_[i].rowRect)) {
+                    if (IsRowVisible(rows_[i]) && PointInRect(dipX, contentY, rows_[i].rowRect)) {
                         nextHoverRow = i;
                         break;
                     }
@@ -2290,6 +2417,13 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     ApplySegmentClick(hit.index, hit.segmentIndex);
                 } else if (row.kind == ControlKind::ActionButton) {
                     TriggerActionClick(row.id);
+                } else if (row.kind == ControlKind::CollapsibleHeader) {
+                    const int groupIdx = static_cast<int>(row.collapsibleGroup);
+                    if (groupIdx > 0 && groupIdx < 4) {
+                        groupExpanded_[groupIdx] = !groupExpanded_[groupIdx];
+                        RecomputeLayout();
+                        ::InvalidateRect(hwnd, nullptr, FALSE);
+                    }
                 }
                 return 0;
             }

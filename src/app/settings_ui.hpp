@@ -60,11 +60,18 @@ public:
 
 private:
     enum class NavTab : int {
-        Appearance = 0,
-        Interaction = 1,
-        Advanced = 2,
+        Color = 0,
+        Flow = 1,
+        Interaction = 2,
         System = 3,
         About = 4
+    };
+
+    enum class CollapsibleGroup : int {
+        None = 0,
+        ColorFineTune = 1,
+        FlowFineTune = 2,
+        WindowFineTune = 3
     };
 
     enum class ControlKind {
@@ -73,47 +80,51 @@ private:
         RangeSliderInt,
         Toggle,
         Segmented,
-        ActionButton
+        ActionButton,
+        CollapsibleHeader
     };
 
     enum class SettingId {
-        // Appearance
+        None,
+        // 色彩外观
         ColorMode,
         ColorPreset,
         WindowColorPercent,
-        StreamSharpness,
-        EnableShoreline,
-        ShorelineHeightRange,
-        TrayReadabilityMode,
-        // Interaction
-        FlowSpeed,
-        Laziness,
         ColorDebounceLevel,
-        TideSlopeWidth,
-        EnableBowWave,
-        // Advanced
+        TrayReadabilityMode,
         WallpaperSampleAboveTaskbar,
         WindowSampleMode,
         WindowBorderStartPx,
-        SubmergedFullDepth,
         WindowPigmentStartTide,
+        // 流动效果
+        FlowSpeed,
+        StreamSharpness,
+        Laziness,
+        EnableShoreline,
+        ShorelineHeightRange,
         SlopeFlowFollow,
-        // System
+        // 交互响应
+        EnableBowWave,
+        TideSlopeWidth,
+        SubmergedFullDepth,
+        // 系统设置
         AutoStart,
         OpenConfig,
         OpenLogs,
         EnableVerboseLogs,
         ResetAll,
-        // About
+        // 关于
         OpenProjectUrl,
         CheckUpdate,
         AutoCheckUpdate
     };
 
     struct RowLayout {
-        NavTab tab = NavTab::Appearance;
+        NavTab tab = NavTab::Color;
         SettingId id = SettingId::FlowSpeed;
         ControlKind kind = ControlKind::SliderFloat;
+        CollapsibleGroup collapsibleGroup = CollapsibleGroup::None; // Non-None for CollapsibleHeader rows
+        CollapsibleGroup parentGroup = CollapsibleGroup::None;      // Non-None for rows nested inside a collapsible group
         std::wstring groupTitle;   // Non-empty starts a new visual section group
         std::wstring title;
         std::wstring subtitle;
@@ -162,6 +173,7 @@ private:
     void Render();
 
     [[nodiscard]] bool IsRowVisible(const RowLayout& row) const noexcept;
+    [[nodiscard]] bool IsGroupModified(CollapsibleGroup group) const noexcept;
     [[nodiscard]] bool IsRowModified(SettingId id) const noexcept;
     [[nodiscard]] bool AnySettingModified() const noexcept;
     [[nodiscard]] float GetRowNumericValue(SettingId id) const noexcept;
@@ -189,7 +201,8 @@ private:
     float clientWidthDip_ = 820.0f;
     float clientHeightDip_ = 540.0f;
     bool lightTheme_ = true;
-    NavTab activeTab_ = NavTab::Appearance;
+    NavTab activeTab_ = NavTab::Color;
+    bool groupExpanded_[4]{false, false, false, false};
 
     AppConfig config_{};
     UpdateStatus updateStatus_{};
