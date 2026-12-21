@@ -1644,7 +1644,7 @@ void SettingsWindow::Render() {
     if (activeTab_ == NavTab::About) {
         const D2D1_RECT_F& hr = aboutHeroRect_;
         constexpr float kAboutMetaBarH = 38.0f;
-        const wchar_t* tagline = L"面向 Windows 11 的任务栏动态颜料河视觉伴侣";
+        const wchar_t* tagline = L"面向Windows11的轻量任务栏颜色流动视效工具";
 
         if (aboutBannerBitmap_) {
             const D2D1_RECT_F bannerRect = D2D1::RectF(hr.left, hr.top, hr.right, hr.bottom - kAboutMetaBarH);
