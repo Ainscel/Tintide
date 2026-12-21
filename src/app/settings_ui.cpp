@@ -3,7 +3,9 @@
 #include "app/resource.h"
 #include "app/ui_theme.hpp"
 #include "core/logger.hpp"
+#include "core/raii.hpp"
 
+#include <wincodec.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -48,6 +50,77 @@ bool PointInRect(float x, float y, const D2D1_RECT_F& r) noexcept {
 
 bool NearlyEqual(float a, float b, float eps = 0.004f) noexcept {
     return std::abs(a - b) <= eps;
+}
+
+Microsoft::WRL::ComPtr<ID2D1Bitmap> LoadBrandLogoBitmap(ID2D1RenderTarget* rt) {
+    if (rt == nullptr) {
+        return nullptr;
+    }
+
+    constexpr int kLogoIconSizePx = 128;
+    UniqueIcon icon(static_cast<HICON>(::LoadImageW(
+        ::GetModuleHandleW(nullptr),
+        MAKEINTRESOURCEW(IDI_TINTIDE_APP),
+        IMAGE_ICON,
+        kLogoIconSizePx,
+        kLogoIconSizePx,
+        LR_DEFAULTCOLOR
+    )));
+    if (!icon) {
+        LogWarn(
+            "SettingsUI",
+            "LoadImageW(IDI_TINTIDE_APP, 128px) for brand logo failed: " +
+                Logger::FormatWin32Error(::GetLastError())
+        );
+        return nullptr;
+    }
+
+    Microsoft::WRL::ComPtr<IWICImagingFactory> wicFactory;
+    HRESULT hr = ::CoCreateInstance(
+        CLSID_WICImagingFactory,
+        nullptr,
+        CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(wicFactory.GetAddressOf())
+    );
+    if (FAILED(hr) || !wicFactory) {
+        LogWarn("SettingsUI", "CoCreateInstance(CLSID_WICImagingFactory) failed: " + Logger::FormatHResult(hr));
+        return nullptr;
+    }
+
+    Microsoft::WRL::ComPtr<IWICBitmap> wicBitmap;
+    hr = wicFactory->CreateBitmapFromHICON(icon.Get(), wicBitmap.GetAddressOf());
+    if (FAILED(hr) || !wicBitmap) {
+        LogWarn("SettingsUI", "IWICImagingFactory::CreateBitmapFromHICON failed: " + Logger::FormatHResult(hr));
+        return nullptr;
+    }
+
+    Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+    hr = wicFactory->CreateFormatConverter(converter.GetAddressOf());
+    if (FAILED(hr) || !converter) {
+        LogWarn("SettingsUI", "IWICImagingFactory::CreateFormatConverter failed: " + Logger::FormatHResult(hr));
+        return nullptr;
+    }
+
+    hr = converter->Initialize(
+        wicBitmap.Get(),
+        GUID_WICPixelFormat32bppPBGRA,
+        WICBitmapDitherTypeNone,
+        nullptr,
+        0.0,
+        WICBitmapPaletteTypeMedianCut
+    );
+    if (FAILED(hr)) {
+        LogWarn("SettingsUI", "IWICFormatConverter::Initialize(32bppPBGRA) failed: " + Logger::FormatHResult(hr));
+        return nullptr;
+    }
+
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> d2dBitmap;
+    hr = rt->CreateBitmapFromWicBitmap(converter.Get(), nullptr, d2dBitmap.GetAddressOf());
+    if (FAILED(hr) || !d2dBitmap) {
+        LogWarn("SettingsUI", "ID2D1RenderTarget::CreateBitmapFromWicBitmap failed: " + Logger::FormatHResult(hr));
+        return nullptr;
+    }
+    return d2dBitmap;
 }
 
 const wchar_t* GetNavLabel(int index) noexcept {
@@ -1024,10 +1097,17 @@ bool SettingsWindow::EnsureGraphicsResources() {
         renderTarget_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
         renderTarget_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
     }
+
+    if (!brandLogoBitmap_ && !brandLogoLoadAttempted_) {
+        brandLogoLoadAttempted_ = true;
+        brandLogoBitmap_ = LoadBrandLogoBitmap(renderTarget_.Get());
+    }
     return true;
 }
 
 void SettingsWindow::DiscardGraphicsResources() {
+    brandLogoBitmap_.Reset();
+    brandLogoLoadAttempted_ = false;
     renderTarget_.Reset();
     brandTitleFormat_.Reset();
     pageTitleFormat_.Reset();
@@ -1065,7 +1145,16 @@ void SettingsWindow::Render() {
     renderTarget_->FillRectangle(D2D1::RectF(0.0f, 0.0f, kSidebarWidthDip, clientHeightDip_), brush.Get());
 
     // Brand mark & version at top-left
-    ui::DrawBrandWaveMark(renderTarget_.Get(), d2dFactory_.Get(), brush.Get(), 18.0f, 18.0f, 28.0f);
+    if (brandLogoBitmap_) {
+        renderTarget_->DrawBitmap(
+            brandLogoBitmap_.Get(),
+            D2D1::RectF(18.0f, 18.0f, 46.0f, 46.0f),
+            1.0f,
+            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
+        );
+    } else {
+        ui::DrawBrandWaveMark(renderTarget_.Get(), d2dFactory_.Get(), brush.Get(), 18.0f, 18.0f, 28.0f);
+    }
     brush->SetColor(pal.textPrimary);
     const wchar_t* brandName = L"Tintide";
     renderTarget_->DrawTextW(
@@ -1191,7 +1280,16 @@ void SettingsWindow::Render() {
     // About Hero Block (flat minimalist)
     if (activeTab_ == NavTab::About) {
         const D2D1_RECT_F& hr = aboutHeroRect_;
-        ui::DrawBrandWaveMark(renderTarget_.Get(), d2dFactory_.Get(), brush.Get(), hr.left, hr.top + 12.0f, 46.0f);
+        if (brandLogoBitmap_) {
+            renderTarget_->DrawBitmap(
+                brandLogoBitmap_.Get(),
+                D2D1::RectF(hr.left, hr.top + 12.0f, hr.left + 46.0f, hr.top + 58.0f),
+                1.0f,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
+            );
+        } else {
+            ui::DrawBrandWaveMark(renderTarget_.Get(), d2dFactory_.Get(), brush.Get(), hr.left, hr.top + 12.0f, 46.0f);
+        }
 
         const float textX = hr.left + 60.0f;
         brush->SetColor(pal.textPrimary);
@@ -1469,6 +1567,8 @@ void SettingsWindow::Render() {
 
     const HRESULT hr = renderTarget_->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) {
+        brandLogoBitmap_.Reset();
+        brandLogoLoadAttempted_ = false;
         renderTarget_.Reset();
     }
 }
