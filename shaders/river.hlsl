@@ -83,9 +83,9 @@ struct EvaluatedLayer {
 // Tunable tray readability constants (logical pixels & Rec.709 relative luminance)
 static const float kTrayFullWidthLogical  = 145.0f; // Core tray + clock coverage from right edge
 static const float kTrayFadeEndLogical    = 245.0f; // Soft borderless fade-out end from right edge
-static const float kTrayWhiteTextMaxLuma  = 0.74f;  // Whisper-light ceiling for white taskbar text (dark system theme)
-static const float kTrayBlackTextMinLuma  = 0.48f;  // Whisper-light floor for dark taskbar text (light system theme)
-static const float kTraySoftKnee          = 0.06f;  // Tight C1-continuous soft-knee so normal tones stay 100% untouched
+static const float kTrayWhiteTextMaxLuma  = 0.68f;  // Center-band ceiling for white taskbar text (dark system theme)
+static const float kTrayBlackTextMinLuma  = 0.52f;  // Center-band floor for dark taskbar text (light system theme)
+static const float kTraySoftKnee          = 0.07f;  // Tight C1-continuous soft-knee so normal tones stay untouched
 
 VSOut VSMain(uint vid : SV_VertexID) {
     VSOut o;
@@ -366,10 +366,11 @@ float EvalTrayReadabilityMask(float x, float y) {
     float fullSpan = min(kTrayFullWidthLogical, tbWidth * 0.15f);
     float fadeSpan = max(fullSpan + 48.0f, min(kTrayFadeEndLogical, tbWidth * 0.25f));
     float hMask = 1.0f - SafeSmoothstep(fullSpan, fadeSpan, distFromRight);
-    // Preserve bottom shoreline shimmer and soften top window seam so bright windows never show a gray step.
-    float bottomEase = lerp(0.25f, 1.0f, SafeSmoothstep(0.06f, 0.24f, y));
-    float topEase    = 1.0f - 0.55f * SafeSmoothstep(0.84f, 1.0f, y);
-    return hMask * bottomEase * topEase;
+    // Vertical center-weighted bell curve: full protection along the middle icon/clock band (y in [0.40, 0.62]),
+    // tapering smoothly to 0 toward both the bottom shoreline (y <= 0.10) and top window seam (y >= 0.92).
+    float bottomRise = SafeSmoothstep(0.10f, 0.40f, y);
+    float topFall    = 1.0f - SafeSmoothstep(0.62f, 0.92f, y);
+    return hMask * bottomRise * topFall;
 }
 
 // Returns how strongly a pigment color conflicts with the taskbar tray text polarity (0 = harmonious, 1 = high conflict).
@@ -390,10 +391,10 @@ float3 ApplyTrayLuminanceProtection(float3 col, float trayMask) {
         float3 adjusted = col;
 
         if (u_lightTheme < 0.5f) {
-            // White taskbar text mode: whisper-light glare softening so cream/white stays clean, never muddy gray.
+            // White taskbar text mode: full gentle protection in center band, zero darkening at top/bottom edges.
             float targetLuma = SoftMin(luma, kTrayWhiteTextMaxLuma, kTraySoftKnee);
             float rawCompress = saturate((luma - targetLuma) / max(luma, 1e-4f));
-            float gentleLuma = lerp(luma, targetLuma, 0.58f);
+            float gentleLuma = lerp(luma, targetLuma, 0.72f);
 
             float3 scaled = col * (gentleLuma / max(luma, 1e-4f));
             float scaledLuma = dot(scaled, kLumaWeights);
@@ -405,9 +406,9 @@ float3 ApplyTrayLuminanceProtection(float3 col, float trayMask) {
 
             adjusted = lerp(chromaPreserved, wpMatched, rawCompress * 0.10f);
         } else {
-            // Dark taskbar text mode: whisper-light shadow lift with a translucent sky-mist glaze.
+            // Dark taskbar text mode: full gentle shadow lift in center band, zero wash-out at top/bottom edges.
             float targetLuma = SoftMax(luma, kTrayBlackTextMinLuma, kTraySoftKnee);
-            float gentleLuma = lerp(luma, targetLuma, 0.58f);
+            float gentleLuma = lerp(luma, targetLuma, 0.72f);
             float3 lightMist = lerp(float3(0.95f, 0.97f, 0.99f), u_wpSkyMist, 0.28f);
             float lightMistLuma = max(0.80f, dot(lightMist, kLumaWeights));
             float lift = saturate((gentleLuma - luma) / max(1e-4f, lightMistLuma - luma));
