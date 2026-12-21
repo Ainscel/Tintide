@@ -324,6 +324,7 @@ void TrayIcon::Shutdown() {
     installed_ = false;
     activeIcon_.Reset();
     pausedIcon_.Reset();
+    availableUpdateTag_.clear();
     hostHwnd_ = nullptr;
     callbackMsg_ = 0;
     callbacks_ = {};
@@ -358,7 +359,8 @@ bool TrayIcon::AddIconToShell() {
     nid.hIcon = paused_
         ? (pausedIcon_ ? pausedIcon_.Get() : ::LoadIconW(nullptr, IDI_APPLICATION))
         : (activeIcon_ ? activeIcon_.Get() : ::LoadIconW(nullptr, IDI_APPLICATION));
-    CopyTipText(nid, paused_ ? L"Tintide — 已暂停" : L"Tintide");
+    const std::wstring tipText = BuildTooltipText();
+    CopyTipText(nid, tipText.c_str());
 
     if (!::Shell_NotifyIconW(NIM_ADD, &nid)) {
         LogError("Tray", "Shell_NotifyIconW(NIM_ADD) failed: " + Logger::FormatWin32Error(::GetLastError()));
@@ -388,13 +390,24 @@ bool TrayIcon::UpdateShellIconAndTip() {
     nid.hIcon = paused_
         ? (pausedIcon_ ? pausedIcon_.Get() : ::LoadIconW(nullptr, IDI_APPLICATION))
         : (activeIcon_ ? activeIcon_.Get() : ::LoadIconW(nullptr, IDI_APPLICATION));
-    CopyTipText(nid, paused_ ? L"Tintide — 已暂停" : L"Tintide");
+    const std::wstring tipText = BuildTooltipText();
+    CopyTipText(nid, tipText.c_str());
 
     if (!::Shell_NotifyIconW(NIM_MODIFY, &nid)) {
         LogWarn("Tray", "Shell_NotifyIconW(NIM_MODIFY) failed: " + Logger::FormatWin32Error(::GetLastError()));
         return false;
     }
     return true;
+}
+
+std::wstring TrayIcon::BuildTooltipText() const {
+    if (!availableUpdateTag_.empty()) {
+        if (paused_) {
+            return L"Tintide — 已暂停（发现新版本 " + availableUpdateTag_ + L"）";
+        }
+        return L"Tintide — 发现新版本 " + availableUpdateTag_;
+    }
+    return paused_ ? L"Tintide — 已暂停" : L"Tintide";
 }
 
 bool TrayIcon::Rebuild() {
@@ -414,6 +427,14 @@ void TrayIcon::SetPaused(bool paused) {
         return;
     }
     paused_ = paused;
+    UpdateShellIconAndTip();
+}
+
+void TrayIcon::SetAvailableUpdateVersion(const std::wstring& versionTag) {
+    if (availableUpdateTag_ == versionTag) {
+        return;
+    }
+    availableUpdateTag_ = versionTag;
     UpdateShellIconAndTip();
 }
 

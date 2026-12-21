@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/updater.hpp"
 #include "core/config.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -28,6 +29,9 @@ struct SettingsUiCallbacks {
     std::function<void()> onOpenConfigFile;
     std::function<void()> onOpenLogDir;
     std::function<void()> onOpenProjectUrl;
+    std::function<void()> onCheckUpdate;
+    std::function<void()> onDownloadAndInstallUpdate;
+    std::function<void()> onInstallReadyUpdate;
 };
 
 // Lightweight on-demand Direct2D/DirectWrite Settings Window (modern flat light style,
@@ -44,11 +48,13 @@ public:
         HWND ownerHwnd,
         const AppConfig& initialConfig,
         bool lightTheme,
+        const UpdateStatus& initialUpdateStatus,
         SettingsUiCallbacks callbacks
     );
     void Close();
     void SetLightTheme(bool lightTheme);
     void SyncExternalConfig(const AppConfig& config);
+    void SyncUpdateStatus(const UpdateStatus& status);
 
     [[nodiscard]] bool IsOpen() const noexcept { return hwnd_ != nullptr; }
 
@@ -97,8 +103,8 @@ private:
         ResetAll,
         // About
         OpenProjectUrl,
-        CheckUpdatePlaceholder,
-        AutoUpdatePlaceholder
+        CheckUpdate,
+        AutoCheckUpdate
     };
 
     struct RowLayout {
@@ -180,6 +186,7 @@ private:
     NavTab activeTab_ = NavTab::Appearance;
 
     AppConfig config_{};
+    UpdateStatus updateStatus_{};
     bool autoStartEnabled_ = false;
     bool dirtySave_ = false;
 

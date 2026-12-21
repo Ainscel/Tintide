@@ -6,6 +6,7 @@
 #include <Windows.h>
 
 #include <functional>
+#include <string>
 
 namespace tintide {
 
@@ -31,6 +32,7 @@ public:
 
     bool Rebuild();
     void SetPaused(bool paused);
+    void SetAvailableUpdateVersion(const std::wstring& versionTag);
     void SetLightTheme(bool lightTheme);
     void UpdateDpi(UINT dpi);
 
@@ -44,6 +46,7 @@ private:
     void RebuildIconsForDpi(UINT dpi);
     bool AddIconToShell();
     bool UpdateShellIconAndTip();
+    [[nodiscard]] std::wstring BuildTooltipText() const;
     void ShowContextMenu(POINT anchorPt);
 
     HWND hostHwnd_ = nullptr;
@@ -52,6 +55,7 @@ private:
     bool installed_ = false;
     bool paused_ = false;
     bool lightTheme_ = false;
+    std::wstring availableUpdateTag_;
 
     UniqueIcon activeIcon_;
     UniqueIcon pausedIcon_;

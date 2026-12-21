@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.26)
-project(Tintide VERSION 0.1.0 LANGUAGES CXX)
+project(Tintide VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -124,6 +124,15 @@ target_link_libraries(tintide_palette_extractor PUBLIC tintide_core_types)
 tintide_apply_warnings(tintide_palette_extractor)
 
 # ---------------------------------------------------------------------------
+# 2e. Pure C++20 GitHub Releases update logic (ZERO Windows headers)
+# ---------------------------------------------------------------------------
+add_library(tintide_update_logic STATIC
+  src/core/update_logic.cpp
+)
+target_link_libraries(tintide_update_logic PUBLIC tintide_core_types)
+tintide_apply_warnings(tintide_update_logic)
+
+# ---------------------------------------------------------------------------
 # 3. Host structured logger & Win32 RAII helpers
 # ---------------------------------------------------------------------------
 add_library(tintide_logger STATIC
@@ -184,6 +193,7 @@ add_executable(Tintide WIN32
   src/app/tap_bridge.cpp
   src/app/tray.cpp
   src/app/tray_menu.cpp
+  src/app/updater.cpp
   src/core/file_watcher.cpp
   src/render/d3d_renderer.cpp
   src/render/frame_pacer.cpp
@@ -203,8 +213,10 @@ target_link_libraries(Tintide PRIVATE
   tintide_config_codec
   tintide_window_classifier
   tintide_palette_extractor
+  tintide_update_logic
   tintide_logger
   advapi32.lib
+  bcrypt.lib
   d2d1.lib
   d3d11.lib
   d3dcompiler.lib
@@ -221,6 +233,7 @@ target_link_libraries(Tintide PRIVATE
   user32.lib
   windowscodecs.lib
   windowsapp.lib
+  winhttp.lib
   wtsapi32.lib
 )
 target_link_options(Tintide PRIVATE
@@ -301,3 +314,11 @@ target_link_libraries(recovery_tests PRIVATE tintide_core_types)
 tintide_apply_warnings(recovery_tests)
 
 add_test(NAME recovery_tests COMMAND recovery_tests)
+
+add_executable(update_tests
+  tests/update_tests.cpp
+)
+target_link_libraries(update_tests PRIVATE tintide_update_logic)
+tintide_apply_warnings(update_tests)
+
+add_test(NAME update_tests COMMAND update_tests)

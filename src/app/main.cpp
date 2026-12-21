@@ -4,6 +4,7 @@
 #include "app/startup_manager.hpp"
 #include "app/tap_bridge.hpp"
 #include "app/tray.hpp"
+#include "app/updater.hpp"
 #include "core/app_paths.hpp"
 #include "core/display_recovery.hpp"
 #include "core/logger.hpp"
@@ -52,6 +53,7 @@ constexpr UINT kMsgConfigChanged = WM_APP + 4;
 constexpr UINT kMsgRenderRecoveryNeeded = WM_APP + 5;
 constexpr UINT kMsgShowSettings = WM_APP + 6;
 constexpr UINT kMsgQuitRequest = WM_APP + 7;
+constexpr UINT kMsgUpdateStatusChanged = WM_APP + 8;
 
 constexpr UINT_PTR kTimerRemount = 1;
 constexpr UINT_PTR kTimerSensorCoalesce = 2;
@@ -60,9 +62,12 @@ constexpr UINT_PTR kTimerQunsRecheck = 4;
 constexpr UINT_PTR kTimerSensorSettle = 5;
 constexpr UINT_PTR kTimerGeometrySettle = 6;
 constexpr UINT_PTR kTimerRenderRecovery = 7;
+constexpr UINT_PTR kTimerAutoUpdateCheck = 8;
 
 constexpr int kMaxRemountAttempts = 25;
 constexpr UINT kQunsRecheckIntervalMs = 400;
+constexpr UINT kStartupAutoUpdateDelayMs = 15000;
+constexpr UINT kPeriodicAutoUpdateIntervalMs = 24u * 60u * 60u * 1000u;
 
 // Official Windows SDK GUID_CONSOLE_DISPLAY_STATE {6fe69556-704a-47a0-8f24-c28d936fda47}
 constexpr GUID kGuidConsoleDisplayState = {
@@ -261,6 +266,8 @@ struct HostContext {
     tintide::ConfigStore* configStore = nullptr;
     tintide::TrayIcon trayIcon;
     tintide::SettingsWindow settingsWindow;
+    tintide::Updater updater;
+    tintide::UpdateStatus latestUpdateStatus{};
     std::function<void()> onShowSettings;
     tintide::sensors::DesktopClassification latestClassification{};
     tintide::SuppressionFlags suppression{};
@@ -268,6 +275,9 @@ struct HostContext {
     tintide::RecoveryBackoff recoveryBackoff{};
     bool qunsRecheckTimerArmed = false;
     bool renderRecoveryTimerArmed = false;
+    bool autoUpdateTimerArmed = false;
+    bool autoUpdateInitialCheckDone = false;
+    bool deferredAutoUpdateCheck = false;
     int remountAttemptsRemaining = 0;
     bool shutdownTapOnExit = false;
     std::atomic<bool> renderRecoveryPending{false};
@@ -319,6 +329,38 @@ void UpdateQunsRecheckTimer(HWND hwnd, HostContext& ctx) {
     } else if (!needed && ctx.qunsRecheckTimerArmed) {
         ::KillTimer(hwnd, kTimerQunsRecheck);
         ctx.qunsRecheckTimerArmed = false;
+    }
+}
+
+void SyncAutoUpdateTimer(HWND hwnd, HostContext& ctx, bool enabled) {
+    if (hwnd == nullptr) {
+        return;
+    }
+    if (enabled) {
+        if (!ctx.autoUpdateTimerArmed) {
+            const UINT delayMs = ctx.autoUpdateInitialCheckDone
+                ? kPeriodicAutoUpdateIntervalMs
+                : kStartupAutoUpdateDelayMs;
+            if (::SetTimer(hwnd, kTimerAutoUpdateCheck, delayMs, nullptr) != 0) {
+                ctx.autoUpdateTimerArmed = true;
+                tintide::LogInfo(
+                    "Main",
+                    "Armed automatic update check timer (delay=" + std::to_string(delayMs) + " ms)."
+                );
+            } else {
+                tintide::LogWarn(
+                    "Main",
+                    "Failed to arm automatic update check timer: " + tintide::Logger::FormatWin32Error(::GetLastError())
+                );
+            }
+        }
+    } else {
+        if (ctx.autoUpdateTimerArmed) {
+            ::KillTimer(hwnd, kTimerAutoUpdateCheck);
+            ctx.autoUpdateTimerArmed = false;
+            tintide::LogInfo("Main", "Disarmed automatic update check timer (autoCheckUpdate=false).");
+        }
+        ctx.deferredAutoUpdateCheck = false;
     }
 }
 
@@ -420,6 +462,16 @@ void ApplySuppressionUpdate(
     }
     if (wokeFromFreezeOrPause && triggerSensorScanOnWake) {
         ctx.windowSensor.ScanNow("WAKE");
+    }
+    if (wasFrozen && !nowFrozen && ctx.deferredAutoUpdateCheck) {
+        ctx.deferredAutoUpdateCheck = false;
+        const bool autoCheckEnabled = (ctx.configStore != nullptr)
+            ? ctx.configStore->CurrentConfig().autoCheckUpdate
+            : ctx.lastConfig.autoCheckUpdate;
+        if (autoCheckEnabled) {
+            tintide::LogInfo("Main", "Resumed from Sleep0Fps freeze; running deferred automatic update check.");
+            ctx.updater.CheckForUpdatesAsync(false);
+        }
     }
 }
 
@@ -635,7 +687,23 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     if (msg == kMsgConfigChanged) {
         SyncColorSamplerRequest(*ctx);
         if (ctx->configStore != nullptr) {
-            ctx->settingsWindow.SyncExternalConfig(ctx->configStore->CurrentConfig());
+            const tintide::AppConfig latestCfg = ctx->configStore->CurrentConfig();
+            ctx->settingsWindow.SyncExternalConfig(latestCfg);
+            SyncAutoUpdateTimer(hwnd, *ctx, latestCfg.autoCheckUpdate);
+        }
+        return 0;
+    }
+
+    if (msg == kMsgUpdateStatusChanged) {
+        ctx->latestUpdateStatus = ctx->updater.CurrentStatus();
+        ctx->trayIcon.SetAvailableUpdateVersion(
+            ctx->latestUpdateStatus.hasAvailableUpdate
+                ? tintide::Logger::Utf8ToWide(ctx->latestUpdateStatus.availableTagName)
+                : L""
+        );
+        ctx->settingsWindow.SyncUpdateStatus(ctx->latestUpdateStatus);
+        if (ctx->updater.ConsumeAutoLaunchPending()) {
+            ctx->updater.LaunchVerifiedInstaller();
         }
         return 0;
     }
@@ -769,6 +837,28 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
         if (wParam == kTimerRenderRecovery) {
             AttemptRenderDeviceRecovery(hwnd, *ctx);
+            return 0;
+        }
+        if (wParam == kTimerAutoUpdateCheck) {
+            ::KillTimer(hwnd, kTimerAutoUpdateCheck);
+            ctx->autoUpdateTimerArmed = false;
+            ctx->autoUpdateInitialCheckDone = true;
+            const bool autoCheckEnabled = (ctx->configStore != nullptr)
+                ? ctx->configStore->CurrentConfig().autoCheckUpdate
+                : ctx->lastConfig.autoCheckUpdate;
+            if (autoCheckEnabled) {
+                SyncAutoUpdateTimer(hwnd, *ctx, true);
+                if (ctx->suppression.IsDisplayFrozen()) {
+                    ctx->deferredAutoUpdateCheck = true;
+                    tintide::LogInfo(
+                        "Main",
+                        "Automatic update check deferred because display is frozen (" +
+                            ctx->suppression.DescribeFrozenReasons() + ")."
+                    );
+                } else {
+                    ctx->updater.CheckForUpdatesAsync(false);
+                }
+            }
             return 0;
         }
         if (wParam == kTimerRemount) {
@@ -1470,10 +1560,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         uiCallbacks.onOpenProjectUrl = []() {
             OpenProjectUrlInBrowser(L"https://github.com/Ainscel/Tintide");
         };
+        uiCallbacks.onCheckUpdate = [&ctx]() {
+            ctx.updater.CheckForUpdatesAsync(true);
+        };
+        uiCallbacks.onDownloadAndInstallUpdate = [&ctx]() {
+            ctx.updater.DownloadAndInstallAsync();
+        };
+        uiCallbacks.onInstallReadyUpdate = [&ctx]() {
+            ctx.updater.LaunchVerifiedInstaller();
+        };
         ctx.settingsWindow.ShowOrFocus(
             hostHwnd,
             configStore.CurrentConfig(),
             ctx.themeSensor.IsLightTheme(),
+            ctx.latestUpdateStatus,
             std::move(uiCallbacks)
         );
     };
@@ -1499,6 +1599,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         ctx.themeSensor.IsLightTheme(),
         std::move(trayCallbacks)
     );
+
+    ctx.updater.Start(hostHwnd, kMsgUpdateStatusChanged);
+    SyncAutoUpdateTimer(hostHwnd, ctx, initialConfig.autoCheckUpdate);
 
     tintide::render::ShaderWatcher shaderWatcher;
     if (!shaderPath.empty()) {
@@ -1738,6 +1841,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     }
     ctx.geometrySettle.Cancel();
     ::KillTimer(hostHwnd, kTimerGeometrySettle);
+    SyncAutoUpdateTimer(hostHwnd, ctx, false);
+    ctx.updater.Stop();
 
     ctx.settingsWindow.Close();
     ctx.trayIcon.Shutdown();

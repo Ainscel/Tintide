@@ -48,6 +48,7 @@ void TestDefaultRoundTrip() {
     Check(Near(res.config.submergedFullDepth, defaults.submergedFullDepth), "RoundTrip: submergedFullDepth mismatch.");
     Check(Near(res.config.windowPigmentStartTide, defaults.windowPigmentStartTide), "RoundTrip: windowPigmentStartTide mismatch.");
     Check(Near(res.config.slopeFlowFollow, defaults.slopeFlowFollow), "RoundTrip: slopeFlowFollow mismatch.");
+    Check(res.config.autoCheckUpdate == defaults.autoCheckUpdate, "RoundTrip: autoCheckUpdate mismatch.");
 }
 
 void TestBomPartialAndLegacyPreviewIgnored() {
@@ -74,6 +75,7 @@ void TestBomPartialAndLegacyPreviewIgnored() {
     Check(Near(res.config.tideSlopeWidth, 1.00f), "LegacyPreview: omitted tideSlopeWidth should keep default 1.00.");
     Check(res.config.colorPreset == "warm", "LegacyPreview: colorPreset should be 'warm'.");
     Check(!res.config.enableTrayClamp, "LegacyPreview: enableTrayClamp should be false.");
+    Check(res.config.autoCheckUpdate, "LegacyPreview: omitted autoCheckUpdate should keep default true.");
 }
 
 void TestRangeClampingAndWarnings() {
@@ -133,6 +135,11 @@ void TestMalformedAndTypeErrorsRejected() {
     {
         const auto res = tintide::ParseConfigJson(R"JSON({"enableShoreline": 1})JSON");
         Check(!res.ok && !res.error.empty(), "TypeError: number for enableShoreline must fail.");
+    }
+    // Wrong field type for autoCheckUpdate
+    {
+        const auto res = tintide::ParseConfigJson(R"JSON({"autoCheckUpdate": "yes"})JSON");
+        Check(!res.ok && !res.error.empty(), "TypeError: string for autoCheckUpdate must fail.");
     }
     // Wrong colorPreset type
     {

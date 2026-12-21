@@ -243,9 +243,90 @@ const wchar_t* GetTabSubtitle(int index) noexcept {
         case 1: return L"控制颜色河的流动节奏、切色防抖与窗口浸水响应";
         case 2: return L"微调壁纸与窗口取色边界、水位阈值与丝流弯折曲线";
         case 3: return L"管理开机自启、配置文件、诊断日志与默认参数重置";
-        case 4: return L"了解 Tintide 版本信息、开源项目仓库与更新计划";
+        case 4: return L"了解 Tintide 版本信息、开源项目仓库与自动更新";
         default: return L"";
     }
+}
+
+bool IsUpdateActionDisabled(const UpdateStatus& status) noexcept {
+    return status.phase == UpdatePhase::Checking ||
+           status.phase == UpdatePhase::Downloading ||
+           status.phase == UpdatePhase::Verifying ||
+           status.phase == UpdatePhase::LaunchingInstaller;
+}
+
+bool IsUpdateActionPrimary(const UpdateStatus& status) noexcept {
+    return status.phase == UpdatePhase::UpdateAvailable ||
+           status.phase == UpdatePhase::ReadyToInstall;
+}
+
+std::wstring FormatBytesMb(std::uint64_t bytes) {
+    std::wostringstream oss;
+    oss << std::fixed << std::setprecision(1) << (static_cast<double>(bytes) / (1024.0 * 1024.0));
+    return oss.str();
+}
+
+std::wstring FormatUpdateSubtitle(const UpdateStatus& status) {
+    const std::wstring tagW = Logger::Utf8ToWide(status.availableTagName);
+    switch (status.phase) {
+        case UpdatePhase::Idle:
+            return std::wstring(L"当前版本 ") + kAppVersionLabel + L" · 点击在线检测 GitHub Releases 新版本";
+        case UpdatePhase::Checking:
+            return L"正在连接 GitHub 检查最新版本…";
+        case UpdatePhase::UpToDate:
+            return std::wstring(L"当前已是最新版本（") + kAppVersionLabel + L"）";
+        case UpdatePhase::UpdateAvailable:
+            return L"发现新版本 " + tagW + L"（当前 " + kAppVersionLabel + L"）· 支持一键静默升级";
+        case UpdatePhase::Downloading: {
+            if (status.totalBytes > 0) {
+                const auto pct = std::min<std::uint64_t>(100u, (status.downloadedBytes * 100u) / status.totalBytes);
+                return L"正在下载 " + tagW + L"（" + std::to_wstring(pct) + L"% · " +
+                       FormatBytesMb(status.downloadedBytes) + L" / " + FormatBytesMb(status.totalBytes) + L" MB）…";
+            }
+            return L"正在下载 " + tagW + L"（已下载 " + FormatBytesMb(status.downloadedBytes) + L" MB）…";
+        }
+        case UpdatePhase::Verifying:
+            return L"正在校验 " + tagW + L" 安装包 SHA-256 完整性…";
+        case UpdatePhase::ReadyToInstall:
+            if (!status.detailMessage.empty()) {
+                return status.detailMessage;
+            }
+            return L"新版本 " + tagW + L" 已下载并完成 SHA-256 校验，可立即安装";
+        case UpdatePhase::LaunchingInstaller:
+            if (!status.detailMessage.empty()) {
+                return status.detailMessage;
+            }
+            return L"正在拉起安装程序，请在系统提示中允许管理员权限…";
+        case UpdatePhase::Failed:
+            if (!status.errorMessage.empty()) {
+                return status.errorMessage;
+            }
+            return L"检查更新失败，可前往 GitHub 手动下载";
+    }
+    return L"";
+}
+
+std::wstring FormatUpdateActionLabel(const UpdateStatus& status) {
+    switch (status.phase) {
+        case UpdatePhase::Idle:
+        case UpdatePhase::UpToDate:
+            return L"检查更新";
+        case UpdatePhase::Checking:
+            return L"检查中…";
+        case UpdatePhase::UpdateAvailable:
+            return L"下载并更新";
+        case UpdatePhase::Downloading:
+            return L"下载中…";
+        case UpdatePhase::Verifying:
+            return L"校验中…";
+        case UpdatePhase::ReadyToInstall:
+            return L"立即安装";
+        case UpdatePhase::LaunchingInstaller:
+            return L"正在安装…";
+        case UpdatePhase::Failed:
+            return status.hasAvailableUpdate ? L"重试更新" : L"重新检查";
+    }
+    return L"检查更新";
 }
 
 } // namespace
@@ -294,10 +375,12 @@ void SettingsWindow::ShowOrFocus(
     HWND ownerHwnd,
     const AppConfig& initialConfig,
     bool lightTheme,
+    const UpdateStatus& initialUpdateStatus,
     SettingsUiCallbacks callbacks
 ) {
     callbacks_ = std::move(callbacks);
     config_ = initialConfig;
+    updateStatus_ = initialUpdateStatus;
     lightTheme_ = lightTheme;
     if (callbacks_.onQueryAutoStart) {
         autoStartEnabled_ = callbacks_.onQueryAutoStart();
@@ -305,6 +388,7 @@ void SettingsWindow::ShowOrFocus(
 
     if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
         ui::ApplyWin11WindowChrome(hwnd_, lightTheme_, false);
+        RecomputeLayout();
         if (::IsIconic(hwnd_)) {
             ::ShowWindow(hwnd_, SW_RESTORE);
         } else {
@@ -418,6 +502,14 @@ void SettingsWindow::SyncExternalConfig(const AppConfig& config) {
     }
 }
 
+void SettingsWindow::SyncUpdateStatus(const UpdateStatus& status) {
+    updateStatus_ = status;
+    if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
+        RecomputeLayout();
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
 void SettingsWindow::BuildRowDescriptors() {
     rows_.clear();
     rows_.reserve(26);
@@ -519,8 +611,8 @@ void SettingsWindow::BuildRowDescriptors() {
 
     // 5. 关于 (3 rows)
     addAction(NavTab::About, L"项目与更新", SettingId::OpenProjectUrl, L"项目地址", L"https://github.com/Ainscel/Tintide", L"打开 GitHub", false, L"", true);
-    addAction(NavTab::About, L"", SettingId::CheckUpdatePlaceholder, L"检查更新", L"后续版本将支持在线检测 GitHub Releases 新版本", L"检查更新", true, L"敬请期待");
-    addToggle(NavTab::About, L"", SettingId::AutoUpdatePlaceholder, L"自动更新", L"后续版本将支持后台静默检测并提示更新", true, L"敬请期待");
+    addAction(NavTab::About, L"", SettingId::CheckUpdate, L"检查更新", L"", L"检查更新");
+    addToggle(NavTab::About, L"", SettingId::AutoCheckUpdate, L"自动检查更新", L"启动后与每 24 小时后台静默检测正式版本，不打扰日常使用");
 }
 
 void SettingsWindow::RecomputeLayout() {
@@ -642,6 +734,8 @@ void SettingsWindow::RecomputeLayout() {
                 btnW = 108.0f;
             } else if (row.id == SettingId::OpenProjectUrl) {
                 btnW = 114.0f;
+            } else if (row.id == SettingId::CheckUpdate) {
+                btnW = 104.0f;
             }
             const float btnH = 30.0f;
             row.controlRect = D2D1::RectF(
@@ -650,8 +744,12 @@ void SettingsWindow::RecomputeLayout() {
                 ctrlRightEdge,
                 midY + btnH * 0.5f
             );
-            if (!row.badgeLabel.empty()) {
-                const float badgeW = 62.0f;
+            const bool showUpdateBadge =
+                (row.id == SettingId::CheckUpdate) &&
+                updateStatus_.hasAvailableUpdate &&
+                !updateStatus_.availableTagName.empty();
+            if (!row.badgeLabel.empty() || showUpdateBadge) {
+                const float badgeW = showUpdateBadge ? 58.0f : 62.0f;
                 const float badgeH = 22.0f;
                 row.badgeRect = D2D1::RectF(
                     row.controlRect.left - 10.0f - badgeW,
@@ -711,6 +809,7 @@ bool SettingsWindow::IsRowModified(SettingId id) const noexcept {
         case SettingId::SubmergedFullDepth: return !NearlyEqual(config_.submergedFullDepth, def.submergedFullDepth);
         case SettingId::WindowPigmentStartTide: return !NearlyEqual(config_.windowPigmentStartTide, def.windowPigmentStartTide);
         case SettingId::SlopeFlowFollow: return !NearlyEqual(config_.slopeFlowFollow, def.slopeFlowFollow);
+        case SettingId::AutoCheckUpdate: return config_.autoCheckUpdate != def.autoCheckUpdate;
         default: return false;
     }
 }
@@ -765,7 +864,7 @@ bool SettingsWindow::GetRowToggleValue(SettingId id) const noexcept {
         case SettingId::EnableBowWave: return config_.enableBowWave;
         case SettingId::EnableTrayClamp: return config_.enableTrayClamp;
         case SettingId::AutoStart: return autoStartEnabled_;
-        case SettingId::AutoUpdatePlaceholder: return false;
+        case SettingId::AutoCheckUpdate: return config_.autoCheckUpdate;
         default: return false;
     }
 }
@@ -955,6 +1054,9 @@ void SettingsWindow::ApplyToggleClick(int rowIndex) {
         case SettingId::EnableTrayClamp:
             config_.enableTrayClamp = !config_.enableTrayClamp;
             break;
+        case SettingId::AutoCheckUpdate:
+            config_.autoCheckUpdate = !config_.autoCheckUpdate;
+            break;
         default:
             return;
     }
@@ -984,7 +1086,25 @@ void SettingsWindow::TriggerActionClick(SettingId id) {
                 callbacks_.onOpenProjectUrl();
             }
             break;
-        case SettingId::CheckUpdatePlaceholder:
+        case SettingId::CheckUpdate:
+            if (IsUpdateActionDisabled(updateStatus_)) {
+                break;
+            }
+            if (updateStatus_.phase == UpdatePhase::UpdateAvailable ||
+                (updateStatus_.phase == UpdatePhase::Failed && updateStatus_.hasAvailableUpdate)) {
+                if (callbacks_.onDownloadAndInstallUpdate) {
+                    callbacks_.onDownloadAndInstallUpdate();
+                }
+            } else if (updateStatus_.phase == UpdatePhase::ReadyToInstall) {
+                if (callbacks_.onInstallReadyUpdate) {
+                    callbacks_.onInstallReadyUpdate();
+                }
+            } else {
+                if (callbacks_.onCheckUpdate) {
+                    callbacks_.onCheckUpdate();
+                }
+            }
+            break;
         default:
             break;
     }
@@ -1021,6 +1141,7 @@ void SettingsWindow::ResetSingleSetting(SettingId id) {
         case SettingId::SubmergedFullDepth: config_.submergedFullDepth = def.submergedFullDepth; break;
         case SettingId::WindowPigmentStartTide: config_.windowPigmentStartTide = def.windowPigmentStartTide; break;
         case SettingId::SlopeFlowFollow: config_.slopeFlowFollow = def.slopeFlowFollow; break;
+        case SettingId::AutoCheckUpdate: config_.autoCheckUpdate = def.autoCheckUpdate; break;
         default: break;
     }
     NotifyPreviewAndScheduleSave(true);
@@ -1102,6 +1223,9 @@ SettingsWindow::HitResult SettingsWindow::HitTest(float dipX, float dipY) const 
         }
         if (!row.isPlaceholder && PointInRect(dipX, contentY, row.controlRect)) {
             if (row.id == SettingId::ResetAll && !AnySettingModified()) {
+                return {};
+            }
+            if (row.id == SettingId::CheckUpdate && IsUpdateActionDisabled(updateStatus_)) {
                 return {};
             }
             int segIdx = -1;
@@ -1334,9 +1458,16 @@ void SettingsWindow::Render() {
             label,
             static_cast<UINT32>(::wcslen(label)),
             isActive ? navActiveFormat_.Get() : navFormat_.Get(),
-            D2D1::RectF(nr.left + 38.0f, nr.top, nr.right - 8.0f, nr.bottom),
+            D2D1::RectF(nr.left + 38.0f, nr.top, nr.right - 22.0f, nr.bottom),
             brush.Get()
         );
+        if (i == 4 && updateStatus_.hasAvailableUpdate) {
+            brush->SetColor(pal.accent);
+            renderTarget_->FillEllipse(
+                D2D1::Ellipse(D2D1::Point2F(nr.right - 14.0f, iconCy), 3.2f, 3.2f),
+                brush.Get()
+            );
+        }
     }
 
     // Crisp 1px vertical separator between sidebar and content
@@ -1565,11 +1696,17 @@ void SettingsWindow::Render() {
 
         const bool dimmedPreset = (row.id == SettingId::ColorPreset && config_.colorMode != "preset");
         const bool dimmedResetAll = (row.id == SettingId::ResetAll && !AnySettingModified());
+        const bool isUpdateRow = (row.id == SettingId::CheckUpdate);
         const bool mutedRow = dimmedPreset || row.isPlaceholder;
+
+        const std::wstring effectiveSubtitle = isUpdateRow ? FormatUpdateSubtitle(updateStatus_) : row.subtitle;
+        const std::wstring effectiveBadge = (isUpdateRow && updateStatus_.hasAvailableUpdate && !updateStatus_.availableTagName.empty())
+            ? Logger::Utf8ToWide(updateStatus_.availableTagName)
+            : row.badgeLabel;
 
         // Compute left text right-bound cleanly before badge / control
         float textRight = row.controlRect.left - 16.0f;
-        if (!row.badgeLabel.empty()) {
+        if (!effectiveBadge.empty()) {
             textRight = std::min(textRight, row.badgeRect.left - 12.0f);
         }
 
@@ -1581,25 +1718,27 @@ void SettingsWindow::Render() {
             D2D1::RectF(row.rowRect.left, row.rowRect.top + 9.0f, textRight, row.rowRect.top + 31.0f),
             brush.Get()
         );
-        if (!row.subtitle.empty()) {
-            brush->SetColor(row.isPlaceholder ? pal.textMuted : pal.textSecondary);
+        if (!effectiveSubtitle.empty()) {
+            const bool isUpdateError = isUpdateRow && updateStatus_.phase == UpdatePhase::Failed;
+            brush->SetColor(row.isPlaceholder ? pal.textMuted : (isUpdateError ? pal.dangerText : pal.textSecondary));
             renderTarget_->DrawTextW(
-                row.subtitle.c_str(),
-                static_cast<UINT32>(row.subtitle.size()),
+                effectiveSubtitle.c_str(),
+                static_cast<UINT32>(effectiveSubtitle.size()),
                 subFormat_.Get(),
                 D2D1::RectF(row.rowRect.left, row.rowRect.top + 30.0f, textRight, row.rowRect.bottom - 8.0f),
                 brush.Get()
             );
         }
 
-        // Optional placeholder badge ("敬请期待")
-        if (!row.badgeLabel.empty()) {
-            brush->SetColor(pal.badgeBg);
+        // Optional status / version badge pill
+        if (!effectiveBadge.empty()) {
+            const bool isAccentBadge = isUpdateRow && updateStatus_.hasAvailableUpdate;
+            brush->SetColor(isAccentBadge ? ui::Rgba(239, 246, 255) : pal.badgeBg);
             renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(row.badgeRect, 11.0f, 11.0f), brush.Get());
-            brush->SetColor(pal.textMuted);
+            brush->SetColor(isAccentBadge ? pal.accent : pal.textMuted);
             renderTarget_->DrawTextW(
-                row.badgeLabel.c_str(),
-                static_cast<UINT32>(row.badgeLabel.size()),
+                effectiveBadge.c_str(),
+                static_cast<UINT32>(effectiveBadge.size()),
                 centerSmallFormat_.Get(),
                 row.badgeRect,
                 brush.Get()
@@ -1694,16 +1833,27 @@ void SettingsWindow::Render() {
                 );
             }
         } else if (row.kind == ControlKind::ActionButton) {
-            const bool disabled = row.isPlaceholder || dimmedResetAll;
+            const bool updateBusy = isUpdateRow && IsUpdateActionDisabled(updateStatus_);
+            const bool updatePrimary = isUpdateRow && IsUpdateActionPrimary(updateStatus_);
+            const bool disabled = row.isPlaceholder || dimmedResetAll || updateBusy;
             const bool isHot = !disabled && (hovered_.zone == HitZone::RowControl && hovered_.index == i);
+            const std::wstring effectiveActionLabel = isUpdateRow ? FormatUpdateActionLabel(updateStatus_) : row.actionLabel;
 
-            brush->SetColor(disabled ? pal.sidebarBg : (isHot ? pal.itemHover : pal.contentBg));
-            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(row.controlRect, 6.0f, 6.0f), brush.Get());
+            if (updatePrimary && !disabled) {
+                brush->SetColor(isHot ? pal.accentHover : pal.accent);
+                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(row.controlRect, 6.0f, 6.0f), brush.Get());
+            } else {
+                brush->SetColor(disabled ? pal.sidebarBg : (isHot ? pal.itemHover : pal.contentBg));
+                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(row.controlRect, 6.0f, 6.0f), brush.Get());
+                brush->SetColor(disabled ? pal.rowDivider : (isHot ? pal.borderStrong : pal.borderSubtle));
+                renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(row.controlRect, 6.0f, 6.0f), brush.Get(), 1.0f);
+            }
 
-            brush->SetColor(disabled ? pal.rowDivider : (isHot ? pal.borderStrong : pal.borderSubtle));
-            renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(row.controlRect, 6.0f, 6.0f), brush.Get(), 1.0f);
-
-            brush->SetColor(disabled ? pal.textMuted : (row.isExternalLink && isHot ? pal.accent : pal.textPrimary));
+            brush->SetColor(
+                (updatePrimary && !disabled)
+                    ? pal.contentBg
+                    : (disabled ? pal.textMuted : (row.isExternalLink && isHot ? pal.accent : pal.textPrimary))
+            );
             if (row.isExternalLink) {
                 const D2D1_RECT_F lblRect = D2D1::RectF(
                     row.controlRect.left + 8.0f,
@@ -1712,8 +1862,8 @@ void SettingsWindow::Render() {
                     row.controlRect.bottom
                 );
                 renderTarget_->DrawTextW(
-                    row.actionLabel.c_str(),
-                    static_cast<UINT32>(row.actionLabel.size()),
+                    effectiveActionLabel.c_str(),
+                    static_cast<UINT32>(effectiveActionLabel.size()),
                     centerMediumFormat_.Get(),
                     lblRect,
                     brush.Get()
@@ -1727,8 +1877,8 @@ void SettingsWindow::Render() {
                 );
             } else {
                 renderTarget_->DrawTextW(
-                    row.actionLabel.c_str(),
-                    static_cast<UINT32>(row.actionLabel.size()),
+                    effectiveActionLabel.c_str(),
+                    static_cast<UINT32>(effectiveActionLabel.size()),
                     centerMediumFormat_.Get(),
                     row.controlRect,
                     brush.Get()
