@@ -40,6 +40,7 @@ constexpr float kResetBtnSizeDip = 24.0f;
 constexpr float kResetSlotWidthDip = 30.0f;
 constexpr float kSliderWidthDip = 166.0f;
 constexpr float kValueWidthDip = 46.0f;
+constexpr float kRangeValueWidthDip = 58.0f;
 
 int DipToPx(float dip, UINT dpi) noexcept {
     return static_cast<int>(std::lround(dip * static_cast<float>(dpi) / 96.0f));
@@ -435,6 +436,7 @@ void SettingsWindow::ShowOrFocus(
     hovered_ = {};
     hoveredRowIndex_ = -1;
     draggingSliderRow_ = -1;
+    draggingRangeThumb_ = -1;
     draggingScrollbar_ = false;
     mouseTracked_ = false;
     dirtySave_ = false;
@@ -496,10 +498,12 @@ void SettingsWindow::SyncExternalConfig(const AppConfig& config) {
     if (draggingSliderRow_ >= 0) {
         return;
     }
-    const bool modeChanged = (config_.colorMode != config.colorMode);
+    const bool layoutChanged =
+        (config_.colorMode != config.colorMode) ||
+        (config_.enableShoreline != config.enableShoreline);
     config_ = config;
     if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
-        if (modeChanged) {
+        if (layoutChanged) {
             RecomputeLayout();
         }
         ::InvalidateRect(hwnd_, nullptr, FALSE);
@@ -555,6 +559,19 @@ void SettingsWindow::BuildRowDescriptors() {
         r.stepVal = 1.0f;
         rows_.push_back(std::move(r));
     };
+    auto addRangeInt = [&](NavTab tab, const wchar_t* grp, SettingId id, const wchar_t* title, const wchar_t* sub, int mn, int mx) {
+        RowLayout r{};
+        r.tab = tab;
+        r.groupTitle = grp;
+        r.id = id;
+        r.kind = ControlKind::RangeSliderInt;
+        r.title = title;
+        r.subtitle = sub;
+        r.minVal = static_cast<float>(mn);
+        r.maxVal = static_cast<float>(mx);
+        r.stepVal = 1.0f;
+        rows_.push_back(std::move(r));
+    };
     auto addToggle = [&](NavTab tab, const wchar_t* grp, SettingId id, const wchar_t* title, const wchar_t* sub, bool placeholder = false, const wchar_t* badge = L"") {
         RowLayout r{};
         r.tab = tab;
@@ -584,12 +601,13 @@ void SettingsWindow::BuildRowDescriptors() {
         rows_.push_back(std::move(r));
     };
 
-    // 1. 外观 (6 rows; ColorPreset collapses when colorMode == "live")
+    // 1. 外观 (ColorPreset collapses when colorMode == "live"; ShorelineHeightRange collapses when !enableShoreline)
     addSeg(NavTab::Appearance, L"配色来源", SettingId::ColorMode, L"色彩模式", L"实时取色自壁纸与当前窗口，或使用固定配色方案", {L"实时取色", L"固定配色"});
     addSeg(NavTab::Appearance, L"", SettingId::ColorPreset, L"固定配色", L"选择固定的任务栏河流配色方案", {L"洁白", L"暖阳", L"深夜", L"薄荷"});
     addInt(NavTab::Appearance, L"画面质感", SettingId::WindowColorPercent, L"窗口色占比", L"调节窗口色与壁纸色的编织浓淡（默认 40%）", 10, 75);
     addFloat(NavTab::Appearance, L"", SettingId::StreamSharpness, L"丝流质感", L"柔雾融合  ↔  清晰编织", 0.00f, 1.00f, 0.02f);
-    addToggle(NavTab::Appearance, L"", SettingId::EnableShoreline, L"底边流动细河", L"纯桌面静息时在屏幕底边保留 0~5px 微起伏细流");
+    addToggle(NavTab::Appearance, L"", SettingId::EnableShoreline, L"底边流动细河", L"纯桌面静息时在屏幕底边保留柔和起伏的细微水痕");
+    addRangeInt(NavTab::Appearance, L"", SettingId::ShorelineHeightRange, L"细河高度范围", L"同时调整桌面状态下底边细微水痕起伏的下限与上限", 0, 20);
     addSeg(NavTab::Appearance, L"", SettingId::TrayReadabilityMode, L"托盘文字可读性保护", L"为右侧托盘文字添加柔和阴影，或轻微柔化背景亮度", {L"关闭", L"文字阴影", L"轻柔压色"});
 
     // 2. 交互 (5 rows)
@@ -697,9 +715,10 @@ void SettingsWindow::RecomputeLayout() {
         row.valueRect = D2D1::RectF(0, 0, 0, 0);
         row.badgeRect = D2D1::RectF(0, 0, 0, 0);
 
-        if (row.kind == ControlKind::SliderFloat || row.kind == ControlKind::SliderInt) {
+        if (row.kind == ControlKind::SliderFloat || row.kind == ControlKind::SliderInt || row.kind == ControlKind::RangeSliderInt) {
+            const float valWidth = (row.kind == ControlKind::RangeSliderInt) ? kRangeValueWidthDip : kValueWidthDip;
             const float valRight = ctrlRightEdge;
-            const float valLeft = valRight - kValueWidthDip;
+            const float valLeft = valRight - valWidth;
             row.valueRect = D2D1::RectF(valLeft, midY - 12.0f, valRight, midY + 12.0f);
 
             const float sliderRight = valLeft - 10.0f;
@@ -800,6 +819,9 @@ bool SettingsWindow::IsRowVisible(const RowLayout& row) const noexcept {
     if (row.id == SettingId::ColorPreset && config_.colorMode != "preset") {
         return false;
     }
+    if (row.id == SettingId::ShorelineHeightRange && !config_.enableShoreline) {
+        return false;
+    }
     return true;
 }
 
@@ -815,6 +837,8 @@ bool SettingsWindow::IsRowModified(SettingId id) const noexcept {
         case SettingId::StreamSharpness: return !NearlyEqual(config_.streamSharpness, def.streamSharpness);
         case SettingId::ColorDebounceLevel: return config_.colorDebounceLevel != def.colorDebounceLevel;
         case SettingId::EnableShoreline: return config_.enableShoreline != def.enableShoreline;
+        case SettingId::ShorelineHeightRange:
+            return config_.shorelineMinPx != def.shorelineMinPx || config_.shorelineMaxPx != def.shorelineMaxPx;
         case SettingId::EnableBowWave: return config_.enableBowWave != def.enableBowWave;
         case SettingId::TrayReadabilityMode: return config_.trayReadabilityMode != def.trayReadabilityMode;
         case SettingId::AutoStart: return autoStartEnabled_ != false;
@@ -852,6 +876,41 @@ float SettingsWindow::GetRowNumericValue(SettingId id) const noexcept {
         case SettingId::SlopeFlowFollow: return config_.slopeFlowFollow;
         default: return 0.0f;
     }
+}
+
+void SettingsWindow::GetRowRangeValues(SettingId id, int& outMin, int& outMax) const noexcept {
+    switch (id) {
+        case SettingId::ShorelineHeightRange:
+            outMin = config_.shorelineMinPx;
+            outMax = config_.shorelineMaxPx;
+            break;
+        default:
+            outMin = 0;
+            outMax = 0;
+            break;
+    }
+}
+
+int SettingsWindow::ChooseRangeThumb(const RowLayout& row, float dipX) const noexcept {
+    int curMin = 0;
+    int curMax = 0;
+    GetRowRangeValues(row.id, curMin, curMax);
+    const float trackLeft = row.controlRect.left + 7.0f;
+    const float trackRight = row.controlRect.right - 7.0f;
+    const float span = std::max(1.0f, trackRight - trackLeft);
+    const float denom = std::max(1e-4f, row.maxVal - row.minVal);
+    const float minX = trackLeft + std::clamp((static_cast<float>(curMin) - row.minVal) / denom, 0.0f, 1.0f) * span;
+    const float maxX = trackLeft + std::clamp((static_cast<float>(curMax) - row.minVal) / denom, 0.0f, 1.0f) * span;
+    if (curMin == curMax) {
+        if (dipX < minX - 1.0f) {
+            return 0;
+        }
+        if (dipX > maxX + 1.0f) {
+            return 1;
+        }
+        return (curMax < static_cast<int>(std::lround(row.maxVal))) ? 1 : 0;
+    }
+    return (std::abs(dipX - minX) <= std::abs(dipX - maxX)) ? 0 : 1;
 }
 
 int SettingsWindow::GetRowSegmentIndex(SettingId id) const noexcept {
@@ -920,6 +979,9 @@ std::wstring SettingsWindow::FormatRowValue(SettingId id) const {
         case SettingId::SlopeFlowFollow:
             oss << static_cast<int>(std::lround(config_.slopeFlowFollow * 100.0f)) << L"%";
             break;
+        case SettingId::ShorelineHeightRange:
+            oss << config_.shorelineMinPx << L"~" << config_.shorelineMaxPx << L" px";
+            break;
         default:
             break;
     }
@@ -983,6 +1045,21 @@ bool SettingsWindow::ApplySliderFromDipX(int rowIndex, float dipX) {
             changed = !NearlyEqual(config_.slopeFlowFollow, v, 0.001f);
             config_.slopeFlowFollow = v;
             break;
+        case SettingId::ShorelineHeightRange: {
+            const int minBound = static_cast<int>(std::lround(row.minVal));
+            const int maxBound = static_cast<int>(std::lround(row.maxVal));
+            const int iv = std::clamp(static_cast<int>(std::lround(v)), minBound, maxBound);
+            if (draggingRangeThumb_ == 0) {
+                const int nextMin = std::min(iv, config_.shorelineMaxPx);
+                changed = (config_.shorelineMinPx != nextMin);
+                config_.shorelineMinPx = nextMin;
+            } else {
+                const int nextMax = std::max(iv, config_.shorelineMinPx);
+                changed = (config_.shorelineMaxPx != nextMax);
+                config_.shorelineMaxPx = nextMax;
+            }
+            break;
+        }
         default:
             return false;
     }
@@ -1077,6 +1154,7 @@ void SettingsWindow::ApplyToggleClick(int rowIndex) {
     switch (row.id) {
         case SettingId::EnableShoreline:
             config_.enableShoreline = !config_.enableShoreline;
+            RecomputeLayout();
             break;
         case SettingId::EnableBowWave:
             config_.enableBowWave = !config_.enableBowWave;
@@ -1163,6 +1241,10 @@ void SettingsWindow::ResetSingleSetting(SettingId id) {
         case SettingId::StreamSharpness: config_.streamSharpness = def.streamSharpness; break;
         case SettingId::ColorDebounceLevel: config_.colorDebounceLevel = def.colorDebounceLevel; break;
         case SettingId::EnableShoreline: config_.enableShoreline = def.enableShoreline; break;
+        case SettingId::ShorelineHeightRange:
+            config_.shorelineMinPx = def.shorelineMinPx;
+            config_.shorelineMaxPx = def.shorelineMaxPx;
+            break;
         case SettingId::EnableBowWave: config_.enableBowWave = def.enableBowWave; break;
         case SettingId::TrayReadabilityMode: config_.trayReadabilityMode = def.trayReadabilityMode; break;
         case SettingId::WallpaperSampleAboveTaskbar: config_.wallpaperSampleAboveTaskbar = def.wallpaperSampleAboveTaskbar; break;
@@ -1175,7 +1257,7 @@ void SettingsWindow::ResetSingleSetting(SettingId id) {
         case SettingId::AutoCheckUpdate: config_.autoCheckUpdate = def.autoCheckUpdate; break;
         default: break;
     }
-    if (id == SettingId::ColorMode) {
+    if (id == SettingId::ColorMode || id == SettingId::EnableShoreline) {
         RecomputeLayout();
     }
     NotifyPreviewAndScheduleSave(true);
@@ -1268,6 +1350,8 @@ SettingsWindow::HitResult SettingsWindow::HitTest(float dipX, float dipY) const 
                 const float w = row.controlRect.right - row.controlRect.left;
                 const float rel = std::clamp((dipX - row.controlRect.left) / std::max(1.0f, w), 0.0f, 0.9999f);
                 segIdx = static_cast<int>(rel * static_cast<float>(row.options.size()));
+            } else if (row.kind == ControlKind::RangeSliderInt) {
+                segIdx = ChooseRangeThumb(row, dipX);
             }
             return {HitZone::RowControl, i, segIdx};
         }
@@ -1815,6 +1899,63 @@ void SettingsWindow::Render() {
                 row.valueRect,
                 brush.Get()
             );
+        } else if (row.kind == ControlKind::RangeSliderInt) {
+            int curMin = 0;
+            int curMax = 0;
+            GetRowRangeValues(row.id, curMin, curMax);
+            const float denom = std::max(1e-4f, row.maxVal - row.minVal);
+            const float minRatio = std::clamp((static_cast<float>(curMin) - row.minVal) / denom, 0.0f, 1.0f);
+            const float maxRatio = std::clamp((static_cast<float>(curMax) - row.minVal) / denom, 0.0f, 1.0f);
+            const float trackLeft = row.controlRect.left + 7.0f;
+            const float trackRight = row.controlRect.right - 7.0f;
+            const float cy = (row.controlRect.top + row.controlRect.bottom) * 0.5f;
+            const float minThumbX = trackLeft + minRatio * (trackRight - trackLeft);
+            const float maxThumbX = trackLeft + maxRatio * (trackRight - trackLeft);
+
+            brush->SetColor(pal.trackBg);
+            renderTarget_->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(trackLeft, cy - 2.0f, trackRight, cy + 2.0f), 2.0f, 2.0f),
+                brush.Get()
+            );
+            if (maxThumbX > minThumbX + 0.5f) {
+                brush->SetColor(pal.accent);
+                renderTarget_->FillRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(minThumbX, cy - 2.0f, maxThumbX, cy + 2.0f), 2.0f, 2.0f),
+                    brush.Get()
+                );
+            }
+
+            const bool minHot =
+                (draggingSliderRow_ == i && draggingRangeThumb_ == 0) ||
+                (draggingSliderRow_ < 0 && hovered_.zone == HitZone::RowControl && hovered_.index == i && hovered_.segmentIndex == 0);
+            const bool maxHot =
+                (draggingSliderRow_ == i && draggingRangeThumb_ == 1) ||
+                (draggingSliderRow_ < 0 && hovered_.zone == HitZone::RowControl && hovered_.index == i && hovered_.segmentIndex == 1);
+
+            auto drawThumb = [&](float tx, bool hot) {
+                const float r = hot ? 7.0f : 6.0f;
+                brush->SetColor(pal.contentBg);
+                renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(tx, cy), r, r), brush.Get());
+                brush->SetColor(hot ? pal.accentHover : pal.accent);
+                renderTarget_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(tx, cy), r, r), brush.Get(), 2.0f);
+            };
+            if (minHot && !maxHot) {
+                drawThumb(maxThumbX, maxHot);
+                drawThumb(minThumbX, minHot);
+            } else {
+                drawThumb(minThumbX, minHot);
+                drawThumb(maxThumbX, maxHot);
+            }
+
+            const std::wstring valStr = FormatRowValue(row.id);
+            brush->SetColor(pal.textPrimary);
+            renderTarget_->DrawTextW(
+                valStr.c_str(),
+                static_cast<UINT32>(valStr.size()),
+                valueFormat_.Get(),
+                row.valueRect,
+                brush.Get()
+            );
         } else if (row.kind == ControlKind::Toggle) {
             const bool on = GetRowToggleValue(row.id);
             const float h = row.controlRect.bottom - row.controlRect.top;
@@ -2135,6 +2276,12 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 const RowLayout& row = rows_[hit.index];
                 if (row.kind == ControlKind::SliderFloat || row.kind == ControlKind::SliderInt) {
                     draggingSliderRow_ = hit.index;
+                    draggingRangeThumb_ = -1;
+                    ::SetCapture(hwnd);
+                    ApplySliderFromDipX(draggingSliderRow_, dipX);
+                } else if (row.kind == ControlKind::RangeSliderInt) {
+                    draggingSliderRow_ = hit.index;
+                    draggingRangeThumb_ = (hit.segmentIndex == 0) ? 0 : 1;
                     ::SetCapture(hwnd);
                     ApplySliderFromDipX(draggingSliderRow_, dipX);
                 } else if (row.kind == ControlKind::Toggle) {
@@ -2152,6 +2299,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case WM_LBUTTONUP:
             if (draggingSliderRow_ >= 0) {
                 draggingSliderRow_ = -1;
+                draggingRangeThumb_ = -1;
                 ::ReleaseCapture();
                 FlushPendingSave();
                 ::InvalidateRect(hwnd, nullptr, FALSE);
@@ -2165,6 +2313,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case WM_CAPTURECHANGED:
             if (draggingSliderRow_ >= 0) {
                 draggingSliderRow_ = -1;
+                draggingRangeThumb_ = -1;
                 FlushPendingSave();
             }
             draggingScrollbar_ = false;

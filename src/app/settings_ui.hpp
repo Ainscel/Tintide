@@ -70,6 +70,7 @@ private:
     enum class ControlKind {
         SliderFloat,
         SliderInt,
+        RangeSliderInt,
         Toggle,
         Segmented,
         ActionButton
@@ -82,6 +83,7 @@ private:
         WindowColorPercent,
         StreamSharpness,
         EnableShoreline,
+        ShorelineHeightRange,
         TrayReadabilityMode,
         // Interaction
         FlowSpeed,
@@ -163,6 +165,8 @@ private:
     [[nodiscard]] bool IsRowModified(SettingId id) const noexcept;
     [[nodiscard]] bool AnySettingModified() const noexcept;
     [[nodiscard]] float GetRowNumericValue(SettingId id) const noexcept;
+    void GetRowRangeValues(SettingId id, int& outMin, int& outMax) const noexcept;
+    [[nodiscard]] int ChooseRangeThumb(const RowLayout& row, float dipX) const noexcept;
     [[nodiscard]] int GetRowSegmentIndex(SettingId id) const noexcept;
     [[nodiscard]] bool GetRowToggleValue(SettingId id) const noexcept;
     [[nodiscard]] std::wstring FormatRowValue(SettingId id) const;
@@ -205,6 +209,7 @@ private:
     HitResult hovered_{};
     int hoveredRowIndex_ = -1; // Tracks which row cursor is inside (for subtle reset reveal)
     int draggingSliderRow_ = -1;
+    int draggingRangeThumb_ = -1; // 0 = lower bound thumb, 1 = upper bound thumb
     bool draggingScrollbar_ = false;
     float scrollbarDragStartY_ = 0.0f;
     float scrollbarDragStartScroll_ = 0.0f;

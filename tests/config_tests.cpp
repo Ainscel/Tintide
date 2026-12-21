@@ -34,6 +34,8 @@ void TestDefaultRoundTrip() {
     Check(res.config.windowColorPercent == defaults.windowColorPercent, "RoundTrip: windowColorPercent mismatch.");
     Check(Near(res.config.streamSharpness, defaults.streamSharpness), "RoundTrip: streamSharpness mismatch.");
     Check(res.config.enableShoreline == defaults.enableShoreline, "RoundTrip: enableShoreline mismatch.");
+    Check(res.config.shorelineMinPx == defaults.shorelineMinPx, "RoundTrip: shorelineMinPx mismatch.");
+    Check(res.config.shorelineMaxPx == defaults.shorelineMaxPx, "RoundTrip: shorelineMaxPx mismatch.");
     Check(res.config.enableBowWave == defaults.enableBowWave, "RoundTrip: enableBowWave mismatch.");
     Check(res.config.trayReadabilityMode == defaults.trayReadabilityMode, "RoundTrip: trayReadabilityMode mismatch.");
     Check(res.config.colorMode == defaults.colorMode, "RoundTrip: colorMode mismatch.");
@@ -75,6 +77,7 @@ void TestBomPartialAndLegacyPreviewIgnored() {
     Check(Near(res.config.flowSpeed, 0.28f), "LegacyPreview: omitted flowSpeed should keep default 0.28.");
     Check(Near(res.config.tideSlopeWidth, 1.00f), "LegacyPreview: omitted tideSlopeWidth should keep default 1.00.");
     Check(res.config.colorPreset == "warm", "LegacyPreview: colorPreset should be 'warm'.");
+    Check(res.config.shorelineMinPx == 0 && res.config.shorelineMaxPx == 5, "LegacyPreview: omitted shoreline range should default to 0..5.");
     Check(res.config.trayReadabilityMode == "off", "LegacyPreview: legacy enableTrayClamp=false should map to trayReadabilityMode='off'.");
     Check(res.config.autoCheckUpdate, "LegacyPreview: omitted autoCheckUpdate should keep default true.");
     Check(!res.config.enableVerboseLogs, "LegacyPreview: omitted enableVerboseLogs should keep default false.");
@@ -87,6 +90,8 @@ void TestRangeClampingAndWarnings() {
         "tideSlopeWidth": 8.0,
         "windowColorPercent": 99,
         "streamSharpness": -0.5,
+        "shorelineMinPx": -3,
+        "shorelineMaxPx": 40,
         "colorMode": "rainbow",
         "wallpaperSampleAboveTaskbar": false,
         "windowSampleMode": "invalidMode",
@@ -100,12 +105,14 @@ void TestRangeClampingAndWarnings() {
 
     const tintide::ConfigParseResult res = tintide::ParseConfigJson(outOfRangeJson);
     Check(res.ok, "RangeClamp: structurally valid JSON should parse with warnings: " + res.error);
-    Check(res.warnings.size() == 13, "RangeClamp: expected exactly 13 warnings for clamped/unknown values.");
+    Check(res.warnings.size() == 15, "RangeClamp: expected exactly 15 warnings for clamped/unknown values.");
     Check(Near(res.config.flowSpeed, 1.00f), "RangeClamp: flowSpeed should clamp to 1.00.");
     Check(Near(res.config.laziness, 0.40f), "RangeClamp: laziness should clamp to 0.40.");
     Check(Near(res.config.tideSlopeWidth, 5.00f), "RangeClamp: tideSlopeWidth should clamp to 5.00.");
     Check(res.config.windowColorPercent == 75, "RangeClamp: windowColorPercent should clamp to 75.");
     Check(Near(res.config.streamSharpness, 0.00f), "RangeClamp: streamSharpness should clamp to 0.00.");
+    Check(res.config.shorelineMinPx == 0, "RangeClamp: shorelineMinPx=-3 should clamp to 0.");
+    Check(res.config.shorelineMaxPx == 20, "RangeClamp: shorelineMaxPx=40 should clamp to 20.");
     Check(res.config.colorMode == "live", "RangeClamp: unknown colorMode should fall back to default 'live'.");
     Check(!res.config.wallpaperSampleAboveTaskbar, "RangeClamp: wallpaperSampleAboveTaskbar should parse false.");
     Check(res.config.windowSampleMode == "hybrid", "RangeClamp: unknown windowSampleMode should fall back to 'hybrid'.");
@@ -115,6 +122,21 @@ void TestRangeClampingAndWarnings() {
     Check(Near(res.config.submergedFullDepth, 0.50f), "RangeClamp: submergedFullDepth should clamp to 0.50.");
     Check(Near(res.config.windowPigmentStartTide, 0.70f), "RangeClamp: windowPigmentStartTide should clamp to 0.70.");
     Check(Near(res.config.slopeFlowFollow, 1.00f), "RangeClamp: slopeFlowFollow should clamp to 1.00.");
+
+    // Inverted shoreline bounds (min > max) must be normalized with a warning
+    {
+        const auto inv = tintide::ParseConfigJson(R"JSON({"shorelineMinPx": 12, "shorelineMaxPx": 4})JSON");
+        Check(inv.ok, "ShorelineOrder: inverted bounds should still parse cleanly.");
+        Check(inv.config.shorelineMinPx == 4 && inv.config.shorelineMaxPx == 4, "ShorelineOrder: min should clamp down to max.");
+        Check(inv.warnings.size() == 1, "ShorelineOrder: expected 1 warning for min > max.");
+    }
+    // Only shorelineMinPx specified above default max (5) should raise max to match
+    {
+        const auto raised = tintide::ParseConfigJson(R"JSON({"shorelineMinPx": 9})JSON");
+        Check(raised.ok, "ShorelineOrder: min-only above default max should parse cleanly.");
+        Check(raised.config.shorelineMinPx == 9 && raised.config.shorelineMaxPx == 9, "ShorelineOrder: omitted max should rise to match explicit min.");
+        Check(raised.warnings.size() == 1, "ShorelineOrder: expected 1 warning when raising omitted max.");
+    }
 }
 
 void TestMalformedAndTypeErrorsRejected() {
@@ -137,6 +159,15 @@ void TestMalformedAndTypeErrorsRejected() {
     {
         const auto res = tintide::ParseConfigJson(R"JSON({"enableShoreline": 1})JSON");
         Check(!res.ok && !res.error.empty(), "TypeError: number for enableShoreline must fail.");
+    }
+    // Wrong field type for shorelineMinPx / shorelineMaxPx
+    {
+        const auto res = tintide::ParseConfigJson(R"JSON({"shorelineMinPx": "low"})JSON");
+        Check(!res.ok && !res.error.empty(), "TypeError: string for shorelineMinPx must fail.");
+    }
+    {
+        const auto res = tintide::ParseConfigJson(R"JSON({"shorelineMaxPx": true})JSON");
+        Check(!res.ok && !res.error.empty(), "TypeError: bool for shorelineMaxPx must fail.");
     }
     // Wrong field type for autoCheckUpdate
     {

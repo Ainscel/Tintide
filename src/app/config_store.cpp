@@ -20,6 +20,7 @@ std::string SummarizeConfig(const AppConfig& cfg) {
         << ", winPct=" << cfg.windowColorPercent << "%"
         << ", sharp=" << cfg.streamSharpness
         << ", shoreline=" << (cfg.enableShoreline ? "on" : "off")
+        << "(" << cfg.shorelineMinPx << "~" << cfg.shorelineMaxPx << "px)"
         << ", bowWave=" << (cfg.enableBowWave ? "on" : "off")
         << ", trayMode=" << cfg.trayReadabilityMode
         << ", colorMode=" << cfg.colorMode

@@ -10,7 +10,9 @@ struct AppConfig {
     float tideSlopeWidth = 1.0f;      // [0.30, 5.00] symmetric slope scale (1.0 => 8.0% taskbar width per side)
     int windowColorPercent = 40;      // [10, 75] window pigment ratio in percent (40 => baseline 4:6)
     float streamSharpness = 0.50f;    // [0.00, 1.00] 0=soft misty blend, 0.5=balanced default, 1=crisp weave
-    bool enableShoreline = true;            // 0~5px flowing micro-river at bottom edge
+    bool enableShoreline = true;            // Flowing micro-river at bottom edge in desktop state
+    int shorelineMinPx = 0;                 // [0, 20] logical px lower bound of desktop bottom shoreline
+    int shorelineMaxPx = 5;                 // [0, 20] logical px upper bound of desktop bottom shoreline (>= shorelineMinPx)
     bool enableBowWave = true;              // Subtle bow-wave piling when submerged window moves horizontally
     std::string trayReadabilityMode = "off"; // "off" | "shadow" (TAP DropShadow) | "fluid" (gentle shader softening)
     std::string colorMode = "live";           // "live" | "preset"

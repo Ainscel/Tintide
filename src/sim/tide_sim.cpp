@@ -146,7 +146,8 @@ TideStats TideSim::Step(
         : 46.0f;
 
     const bool effectiveMaximized = !snapshot.isUserPaused && snapshot.hasMaximizedWindow;
-    const bool effectiveShoreline = !snapshot.isUserPaused && config.enableShoreline;
+    const bool effectiveShoreline =
+        !snapshot.isUserPaused && config.enableShoreline && (config.shorelineMaxPx > 0);
 
     // Prepare sanitized multi-window dipped list (only used when not maximized and not user-paused).
     std::array<PreparedDip, kMaxPreparedDips> dips{};

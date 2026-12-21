@@ -419,6 +419,8 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
     bool seenWindowColorPercent = false;
     bool seenStreamSharpness = false;
     bool seenEnableShoreline = false;
+    bool seenShorelineMinPx = false;
+    bool seenShorelineMaxPx = false;
     bool seenEnableBowWave = false;
     bool seenTrayReadabilityMode = false;
     bool seenColorMode = false;
@@ -496,6 +498,22 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
                     return result;
                 }
                 result.config.enableShoreline = val;
+            } else if (key == "shorelineMinPx") {
+                seenShorelineMinPx = true;
+                float val = 0.0f;
+                if (!reader.ParseNumber(val)) {
+                    result.error = reader.Error();
+                    return result;
+                }
+                result.config.shorelineMinPx = ClampIntWithWarning(val, 0, 20, "shorelineMinPx", result.warnings);
+            } else if (key == "shorelineMaxPx") {
+                seenShorelineMaxPx = true;
+                float val = 5.0f;
+                if (!reader.ParseNumber(val)) {
+                    result.error = reader.Error();
+                    return result;
+                }
+                result.config.shorelineMaxPx = ClampIntWithWarning(val, 0, 20, "shorelineMaxPx", result.warnings);
             } else if (key == "enableBowWave") {
                 seenEnableBowWave = true;
                 bool val = true;
@@ -665,6 +683,24 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
         return result;
     }
 
+    if (result.config.shorelineMinPx > result.config.shorelineMaxPx) {
+        if (seenShorelineMinPx && !seenShorelineMaxPx) {
+            std::ostringstream oss;
+            oss << "Field 'shorelineMinPx' (" << result.config.shorelineMinPx
+                << ") exceeds default 'shorelineMaxPx' (" << result.config.shorelineMaxPx
+                << "); raised 'shorelineMaxPx' to " << result.config.shorelineMinPx << ".";
+            result.warnings.push_back(oss.str());
+            result.config.shorelineMaxPx = result.config.shorelineMinPx;
+        } else {
+            std::ostringstream oss;
+            oss << "Field 'shorelineMinPx' (" << result.config.shorelineMinPx
+                << ") exceeds 'shorelineMaxPx' (" << result.config.shorelineMaxPx
+                << "); clamped 'shorelineMinPx' to " << result.config.shorelineMaxPx << ".";
+            result.warnings.push_back(oss.str());
+            result.config.shorelineMinPx = result.config.shorelineMaxPx;
+        }
+    }
+
     result.hasMissingCanonicalFields = !(
         seenFlowSpeed &&
         seenLaziness &&
@@ -672,6 +708,8 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
         seenWindowColorPercent &&
         seenStreamSharpness &&
         seenEnableShoreline &&
+        seenShorelineMinPx &&
+        seenShorelineMaxPx &&
         seenEnableBowWave &&
         seenTrayReadabilityMode &&
         seenColorMode &&
@@ -700,6 +738,8 @@ std::string SerializeConfigJson(const AppConfig& config) {
     oss << "  \"windowColorPercent\": " << config.windowColorPercent << ",\n";
     oss << "  \"streamSharpness\": " << config.streamSharpness << ",\n";
     oss << "  \"enableShoreline\": " << (config.enableShoreline ? "true" : "false") << ",\n";
+    oss << "  \"shorelineMinPx\": " << config.shorelineMinPx << ",\n";
+    oss << "  \"shorelineMaxPx\": " << config.shorelineMaxPx << ",\n";
     oss << "  \"enableBowWave\": " << (config.enableBowWave ? "true" : "false") << ",\n";
     oss << "  \"trayReadabilityMode\": " << EscapeJsonString(config.trayReadabilityMode) << ",\n";
     oss << "  \"colorMode\": " << EscapeJsonString(config.colorMode) << ",\n";

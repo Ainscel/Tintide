@@ -140,7 +140,18 @@ void TestShorelineToggleAndAdaptiveFrameTiers() {
     TINTIDE_EXPECT(frame.shorelineSmooth > 0.99f);
     TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Calm30Fps);
 
+    // Zero-height shoreline range (0..0px) on pure desktop also fades out and sleeps at 0 fps
+    cfg.enableShoreline = true;
+    cfg.shorelineMinPx = 0;
+    cfg.shorelineMaxPx = 0;
+    for (int i = 0; i < 240; ++i) {
+        sim.Step(1.0f / 60.0f, snap, cfg, frame);
+    }
+    TINTIDE_EXPECT(frame.shorelineSmooth < 0.001f);
+    TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Sleep0Fps);
+
     // Disable shoreline on pure desktop: smoothly fades to 0 and enters Sleep0Fps
+    cfg.shorelineMaxPx = 5;
     cfg.enableShoreline = false;
     for (int i = 0; i < 240; ++i) {
         sim.Step(1.0f / 60.0f, snap, cfg, frame);

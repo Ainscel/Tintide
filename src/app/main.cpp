@@ -569,7 +569,7 @@ void AttemptRenderDeviceRecovery(HWND hwnd, HostContext& ctx) {
                 metrics.logicalWidth,
                 metrics.logicalHeight)) {
             const bool shouldShowClear =
-                (ctx.suppression.IsUserPaused() || !ctx.lastConfig.enableShoreline) &&
+                (ctx.suppression.IsUserPaused() || !ctx.lastConfig.enableShoreline || ctx.lastConfig.shorelineMaxPx <= 0) &&
                 ctx.lastFrame.targetFpsTier == tintide::FrameRateTier::Sleep0Fps &&
                 ctx.lastFrame.maxTide < 0.001f &&
                 ctx.lastFrame.shorelineSmooth < 0.001f;
@@ -920,7 +920,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                         metrics.logicalWidth,
                         metrics.logicalHeight)) {
                     const bool shouldShowClear =
-                        (ctx->suppression.IsUserPaused() || !ctx->lastConfig.enableShoreline) &&
+                        (ctx->suppression.IsUserPaused() || !ctx->lastConfig.enableShoreline || ctx->lastConfig.shorelineMaxPx <= 0) &&
                         ctx->lastFrame.targetFpsTier == tintide::FrameRateTier::Sleep0Fps &&
                         ctx->lastFrame.maxTide < 0.001f &&
                         ctx->lastFrame.shorelineSmooth < 0.001f;

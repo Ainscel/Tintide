@@ -67,10 +67,10 @@ struct alignas(16) RiverConstants {
     float slopeFlowFollow;
 
     float wpLavender[3];
-    float pad0;
+    float shorelineMinPx;
 
     float wpPeach[3];
-    float pad1;
+    float shorelineMaxPx;
 
     PigmentLayerCB primaryLayers[kMaxPigmentLayers];
     PigmentLayerCB secondaryLayers[kMaxPigmentLayers];
@@ -875,11 +875,14 @@ bool D3DRenderer::RenderRiver(const RenderFrame& frame, const AppConfig& config)
     CopyRgb(cb.wpSkyMist, frame.wallpaper.skyMist);
     cb.slopeFlowFollow = std::clamp(config.slopeFlowFollow, 0.20f, 1.0f);
 
+    const int clampedShoreMin = std::clamp(config.shorelineMinPx, 0, 20);
+    const int clampedShoreMax = std::clamp(std::max(clampedShoreMin, config.shorelineMaxPx), 0, 20);
+
     CopyRgb(cb.wpLavender, frame.wallpaper.lavender);
-    cb.pad0 = 0.0f;
+    cb.shorelineMinPx = static_cast<float>(clampedShoreMin);
 
     CopyRgb(cb.wpPeach, frame.wallpaper.peach);
-    cb.pad1 = 0.0f;
+    cb.shorelineMaxPx = static_cast<float>(clampedShoreMax);
 
     for (std::size_t i = 0; i < kMaxPigmentLayers; ++i) {
         CopyPigmentLayer(cb.primaryLayers[i], frame.primaryLayers[i]);

@@ -44,10 +44,10 @@ cbuffer RiverConstants : register(b0) {
     float  u_slopeFlowFollow;
 
     float3 u_wpLavender;
-    float  u_pad0;
+    float  u_shorelineMinPx;
 
     float3 u_wpPeach;
-    float  u_pad1;
+    float  u_shorelineMaxPx;
 
     PigmentLayerCB u_primaryLayers[kMaxPigmentLayers];
     PigmentLayerCB u_secondaryLayers[kMaxPigmentLayers];
@@ -438,14 +438,17 @@ float4 PSMain(VSOut i) : SV_Target {
     float localAttach = tideSample.b;
     float tideOutMask = tideSample.a;
 
-    // 1. 0 ~ 5px flowing micro-river along the bottom edge
+    // 1. Configurable flowing micro-river along the bottom edge (default 0 ~ 5px)
     float w1 = 0.5f + 0.5f * sin(x * 5.4f - tFlow * 0.78f);
     float w2 = 0.5f + 0.5f * sin(x * 11.2f - tFlow * 0.52f + 1.8f);
     float w3 = 0.5f + 0.5f * sin(x * 2.6f - tFlow * 0.28f + 3.4f);
     float shoreRaw = saturate(0.54f * w1 + 0.28f * w2 + 0.18f * w3);
     float shoreShape = (shoreRaw > 1e-5f) ? pow(shoreRaw, 1.35f) : 0.0f;
-    float shorePeakNorm = clamp(5.3f / max(24.0f, u_taskbarHeightLogical), 0.06f, 0.20f);
-    float shoreH = (shorePeakNorm * shoreShape) * u_shoreline;
+    float tbH = max(24.0f, u_taskbarHeightLogical);
+    float shoreMinPx = clamp(u_shorelineMinPx, 0.0f, tbH * 0.5f);
+    float shoreMaxPx = clamp(max(shoreMinPx, u_shorelineMaxPx), shoreMinPx, tbH * 0.5f);
+    float shorePx = lerp(shoreMinPx, shoreMaxPx, shoreShape);
+    float shoreH = clamp(shorePx / tbH, 0.0f, 0.50f) * u_shoreline;
 
     float freeWave = 0.068f * sin(x * 5.2f - tFlow * 0.85f) + 0.038f * sin(x * 8.4f - tFlow * 0.55f + 1.1f);
     float attachHere = max(u_attached, localAttach * 0.92f);
@@ -555,7 +558,7 @@ float4 PSMain(VSOut i) : SV_Target {
 
     float shoreFlowA = SafeSmoothstep(0.25f, 0.85f, sin(x * 7.8f - tFlow * 0.95f + y * 5.0f) * 0.5f + 0.5f);
     float shoreFlowB = SafeSmoothstep(0.45f, 0.92f, sin(x * 4.2f - tFlow * 0.62f + 2.3f) * 0.5f + 0.5f);
-    float nearBottom = (1.0f - SafeSmoothstep(0.0f, 0.16f, y)) * u_shoreline * (1.0f - localTide * 0.75f);
+    float nearBottom = (1.0f - SafeSmoothstep(0.0f, max(0.16f, shoreH * 1.35f), y)) * u_shoreline * (1.0f - localTide * 0.75f);
     col = lerp(col, u_wpSkyMist, shoreFlowA * 0.52f * nearBottom);
     col = lerp(col, u_wpPeach, shoreFlowB * 0.34f * nearBottom);
 
