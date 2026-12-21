@@ -100,6 +100,7 @@ private:
         AutoStart,
         OpenConfig,
         OpenLogs,
+        EnableVerboseLogs,
         ResetAll,
         // About
         OpenProjectUrl,
@@ -158,6 +159,7 @@ private:
     void RecomputeLayout();
     void Render();
 
+    [[nodiscard]] bool IsRowVisible(const RowLayout& row) const noexcept;
     [[nodiscard]] bool IsRowModified(SettingId id) const noexcept;
     [[nodiscard]] bool AnySettingModified() const noexcept;
     [[nodiscard]] float GetRowNumericValue(SettingId id) const noexcept;

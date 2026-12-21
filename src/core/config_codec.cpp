@@ -431,6 +431,7 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
     bool seenWindowPigmentStartTide = false;
     bool seenSlopeFlowFollow = false;
     bool seenAutoCheckUpdate = false;
+    bool seenEnableVerboseLogs = false;
 
     reader.SkipWhitespace();
     if (!reader.AtEnd() && reader.Peek() == '}') {
@@ -609,6 +610,14 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
                     return result;
                 }
                 result.config.autoCheckUpdate = val;
+            } else if (key == "enableVerboseLogs") {
+                seenEnableVerboseLogs = true;
+                bool val = false;
+                if (!reader.ParseBool(val)) {
+                    result.error = reader.Error();
+                    return result;
+                }
+                result.config.enableVerboseLogs = val;
             } else {
                 // Unknown keys (including legacy Step 1B "preview" objects) are skipped silently.
                 if (!reader.SkipValue(1)) {
@@ -657,7 +666,8 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
         seenSubmergedFullDepth &&
         seenWindowPigmentStartTide &&
         seenSlopeFlowFollow &&
-        seenAutoCheckUpdate
+        seenAutoCheckUpdate &&
+        seenEnableVerboseLogs
     );
     result.ok = true;
     return result;
@@ -684,7 +694,8 @@ std::string SerializeConfigJson(const AppConfig& config) {
     oss << "  \"submergedFullDepth\": " << config.submergedFullDepth << ",\n";
     oss << "  \"windowPigmentStartTide\": " << config.windowPigmentStartTide << ",\n";
     oss << "  \"slopeFlowFollow\": " << config.slopeFlowFollow << ",\n";
-    oss << "  \"autoCheckUpdate\": " << (config.autoCheckUpdate ? "true" : "false") << "\n";
+    oss << "  \"autoCheckUpdate\": " << (config.autoCheckUpdate ? "true" : "false") << ",\n";
+    oss << "  \"enableVerboseLogs\": " << (config.enableVerboseLogs ? "true" : "false") << "\n";
     oss << "}\n";
     return oss.str();
 }

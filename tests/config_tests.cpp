@@ -49,6 +49,7 @@ void TestDefaultRoundTrip() {
     Check(Near(res.config.windowPigmentStartTide, defaults.windowPigmentStartTide), "RoundTrip: windowPigmentStartTide mismatch.");
     Check(Near(res.config.slopeFlowFollow, defaults.slopeFlowFollow), "RoundTrip: slopeFlowFollow mismatch.");
     Check(res.config.autoCheckUpdate == defaults.autoCheckUpdate, "RoundTrip: autoCheckUpdate mismatch.");
+    Check(res.config.enableVerboseLogs == defaults.enableVerboseLogs, "RoundTrip: enableVerboseLogs mismatch.");
 }
 
 void TestBomPartialAndLegacyPreviewIgnored() {
@@ -76,6 +77,7 @@ void TestBomPartialAndLegacyPreviewIgnored() {
     Check(res.config.colorPreset == "warm", "LegacyPreview: colorPreset should be 'warm'.");
     Check(!res.config.enableTrayClamp, "LegacyPreview: enableTrayClamp should be false.");
     Check(res.config.autoCheckUpdate, "LegacyPreview: omitted autoCheckUpdate should keep default true.");
+    Check(!res.config.enableVerboseLogs, "LegacyPreview: omitted enableVerboseLogs should keep default false.");
 }
 
 void TestRangeClampingAndWarnings() {

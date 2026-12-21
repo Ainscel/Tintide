@@ -25,6 +25,7 @@ AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}/releases
 DefaultDirName={autopf}\{#MyAppName}
+DisableDirPage=no
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
@@ -52,8 +53,10 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [CustomMessages]
 chinesesimplified.AutoStartTaskDesc=开机自动启动 Tintide（通过任务计划程序无延迟启动）
 english.AutoStartTaskDesc=Start Tintide automatically at Windows logon (zero delay)
-chinesesimplified.RemoveUserDataPrompt=是否同时删除 Tintide 的个人配置与日志（%LOCALAPPDATA%\Tintide）？
-english.RemoveUserDataPrompt=Do you also want to delete Tintide personal settings and logs (%LOCALAPPDATA%\Tintide)?
+chinesesimplified.OverwriteInstallNotice=已检测到本地安装路径，将覆盖安装（保留个人配置）
+english.OverwriteInstallNotice=Existing local installation detected. Setup will overwrite it in place (settings preserved).
+chinesesimplified.OverwriteInstallNoticeWithVer=已检测到本地安装路径（当前版本 v%1），将覆盖安装（保留个人配置）
+english.OverwriteInstallNoticeWithVer=Existing local installation detected (v%1). Setup will overwrite it in place (settings preserved).
 
 [Tasks]
 Name: "autostart"; Description: "{cm:AutoStartTaskDesc}"; GroupDescription: "{cm:AutoStartProgramGroupDescription}"
@@ -77,9 +80,170 @@ Filename: "{app}\{#MyAppExeName}"; Flags: nowait runasoriginaluser; Check: Shoul
 [Code]
 const
   MOVEFILE_DELAY_UNTIL_REBOOT = $00000004;
+  UNINSTALL_REG_SUBKEY = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8C3A5E2F-9D41-4B7A-A612-3F8E1C9B4D50}_is1';
+
+var
+  DetectedInstallDir: string;
+  DetectedInstallVersion: string;
+  OverwriteNoticeLabel: TNewStaticText;
+  PrevDirEditChange: TNotifyEvent;
 
 function MoveFileExW(lpExistingFileName: string; lpNewFileName: LongInt; dwFlags: DWORD): BOOL;
   external 'MoveFileExW@kernel32.dll stdcall';
+
+function NormalizeDirPath(const DirPath: string): string;
+begin
+  Result := Trim(DirPath);
+  while (Length(Result) > 3) and (Result[Length(Result)] = '\') do
+    Delete(Result, Length(Result), 1);
+end;
+
+function IsDirectoryEmpty(const DirPath: string): Boolean;
+var
+  FindRec: TFindRec;
+begin
+  Result := True;
+  if not DirExists(DirPath) then
+    Exit;
+
+  if FindFirst(AddBackslash(DirPath) + '*', FindRec) then
+  begin
+    try
+      repeat
+        if (FindRec.Name <> '.') and (FindRec.Name <> '..') then
+        begin
+          Result := False;
+          Exit;
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+end;
+
+procedure DetectExistingInstallation();
+var
+  InstallLoc: string;
+  DisplayVer: string;
+begin
+  DetectedInstallDir := '';
+  DetectedInstallVersion := '';
+
+  if RegQueryStringValue(HKLM, UNINSTALL_REG_SUBKEY, 'InstallLocation', InstallLoc) or
+     RegQueryStringValue(HKCU, UNINSTALL_REG_SUBKEY, 'InstallLocation', InstallLoc) then
+  begin
+    InstallLoc := NormalizeDirPath(InstallLoc);
+    if (InstallLoc <> '') and DirExists(InstallLoc) then
+    begin
+      DetectedInstallDir := InstallLoc;
+      if RegQueryStringValue(HKLM, UNINSTALL_REG_SUBKEY, 'DisplayVersion', DisplayVer) or
+         RegQueryStringValue(HKCU, UNINSTALL_REG_SUBKEY, 'DisplayVersion', DisplayVer) then
+      begin
+        DetectedInstallVersion := Trim(DisplayVer);
+      end;
+    end;
+  end;
+end;
+
+procedure UpdateOverwriteNotice();
+var
+  CurrentDir: string;
+  IsOverwrite: Boolean;
+begin
+  if OverwriteNoticeLabel = nil then
+    Exit;
+
+  CurrentDir := NormalizeDirPath(WizardForm.DirEdit.Text);
+  IsOverwrite := False;
+
+  if (DetectedInstallDir <> '') and (CompareText(CurrentDir, DetectedInstallDir) = 0) then
+  begin
+    IsOverwrite := True;
+  end
+  else if (CurrentDir <> '') and FileExists(AddBackslash(CurrentDir) + '{#MyAppExeName}') then
+  begin
+    IsOverwrite := True;
+  end;
+
+  if IsOverwrite then
+  begin
+    if (DetectedInstallDir <> '') and (CompareText(CurrentDir, DetectedInstallDir) = 0) and (DetectedInstallVersion <> '') then
+      OverwriteNoticeLabel.Caption := FmtMessage(CustomMessage('OverwriteInstallNoticeWithVer'), [DetectedInstallVersion])
+    else
+      OverwriteNoticeLabel.Caption := CustomMessage('OverwriteInstallNotice');
+    OverwriteNoticeLabel.Visible := True;
+  end
+  else
+  begin
+    OverwriteNoticeLabel.Visible := False;
+  end;
+end;
+
+procedure OnDirEditChange(Sender: TObject);
+begin
+  if PrevDirEditChange <> nil then
+    PrevDirEditChange(Sender);
+  UpdateOverwriteNotice();
+end;
+
+procedure OnCustomDirBrowseClick(Sender: TObject);
+var
+  SelectedDir: string;
+  LeafName: string;
+begin
+  SelectedDir := NormalizeDirPath(WizardForm.DirEdit.Text);
+  if not DirExists(SelectedDir) then
+    SelectedDir := ExtractFileDir(SelectedDir);
+
+  if BrowseForFolder(SetupMessage(msgSelectDirectoryLabel), SelectedDir, True) then
+  begin
+    SelectedDir := NormalizeDirPath(SelectedDir);
+    LeafName := ExtractFileName(SelectedDir);
+
+    // Preserve exact folder if user picked an empty/newly-created folder,
+    // a folder already named Tintide, or an existing Tintide installation.
+    if (CompareText(LeafName, '{#MyAppName}') <> 0) and
+       (not FileExists(AddBackslash(SelectedDir) + '{#MyAppExeName}')) and
+       (not IsDirectoryEmpty(SelectedDir)) then
+    begin
+      SelectedDir := AddBackslash(SelectedDir) + '{#MyAppName}';
+    end;
+
+    WizardForm.DirEdit.Text := SelectedDir;
+    UpdateOverwriteNotice();
+  end;
+end;
+
+procedure InitializeWizard();
+begin
+  DetectExistingInstallation();
+
+  // Enable native "Make New Folder" button in the directory browser dialog.
+  WizardForm.DirBrowseButton.OnClick := @OnCustomDirBrowseClick;
+  PrevDirEditChange := WizardForm.DirEdit.OnChange;
+  WizardForm.DirEdit.OnChange := @OnDirEditChange;
+
+  OverwriteNoticeLabel := TNewStaticText.Create(WizardForm.SelectDirPage);
+  OverwriteNoticeLabel.Parent := WizardForm.SelectDirPage;
+  OverwriteNoticeLabel.Left := WizardForm.DirEdit.Left;
+  OverwriteNoticeLabel.Top := WizardForm.DirEdit.Top + WizardForm.DirEdit.Height + ScaleY(10);
+  OverwriteNoticeLabel.Width := WizardForm.DirBrowseButton.Left + WizardForm.DirBrowseButton.Width - WizardForm.DirEdit.Left;
+  OverwriteNoticeLabel.Height := ScaleY(36);
+  OverwriteNoticeLabel.AutoSize := False;
+  OverwriteNoticeLabel.WordWrap := True;
+  OverwriteNoticeLabel.Font.Style := [fsBold];
+  OverwriteNoticeLabel.Font.Color := $00D46400; // Accent blue (BGR)
+  OverwriteNoticeLabel.Visible := False;
+
+  UpdateOverwriteNotice();
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID = wpSelectDir then
+    UpdateOverwriteNotice();
+end;
 
 function HasCmdLineSwitch(const SwitchName: string): Boolean;
 var
@@ -182,16 +346,36 @@ begin
   end;
 end;
 
+procedure DeleteFileWithLockTolerance(const FilePath: string);
+begin
+  if not FileExists(FilePath) then
+    Exit;
+  if not DeleteFile(FilePath) then
+  begin
+    Log('Locked file scheduled for reboot deletion: ' + FilePath);
+    MoveFileExW(FilePath, 0, MOVEFILE_DELAY_UNTIL_REBOOT);
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataRoot: string;
   UpdatesDir: string;
   TapRuntimeDir: string;
   LogsDir: string;
+  TempDir: string;
   HasLockedTapFiles: Boolean;
 begin
   if CurUninstallStep <> usPostUninstall then
     Exit;
+
+  // Clean up TAP temporary logs in %TEMP%
+  TempDir := GetEnv('TEMP');
+  if TempDir <> '' then
+  begin
+    DeleteFileWithLockTolerance(AddBackslash(TempDir) + 'tintide_tap.log');
+    DeleteFileWithLockTolerance(AddBackslash(TempDir) + 'tintide_tap.prev.log');
+  end;
 
   DataRoot := ExpandConstant('{localappdata}\Tintide');
   if not DirExists(DataRoot) then
@@ -204,20 +388,14 @@ begin
   TapRuntimeDir := AddBackslash(DataRoot) + 'tap_runtime';
   CleanupTapRuntimeWithLockTolerance(TapRuntimeDir, HasLockedTapFiles);
 
-  if not UninstallSilent then
-  begin
-    if MsgBox(CustomMessage('RemoveUserDataPrompt'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
-    begin
-      DeleteFile(AddBackslash(DataRoot) + 'config.json');
-      LogsDir := AddBackslash(DataRoot) + 'logs';
-      if DirExists(LogsDir) then
-        DelTree(LogsDir, True, True, True);
+  DeleteFileWithLockTolerance(AddBackslash(DataRoot) + 'config.json');
+  LogsDir := AddBackslash(DataRoot) + 'logs';
+  if DirExists(LogsDir) then
+    DelTree(LogsDir, True, True, True);
 
-      if not RemoveDir(DataRoot) then
-      begin
-        if HasLockedTapFiles then
-          MoveFileExW(DataRoot, 0, MOVEFILE_DELAY_UNTIL_REBOOT);
-      end;
-    end;
+  if not RemoveDir(DataRoot) then
+  begin
+    if HasLockedTapFiles then
+      MoveFileExW(DataRoot, 0, MOVEFILE_DELAY_UNTIL_REBOOT);
   end;
 end;

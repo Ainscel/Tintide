@@ -17,6 +17,7 @@ namespace {
 struct TapLoggerState {
     std::mutex mutex;
     std::filesystem::path logPath;
+    std::uintmax_t approxBytes = 0;
     bool pathResolved = false;
 };
 
@@ -115,7 +116,15 @@ void TapLogger::Write(std::string_view level, std::string_view message) {
     if (!state.pathResolved) {
         state.logPath = ResolveTapLogPath();
         RotateTapLogIfOversized(state.logPath);
+        std::error_code sizeEc;
+        const auto existingSize = std::filesystem::file_size(state.logPath, sizeEc);
+        state.approxBytes = sizeEc ? 0u : existingSize;
         state.pathResolved = true;
+    } else if (state.approxBytes >= kMaxTapLogBytes) {
+        RotateTapLogIfOversized(state.logPath);
+        std::error_code sizeEc;
+        const auto existingSize = std::filesystem::file_size(state.logPath, sizeEc);
+        state.approxBytes = sizeEc ? 0u : existingSize;
     }
 
     std::ostringstream oss;
@@ -129,6 +138,7 @@ void TapLogger::Write(std::string_view level, std::string_view message) {
     if (out.is_open()) {
         out.write(line.data(), static_cast<std::streamsize>(line.size()));
         out.flush();
+        state.approxBytes += line.size();
     }
 }
 

@@ -23,6 +23,9 @@ public:
     bool Initialize(const std::filesystem::path& preferredLogDir = {});
     void Shutdown();
 
+    void SetMinLevel(LogLevel level) noexcept;
+    [[nodiscard]] LogLevel MinLevel() const noexcept;
+
     void Log(LogLevel level, std::string_view component, std::string_view message);
     [[nodiscard]] std::filesystem::path LogFilePath() const;
 

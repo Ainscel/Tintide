@@ -688,6 +688,17 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         SyncColorSamplerRequest(*ctx);
         if (ctx->configStore != nullptr) {
             const tintide::AppConfig latestCfg = ctx->configStore->CurrentConfig();
+            const tintide::LogLevel targetLevel =
+                latestCfg.enableVerboseLogs ? tintide::LogLevel::Debug : tintide::LogLevel::Info;
+            if (tintide::Logger::Instance().MinLevel() != targetLevel) {
+                tintide::Logger::Instance().SetMinLevel(targetLevel);
+                tintide::LogInfo(
+                    "Main",
+                    latestCfg.enableVerboseLogs
+                        ? "Verbose diagnostic logging enabled (minLevel=DEBUG)."
+                        : "Verbose diagnostic logging disabled (minLevel=INFO)."
+                );
+            }
             ctx->settingsWindow.SyncExternalConfig(latestCfg);
             SyncAutoUpdateTimer(hwnd, *ctx, latestCfg.autoCheckUpdate);
         }
@@ -1295,6 +1306,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     configStore.Initialize(ctx.configPath);
     const tintide::AppConfig initialConfig = configStore.CurrentConfig();
     ctx.lastConfig = initialConfig;
+    tintide::Logger::Instance().SetMinLevel(
+        initialConfig.enableVerboseLogs ? tintide::LogLevel::Debug : tintide::LogLevel::Info
+    );
 
     // Hidden top-level window (NOT HWND_MESSAGE) so it receives TaskbarCreated,
     // WM_DISPLAYCHANGE, WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WM_POWERBROADCAST, and tray callbacks.

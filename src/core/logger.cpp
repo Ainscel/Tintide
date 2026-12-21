@@ -5,6 +5,7 @@
 
 #include <Windows.h>
 
+#include <atomic>
 #include <cstdio>
 #include <fstream>
 #include <iomanip>
@@ -19,6 +20,8 @@ struct LoggerState {
     std::mutex mutex;
     std::ofstream stream;
     std::filesystem::path logPath;
+    std::uintmax_t currentFileBytes = 0;
+    std::atomic<std::uint8_t> minLevel{static_cast<std::uint8_t>(LogLevel::Info)};
     bool initialized = false;
 };
 
@@ -88,9 +91,27 @@ bool TryOpenLogInDir(LoggerState& state, const std::filesystem::path& dir) {
     if (!state.stream.is_open()) {
         return false;
     }
+    std::error_code sizeEc;
+    const auto existingSize = std::filesystem::file_size(candidate, sizeEc);
+    state.currentFileBytes = sizeEc ? 0u : existingSize;
     state.logPath = candidate;
     state.initialized = true;
     return true;
+}
+
+void RotateOpenLogIfNeeded(LoggerState& state) {
+    if (!state.stream.is_open() || state.logPath.empty() || state.currentFileBytes < kMaxLogFileBytes) {
+        return;
+    }
+    state.stream.flush();
+    state.stream.close();
+
+    std::filesystem::path prevFile = state.logPath;
+    prevFile.replace_extension(L".prev.log");
+    ::MoveFileExW(state.logPath.c_str(), prevFile.c_str(), MOVEFILE_REPLACE_EXISTING);
+
+    state.stream.open(state.logPath, std::ios::out | std::ios::trunc | std::ios::binary);
+    state.currentFileBytes = 0;
 }
 
 std::string FormatSystemMessage(DWORD code) {
@@ -153,8 +174,20 @@ void Logger::Shutdown() {
     state.initialized = false;
 }
 
+void Logger::SetMinLevel(LogLevel level) noexcept {
+    GetState().minLevel.store(static_cast<std::uint8_t>(level), std::memory_order_relaxed);
+}
+
+LogLevel Logger::MinLevel() const noexcept {
+    return static_cast<LogLevel>(GetState().minLevel.load(std::memory_order_relaxed));
+}
+
 void Logger::Log(LogLevel level, std::string_view component, std::string_view message) {
     auto& state = GetState();
+    if (static_cast<std::uint8_t>(level) < state.minLevel.load(std::memory_order_relaxed)) {
+        return;
+    }
+
     std::lock_guard<std::mutex> lock(state.mutex);
 
     const DWORD pid = ::GetCurrentProcessId();
@@ -169,8 +202,14 @@ void Logger::Log(LogLevel level, std::string_view component, std::string_view me
     const std::string line = oss.str();
 
     if (state.stream.is_open()) {
-        state.stream.write(line.data(), static_cast<std::streamsize>(line.size()));
-        state.stream.flush();
+        RotateOpenLogIfNeeded(state);
+        if (state.stream.is_open()) {
+            state.stream.write(line.data(), static_cast<std::streamsize>(line.size()));
+            state.currentFileBytes += line.size();
+            if (level >= LogLevel::Warn) {
+                state.stream.flush();
+            }
+        }
     }
 
 #ifdef _DEBUG

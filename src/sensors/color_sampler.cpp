@@ -816,7 +816,7 @@ public:
         hasDeliveredInitialFrame_ = false;
 
         if (prevHwnd != nullptr && reason != nullptr && std::string_view(reason) != "dtor") {
-            LogInfo(
+            LogDebug(
                 "ColorSampler",
                 "Closed persistent WGC stream [" + prevTag + "] for " + FormatHwnd(prevHwnd) +
                     " (reason=" + reason + ")."
@@ -1003,7 +1003,7 @@ private:
         poolSize_ = itemSize;
         hasDeliveredInitialFrame_ = false;
 
-        LogInfo(
+        LogDebug(
             "ColorSampler",
             "Opened persistent WGC stream [" + slotTag_ + "] for " + FormatHwnd(targetHwnd) +
                 " (" + std::to_string(itemSize.Width) + "x" + std::to_string(itemSize.Height) +
@@ -1862,7 +1862,7 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                         hasWallpaper = true;
                         wallpaperChanged = true;
                         if (significantLog) {
-                            LogInfo(
+                            LogDebug(
                                 "ColorSampler",
                                 "Dynamic wallpaper palette updated: deep=" + FormatRgb(extracted.deep) +
                                     " blue=" + FormatRgb(extracted.blue) +
@@ -1911,7 +1911,7 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                             currentWallpaper = extracted;
                             hasWallpaper = true;
                             wallpaperChanged = true;
-                            LogInfo(
+                            LogDebug(
                                 "ColorSampler",
                                 "Static wallpaper palette updated: deep=" + FormatRgb(extracted.deep) +
                                     " blue=" + FormatRgb(extracted.blue) +
@@ -2093,7 +2093,7 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                     status = captureWithWgcFallback();
                     if (status == CaptureStatus::Ok || status == CaptureStatus::Unchanged) {
                         slot.pwFallbackWindowId = target.id;
-                        LogInfo(
+                        LogDebug(
                             "ColorSampler",
                             std::string("Window [") + slotTag + "] " + FormatHwnd(targetHwnd) +
                                 " switched to persistent WGC fallback (PrintWindow: " + pwErr + ")."
@@ -2111,7 +2111,7 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                         slot.current = outcome.committedPalette;
                         slot.hasPalette = true;
                         outChanged = true;
-                        LogInfo(
+                        LogDebug(
                             "ColorSampler",
                             std::string("Committed live window palette [") + slotTag + "|WGC-Persistent] for " +
                                 FormatHwnd(targetHwnd) + " [confirmed-static]: win=" + FormatRgb(slot.current.winRgb) +
@@ -2152,7 +2152,7 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                 slot.current = outcome.committedPalette;
                 slot.hasPalette = true;
                 outChanged = true;
-                LogInfo(
+                LogDebug(
                     "ColorSampler",
                     std::string("Committed live window palette [") + slotTag + "|" + backendTag + "] for " +
                         FormatHwnd(targetHwnd) + modeTag +

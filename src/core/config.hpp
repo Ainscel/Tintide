@@ -23,6 +23,7 @@ struct AppConfig {
     float windowPigmentStartTide = 0.45f;     // [0.20, 0.70] tide ratio where fullscreen/snapped window pigment starts
     float slopeFlowFollow = 0.96f;            // [0.20, 1.00] stream compression/bending conformance along water contour
     bool autoCheckUpdate = true;              // Startup (15s) + every 24h silent GitHub Releases check
+    bool enableVerboseLogs = false;           // Record high-frequency DEBUG diagnostics when enabled
 };
 
 } // namespace tintide

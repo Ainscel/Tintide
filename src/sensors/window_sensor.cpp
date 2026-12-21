@@ -717,7 +717,7 @@ void WindowSensor::ScanNow(const char* trigger) {
         (qunsState == UserNotificationState::Busy || qunsState == UserNotificationState::RunningD3DFullScreen);
     if (ignoredPotentiallyFalseQuns) {
         if (!loggedIgnoredQuns_ || lastIgnoredQunsState_ != qunsState) {
-            LogInfo(
+            LogDebug(
                 "WindowSensor",
                 "Ignored non-authoritative " +
                     FormatSuppressionDiagnostic(qunsState, qunsFullscreen, enumCtx.foregroundHwnd, fgIsRealApp, 0)
@@ -738,7 +738,7 @@ void WindowSensor::ScanNow(const char* trigger) {
             DiagnoseWindowSnapshot(prevMaxHwnd, enumCtx.prevMaxSeenAboveDesktopShell, enumCtx.hitDesktopShell);
     }
     if (stab.glitchAbsorbed) {
-        LogInfo(
+        LogDebug(
             "WindowSensor",
             "Absorbed transient Maximized -> Desktop glitch (" + pendingDropDiag_ +
                 "; recovered via " + safeTrigger + ")"
@@ -783,7 +783,7 @@ void WindowSensor::ScanNow(const char* trigger) {
             msg += DiagnoseWindowSnapshot(prevMaxHwnd, enumCtx.prevMaxSeenAboveDesktopShell, enumCtx.hitDesktopShell);
         }
         msg += ")";
-        LogInfo("WindowSensor", msg);
+        LogDebug("WindowSensor", msg);
         pendingDropDiag_.clear();
 
         // Any real discrete state transition schedules a short + long post-transition settle re-scan

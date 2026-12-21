@@ -78,7 +78,7 @@ void FramePacer::LogTierTransitionIfNeeded(FrameRateTier tier, std::string_view 
         msg.append(sleepReason.data(), sleepReason.size());
         msg += ")";
     }
-    LogInfo("FramePacer", msg);
+    LogDebug("FramePacer", msg);
     lastTier_ = tier;
 }
 

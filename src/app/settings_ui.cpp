@@ -496,8 +496,12 @@ void SettingsWindow::SyncExternalConfig(const AppConfig& config) {
     if (draggingSliderRow_ >= 0) {
         return;
     }
+    const bool modeChanged = (config_.colorMode != config.colorMode);
     config_ = config;
     if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
+        if (modeChanged) {
+            RecomputeLayout();
+        }
         ::InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
@@ -580,9 +584,9 @@ void SettingsWindow::BuildRowDescriptors() {
         rows_.push_back(std::move(r));
     };
 
-    // 1. 外观 (6 rows)
-    addSeg(NavTab::Appearance, L"配色来源", SettingId::ColorMode, L"色彩模式", L"实时取色自壁纸与当前窗口，或使用内置预设", {L"实时取色", L"预设配色"});
-    addSeg(NavTab::Appearance, L"", SettingId::ColorPreset, L"预设配色", L"预设模式及受限窗口的兜底配色方案", {L"洁白", L"暖阳", L"深夜", L"薄荷"});
+    // 1. 外观 (6 rows; ColorPreset collapses when colorMode == "live")
+    addSeg(NavTab::Appearance, L"配色来源", SettingId::ColorMode, L"色彩模式", L"实时取色自壁纸与当前窗口，或使用固定配色方案", {L"实时取色", L"固定配色"});
+    addSeg(NavTab::Appearance, L"", SettingId::ColorPreset, L"固定配色", L"选择固定的任务栏河流配色方案", {L"洁白", L"暖阳", L"深夜", L"薄荷"});
     addInt(NavTab::Appearance, L"画面质感", SettingId::WindowColorPercent, L"窗口色占比", L"调节窗口色与壁纸色的编织浓淡（默认 40%）", 10, 75);
     addFloat(NavTab::Appearance, L"", SettingId::StreamSharpness, L"丝流质感", L"柔雾融合  ↔  清晰编织", 0.00f, 1.00f, 0.02f);
     addToggle(NavTab::Appearance, L"", SettingId::EnableShoreline, L"底边流动细河", L"纯桌面静息时在屏幕底边保留 0~5px 微起伏细流");
@@ -603,10 +607,11 @@ void SettingsWindow::BuildRowDescriptors() {
     addFloat(NavTab::Advanced, L"", SettingId::WindowPigmentStartTide, L"窗口色起流时机", L"全屏/分屏涨潮越过该水位后窗口色开始流入", 0.20f, 0.70f, 0.01f);
     addFloat(NavTab::Advanced, L"", SettingId::SlopeFlowFollow, L"坡面水流线弯折贴合度", L"丝流随局部水位坡面等比压缩弯折的紧贴程度", 0.20f, 1.00f, 0.02f);
 
-    // 4. 系统 (4 rows)
+    // 4. 系统 (5 rows)
     addToggle(NavTab::System, L"常规", SettingId::AutoStart, L"开机自动启动", L"通过任务计划程序在登录 Windows 时无延迟启动");
     addAction(NavTab::System, L"配置与日志", SettingId::OpenConfig, L"配置文件", L"编辑用户配置目录中的 config.json，保存后实时热生效", L"打开文件");
     addAction(NavTab::System, L"", SettingId::OpenLogs, L"运行日志", L"查看主程序与任务栏挂载模块的诊断日志目录", L"打开目录");
+    addToggle(NavTab::System, L"", SettingId::EnableVerboseLogs, L"详细诊断日志", L"记录窗口探测与实时取色的详细流水，仅建议排查问题时开启");
     addAction(NavTab::System, L"重置", SettingId::ResetAll, L"恢复默认设置", L"将所有外观、交互与高级参数还原为初始默认值", L"全部恢复默认");
 
     // 5. 关于 (3 rows)
@@ -648,7 +653,7 @@ void SettingsWindow::RecomputeLayout() {
     bool prevRowInSameGroup = false;
 
     for (RowLayout& row : rows_) {
-        if (row.tab != activeTab_) {
+        if (!IsRowVisible(row)) {
             row.groupHeaderRect = D2D1::RectF(0, 0, 0, 0);
             row.rowRect = D2D1::RectF(0, 0, 0, 0);
             row.controlRect = D2D1::RectF(0, 0, 0, 0);
@@ -788,6 +793,16 @@ void SettingsWindow::ClampScroll() noexcept {
     scrollY_ = std::clamp(scrollY_, 0.0f, maxScrollY_);
 }
 
+bool SettingsWindow::IsRowVisible(const RowLayout& row) const noexcept {
+    if (row.tab != activeTab_) {
+        return false;
+    }
+    if (row.id == SettingId::ColorPreset && config_.colorMode != "preset") {
+        return false;
+    }
+    return true;
+}
+
 bool SettingsWindow::IsRowModified(SettingId id) const noexcept {
     const AppConfig def{};
     switch (id) {
@@ -803,6 +818,7 @@ bool SettingsWindow::IsRowModified(SettingId id) const noexcept {
         case SettingId::EnableBowWave: return config_.enableBowWave != def.enableBowWave;
         case SettingId::EnableTrayClamp: return config_.enableTrayClamp != def.enableTrayClamp;
         case SettingId::AutoStart: return autoStartEnabled_ != false;
+        case SettingId::EnableVerboseLogs: return config_.enableVerboseLogs != def.enableVerboseLogs;
         case SettingId::WallpaperSampleAboveTaskbar: return config_.wallpaperSampleAboveTaskbar != def.wallpaperSampleAboveTaskbar;
         case SettingId::WindowSampleMode: return config_.windowSampleMode != def.windowSampleMode;
         case SettingId::WindowBorderStartPx: return config_.windowBorderStartPx != def.windowBorderStartPx;
@@ -864,6 +880,7 @@ bool SettingsWindow::GetRowToggleValue(SettingId id) const noexcept {
         case SettingId::EnableBowWave: return config_.enableBowWave;
         case SettingId::EnableTrayClamp: return config_.enableTrayClamp;
         case SettingId::AutoStart: return autoStartEnabled_;
+        case SettingId::EnableVerboseLogs: return config_.enableVerboseLogs;
         case SettingId::AutoCheckUpdate: return config_.autoCheckUpdate;
         default: return false;
     }
@@ -1021,6 +1038,9 @@ void SettingsWindow::ApplySegmentClick(int rowIndex, int segmentIndex) {
     }
 
     if (changed) {
+        if (row.id == SettingId::ColorMode) {
+            RecomputeLayout();
+        }
         NotifyPreviewAndScheduleSave(true);
         ::InvalidateRect(hwnd_, nullptr, FALSE);
     }
@@ -1053,6 +1073,9 @@ void SettingsWindow::ApplyToggleClick(int rowIndex) {
             break;
         case SettingId::EnableTrayClamp:
             config_.enableTrayClamp = !config_.enableTrayClamp;
+            break;
+        case SettingId::EnableVerboseLogs:
+            config_.enableVerboseLogs = !config_.enableVerboseLogs;
             break;
         case SettingId::AutoCheckUpdate:
             config_.autoCheckUpdate = !config_.autoCheckUpdate;
@@ -1141,8 +1164,12 @@ void SettingsWindow::ResetSingleSetting(SettingId id) {
         case SettingId::SubmergedFullDepth: config_.submergedFullDepth = def.submergedFullDepth; break;
         case SettingId::WindowPigmentStartTide: config_.windowPigmentStartTide = def.windowPigmentStartTide; break;
         case SettingId::SlopeFlowFollow: config_.slopeFlowFollow = def.slopeFlowFollow; break;
+        case SettingId::EnableVerboseLogs: config_.enableVerboseLogs = def.enableVerboseLogs; break;
         case SettingId::AutoCheckUpdate: config_.autoCheckUpdate = def.autoCheckUpdate; break;
         default: break;
+    }
+    if (id == SettingId::ColorMode) {
+        RecomputeLayout();
     }
     NotifyPreviewAndScheduleSave(true);
     ::InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1155,6 +1182,7 @@ void SettingsWindow::ResetAllSettings() {
             autoStartEnabled_ = false;
         }
     }
+    RecomputeLayout();
     NotifyPreviewAndScheduleSave(true);
     ::InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -1215,7 +1243,7 @@ SettingsWindow::HitResult SettingsWindow::HitTest(float dipX, float dipY) const 
 
     for (int i = 0; i < static_cast<int>(rows_.size()); ++i) {
         const RowLayout& row = rows_[i];
-        if (row.tab != activeTab_) {
+        if (!IsRowVisible(row)) {
             continue;
         }
         if (row.hasReset && IsRowModified(row.id) && PointInRect(dipX, contentY, row.resetBtnRect)) {
@@ -1667,7 +1695,7 @@ void SettingsWindow::Render() {
     // Draw rows for active tab
     for (int i = 0; i < static_cast<int>(rows_.size()); ++i) {
         const RowLayout& row = rows_[i];
-        if (row.tab != activeTab_) {
+        if (!IsRowVisible(row)) {
             continue;
         }
 
@@ -1694,10 +1722,9 @@ void SettingsWindow::Render() {
             );
         }
 
-        const bool dimmedPreset = (row.id == SettingId::ColorPreset && config_.colorMode != "preset");
         const bool dimmedResetAll = (row.id == SettingId::ResetAll && !AnySettingModified());
         const bool isUpdateRow = (row.id == SettingId::CheckUpdate);
-        const bool mutedRow = dimmedPreset || row.isPlaceholder;
+        const bool mutedRow = row.isPlaceholder;
 
         const std::wstring effectiveSubtitle = isUpdateRow ? FormatUpdateSubtitle(updateStatus_) : row.subtitle;
         const std::wstring effectiveBadge = (isUpdateRow && updateStatus_.hasAvailableUpdate && !updateStatus_.availableTagName.empty())
@@ -1823,7 +1850,7 @@ void SettingsWindow::Render() {
                     brush->SetColor(pal.navHover);
                     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(sr, 5.5f, 5.5f), brush.Get());
                 }
-                brush->SetColor(isActive ? (dimmedPreset ? pal.textMuted : pal.textPrimary) : pal.textSecondary);
+                brush->SetColor(isActive ? pal.textPrimary : pal.textSecondary);
                 renderTarget_->DrawTextW(
                     row.options[s].c_str(),
                     static_cast<UINT32>(row.options[s].size()),
