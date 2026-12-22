@@ -13,6 +13,9 @@ struct AppConfig {
     bool enableShoreline = true;            // Flowing micro-river at bottom edge in desktop state
     int shorelineMinPx = 0;                 // [0, 20] logical px lower bound of desktop bottom shoreline
     int shorelineMaxPx = 5;                 // [0, 20] logical px upper bound of desktop bottom shoreline (>= shorelineMinPx)
+    bool enableSnapTide = true;             // Win11 snap-fit split windows trigger taskbar tide rise
+    bool enableWindowDipTide = true;        // Floating windows dipped into taskbar trigger tide rise
+    std::string windowDipTriggerMode = "top"; // "top" (cross taskbar top) | "bottom" (cross taskbar bottom)
     bool enableBowWave = true;              // Subtle bow-wave piling when submerged window moves horizontally
     std::string trayReadabilityMode = "off"; // "off" | "shadow" (TAP DropShadow) | "fluid" (gentle shader softening)
     std::string colorMode = "live";           // "live" | "preset"

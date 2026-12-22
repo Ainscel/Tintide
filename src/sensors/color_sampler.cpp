@@ -1546,7 +1546,7 @@ RoiRectPx BuildWindowRoi(
         return roi;
     }
 
-    // Dipped small window: sample exact slice currently inside the taskbar (windowRect ∩ taskbarRect)
+    // Dipped small window: strictly sample the slice currently inside the taskbar (windowRect ∩ taskbarRect)
     const std::int32_t winW = std::max<std::int32_t>(1, target.bounds.Width());
     const std::int32_t winH = std::max<std::int32_t>(1, target.bounds.Height());
 
@@ -1564,18 +1564,16 @@ RoiRectPx BuildWindowRoi(
     int relBottom = static_cast<int>(std::ceil(static_cast<float>(interBottom - target.bounds.top) * scaleY));
 
     // Strip bottom 3px window border only if the window's bottom edge is inside/above taskbar bottom
-    if (target.bounds.bottom <= geom.taskbarRect.bottom) {
-        relBottom = std::max(1, relBottom - static_cast<int>(edgeSkipBottom));
+    // and the taskbar intersection slice is tall enough to remain non-empty.
+    if (target.bounds.bottom <= geom.taskbarRect.bottom &&
+        (relBottom - relTop) > static_cast<int>(edgeSkipBottom) + 2) {
+        relBottom -= static_cast<int>(edgeSkipBottom);
     }
 
-    // Shallow-dip minimum band protection (>= 16px inside window) so barely-submerged windows don't sample empty corners
-    constexpr int kMinDipBandPx = 16;
-    if (relBottom - relTop < kMinDipBandPx) {
-        relTop = std::max(0, relBottom - kMinDipBandPx);
-    }
-
-    const int safeLeft = std::clamp(relLeft + static_cast<int>(edgeSkipX), 0, static_cast<int>(frameW) - 1);
-    const int safeRight = std::clamp(relRight - static_cast<int>(edgeSkipX), safeLeft + 1, static_cast<int>(frameW));
+    const int interSpanX = std::max(1, relRight - relLeft);
+    const int dipEdgeSkipX = std::min<int>(static_cast<int>(edgeSkipX), interSpanX / 6);
+    const int safeLeft = std::clamp(relLeft + dipEdgeSkipX, 0, static_cast<int>(frameW) - 1);
+    const int safeRight = std::clamp(relRight - dipEdgeSkipX, safeLeft + 1, static_cast<int>(frameW));
     const int safeTop = std::clamp(relTop, 0, static_cast<int>(frameH) - 1);
     const int safeBottom = std::clamp(relBottom, safeTop + 1, static_cast<int>(frameH));
 
@@ -1645,8 +1643,9 @@ void ColorSampler::UpdateRequest(
             (request_.secondaryWindow.id != request.secondaryWindow.id) ||
             (request_.secondaryWindow.isDippedSmallWindow != request.secondaryWindow.isDippedSmallWindow);
         const bool dipMoved = request.primaryWindow.isDippedSmallWindow &&
-                              (std::abs(request_.primaryWindow.bounds.bottom - request.primaryWindow.bounds.bottom) >= 12 ||
-                               std::abs(request_.primaryWindow.bounds.left - request.primaryWindow.bounds.left) >= 32);
+                              (std::abs(request_.primaryWindow.bounds.bottom - request.primaryWindow.bounds.bottom) >= 6 ||
+                               std::abs(request_.primaryWindow.bounds.top - request.primaryWindow.bounds.top) >= 6 ||
+                               std::abs(request_.primaryWindow.bounds.left - request.primaryWindow.bounds.left) >= 20);
         const bool wokeFromOff = (!request_.liveEnabled && request.liveEnabled) ||
                                  (request_.isSleeping && !request.isSleeping);
 

@@ -37,6 +37,7 @@ public:
     void Stop();
 
     void UpdateTaskbarMetrics(const TaskbarMetrics& metrics);
+    void UpdateOptions(const WindowClassifierOptions& options);
     void HandleTimer(UINT_PTR timerId);
     void ScanNow(const char* trigger = "MANUAL");
 
@@ -73,6 +74,7 @@ private:
     UINT activeSettleDelayMs_ = 0;
 
     TaskbarGeometry geometry_{};
+    WindowClassifierOptions options_{};
     HWND movingHwnd_ = nullptr;
     WindowVelocityTracker velocityTracker_;
     ClassificationStabilizer stabilizer_;

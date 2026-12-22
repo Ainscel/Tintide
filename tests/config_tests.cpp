@@ -36,6 +36,9 @@ void TestDefaultRoundTrip() {
     Check(res.config.enableShoreline == defaults.enableShoreline, "RoundTrip: enableShoreline mismatch.");
     Check(res.config.shorelineMinPx == defaults.shorelineMinPx, "RoundTrip: shorelineMinPx mismatch.");
     Check(res.config.shorelineMaxPx == defaults.shorelineMaxPx, "RoundTrip: shorelineMaxPx mismatch.");
+    Check(res.config.enableSnapTide == defaults.enableSnapTide, "RoundTrip: enableSnapTide mismatch.");
+    Check(res.config.enableWindowDipTide == defaults.enableWindowDipTide, "RoundTrip: enableWindowDipTide mismatch.");
+    Check(res.config.windowDipTriggerMode == defaults.windowDipTriggerMode, "RoundTrip: windowDipTriggerMode mismatch.");
     Check(res.config.enableBowWave == defaults.enableBowWave, "RoundTrip: enableBowWave mismatch.");
     Check(res.config.trayReadabilityMode == defaults.trayReadabilityMode, "RoundTrip: trayReadabilityMode mismatch.");
     Check(res.config.colorMode == defaults.colorMode, "RoundTrip: colorMode mismatch.");
@@ -79,6 +82,9 @@ void TestBomPartialAndLegacyPreviewIgnored() {
     Check(res.config.colorPreset == "warm", "LegacyPreview: colorPreset should be 'warm'.");
     Check(res.config.shorelineMinPx == 0 && res.config.shorelineMaxPx == 5, "LegacyPreview: omitted shoreline range should default to 0..5.");
     Check(res.config.trayReadabilityMode == "off", "LegacyPreview: legacy enableTrayClamp=false should map to trayReadabilityMode='off'.");
+    Check(res.config.enableSnapTide, "LegacyPreview: omitted enableSnapTide should keep default true.");
+    Check(res.config.enableWindowDipTide, "LegacyPreview: omitted enableWindowDipTide should keep default true.");
+    Check(res.config.windowDipTriggerMode == "top", "LegacyPreview: omitted windowDipTriggerMode should keep default 'top'.");
     Check(res.config.autoCheckUpdate, "LegacyPreview: omitted autoCheckUpdate should keep default true.");
     Check(!res.config.enableVerboseLogs, "LegacyPreview: omitted enableVerboseLogs should keep default false.");
 }
@@ -92,6 +98,9 @@ void TestRangeClampingAndWarnings() {
         "streamSharpness": -0.5,
         "shorelineMinPx": -3,
         "shorelineMaxPx": 40,
+        "enableSnapTide": false,
+        "enableWindowDipTide": false,
+        "windowDipTriggerMode": "middle",
         "colorMode": "rainbow",
         "wallpaperSampleAboveTaskbar": false,
         "windowSampleMode": "invalidMode",
@@ -105,7 +114,7 @@ void TestRangeClampingAndWarnings() {
 
     const tintide::ConfigParseResult res = tintide::ParseConfigJson(outOfRangeJson);
     Check(res.ok, "RangeClamp: structurally valid JSON should parse with warnings: " + res.error);
-    Check(res.warnings.size() == 15, "RangeClamp: expected exactly 15 warnings for clamped/unknown values.");
+    Check(res.warnings.size() == 16, "RangeClamp: expected exactly 16 warnings for clamped/unknown values.");
     Check(Near(res.config.flowSpeed, 1.00f), "RangeClamp: flowSpeed should clamp to 1.00.");
     Check(Near(res.config.laziness, 0.40f), "RangeClamp: laziness should clamp to 0.40.");
     Check(Near(res.config.tideSlopeWidth, 5.00f), "RangeClamp: tideSlopeWidth should clamp to 5.00.");
@@ -113,6 +122,9 @@ void TestRangeClampingAndWarnings() {
     Check(Near(res.config.streamSharpness, 0.00f), "RangeClamp: streamSharpness should clamp to 0.00.");
     Check(res.config.shorelineMinPx == 0, "RangeClamp: shorelineMinPx=-3 should clamp to 0.");
     Check(res.config.shorelineMaxPx == 20, "RangeClamp: shorelineMaxPx=40 should clamp to 20.");
+    Check(!res.config.enableSnapTide, "RangeClamp: enableSnapTide should parse false.");
+    Check(!res.config.enableWindowDipTide, "RangeClamp: enableWindowDipTide should parse false.");
+    Check(res.config.windowDipTriggerMode == "top", "RangeClamp: unknown windowDipTriggerMode should fall back to 'top'.");
     Check(res.config.colorMode == "live", "RangeClamp: unknown colorMode should fall back to default 'live'.");
     Check(!res.config.wallpaperSampleAboveTaskbar, "RangeClamp: wallpaperSampleAboveTaskbar should parse false.");
     Check(res.config.windowSampleMode == "hybrid", "RangeClamp: unknown windowSampleMode should fall back to 'hybrid'.");

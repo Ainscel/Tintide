@@ -83,11 +83,12 @@ enum class FrameRateTier : std::uint8_t {
 struct DippedWindow {
     float left = 0.0f;            // Normalized [0, 1] across taskbar width
     float right = 0.0f;           // Normalized [0, 1] across taskbar width
-    float penetrationPx = 0.0f;   // Depth below taskbar top edge in pixels
+    float penetrationPx = 0.0f;   // Depth past trigger threshold (taskbar top or bottom) in logical pixels
     float taskbarHeightPx = 46.0f;
     float vxNormalized = 0.0f;    // Horizontal velocity in taskbar-widths/sec
     float vyPixels = 0.0f;        // Vertical velocity in px/sec (+down, -up)
     bool isSnapped = false;       // True only when bottom edge rests flush with taskbar top (Win11 Snap)
+    bool triggerAtTaskbarBottom = false; // True when dip triggers after crossing taskbar bottom edge
 };
 
 struct DesktopSnapshot {

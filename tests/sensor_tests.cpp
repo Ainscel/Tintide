@@ -424,6 +424,82 @@ void TestPigmentTargetPriorityAndDualSplitTracking() {
     }
 }
 
+void TestSnapAndDipTogglesAndBottomTriggerMode() {
+    const auto geom = Make125DpiGeometry(); // taskbarRect = [0, 1020, 1920, 1080], dpiScale = 1.25 (tbLogicalH = 48)
+    tintide::sensors::WindowVelocityTracker vel;
+
+    // 1. Disabling floating window dip tide suppresses dipped small window while keeping snap-fit active
+    {
+        tintide::sensors::WindowClassifierOptions opts{};
+        opts.enableSnapTide = true;
+        opts.enableWindowDipTide = false;
+
+        std::vector<tintide::sensors::ObservedWindow> windows = {
+            {301, {1100, 600, 1700, 1060}, false, true, false, false},  // Dipped floating window
+            {302, {0, 0, 960, 1020}, false, false, false, false},       // Left-half snapped window
+            {999, {0, 0, 1920, 1080}, false, false, false, true}
+        };
+        const auto res = tintide::sensors::EvaluateDesktopWindows(windows, geom, vel, 1.0, false, opts);
+        SENSOR_EXPECT(!res.hasMaximizedWindow);
+        SENSOR_EXPECT(res.snappedSpanCount == 1);
+        SENSOR_EXPECT(res.dippedWindows.size() == 1);
+        SENSOR_EXPECT(res.dippedWindows[0].isSnapped);
+        SENSOR_EXPECT(res.primaryPigmentTarget.id == 302);
+        SENSOR_EXPECT(!res.primaryPigmentTarget.isDippedSmallWindow);
+    }
+
+    // 2. Disabling snap tide suppresses both single snap and dual split merge, and never misclassifies
+    //    a flush-snapped window (+2px tolerance) as a dipped small window even when dip tide is enabled.
+    {
+        tintide::sensors::WindowClassifierOptions opts{};
+        opts.enableSnapTide = false;
+        opts.enableWindowDipTide = true;
+
+        std::vector<tintide::sensors::ObservedWindow> windows = {
+            {401, {0, 0, 960, 1022}, false, true, false, false},        // Left-half snapped (+2px flush tol)
+            {402, {960, 0, 1920, 1020}, false, false, false, false},    // Right-half snapped
+            {999, {0, 0, 1920, 1080}, false, false, false, true}
+        };
+        const auto res = tintide::sensors::EvaluateDesktopWindows(windows, geom, vel, 2.0, false, opts);
+        SENSOR_EXPECT(!res.hasMaximizedWindow);
+        SENSOR_EXPECT(!res.hasDualSplit);
+        SENSOR_EXPECT(res.snappedSpanCount == 0);
+        SENSOR_EXPECT(res.dippedWindows.empty());
+        SENSOR_EXPECT(res.primaryPigmentTarget.id == 0);
+    }
+
+    // 3. TaskbarBottom trigger mode: mid-taskbar dip does NOT trigger; crossing taskbar bottom DOES trigger
+    //    with penetrationPx measured below taskbarRect.bottom.
+    {
+        tintide::sensors::WindowClassifierOptions opts{};
+        opts.enableSnapTide = true;
+        opts.enableWindowDipTide = true;
+        opts.dipTriggerMode = tintide::sensors::WindowDipTriggerMode::TaskbarBottom;
+
+        // Mid-taskbar (bottom = 1050, still above taskbar bottom 1080) -> ignored
+        std::vector<tintide::sensors::ObservedWindow> midTaskbar = {
+            {501, {384, 600, 1152, 1050}, false, true, false, false},
+            {999, {0, 0, 1920, 1080}, false, false, false, true}
+        };
+        const auto resMid = tintide::sensors::EvaluateDesktopWindows(midTaskbar, geom, vel, 3.0, false, opts);
+        SENSOR_EXPECT(resMid.dippedWindows.empty());
+        SENSOR_EXPECT(resMid.primaryPigmentTarget.id == 0);
+
+        // Crossed taskbar bottom by 30 physical px (= 24 logical px @ 125% DPI)
+        std::vector<tintide::sensors::ObservedWindow> pastBottom = {
+            {501, {384, 660, 1152, 1110}, false, true, false, false},
+            {999, {0, 0, 1920, 1080}, false, false, false, true}
+        };
+        const auto resPast = tintide::sensors::EvaluateDesktopWindows(pastBottom, geom, vel, 3.2, false, opts);
+        SENSOR_EXPECT(resPast.dippedWindows.size() == 1);
+        SENSOR_EXPECT(!resPast.dippedWindows[0].isSnapped);
+        SENSOR_EXPECT(resPast.dippedWindows[0].triggerAtTaskbarBottom);
+        SENSOR_EXPECT(std::abs(resPast.dippedWindows[0].penetrationPx - 24.0f) < 0.05f);
+        SENSOR_EXPECT(resPast.primaryPigmentTarget.id == 501);
+        SENSOR_EXPECT(resPast.primaryPigmentTarget.isDippedSmallWindow);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -437,9 +513,10 @@ int main() {
     TestSteadyExitAndImmediateNonDesktopTransitions();
     TestQunsSuppressionPolicyAndFalsePositiveRejection();
     TestPigmentTargetPriorityAndDualSplitTracking();
+    TestSnapAndDipTogglesAndBottomTriggerMode();
 
     if (gFailures == 0) {
-        std::cout << "[PASS] All sensor_tests passed (10 suites).\n";
+        std::cout << "[PASS] All sensor_tests passed (11 suites).\n";
         return 0;
     }
     std::cerr << "[FAIL] sensor_tests failed with " << gFailures << " failure(s).\n";

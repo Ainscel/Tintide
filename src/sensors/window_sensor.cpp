@@ -487,6 +487,16 @@ void WindowSensor::UpdateTaskbarMetrics(const TaskbarMetrics& metrics) {
     ScanNow("TASKBAR_METRICS");
 }
 
+void WindowSensor::UpdateOptions(const WindowClassifierOptions& options) {
+    if (options_ == options) {
+        return;
+    }
+    options_ = options;
+    if (hostHwnd_ != nullptr) {
+        ScanNow("OPTIONS");
+    }
+}
+
 void WindowSensor::HandleTimer(UINT_PTR timerId) {
     if (timerId == coalesceTimerId_) {
         if (hostHwnd_ != nullptr) {
@@ -709,7 +719,8 @@ void WindowSensor::ScanNow(const char* trigger) {
         geometry_,
         velocityTracker_,
         nowSec,
-        qunsFullscreen
+        qunsFullscreen,
+        options_
     );
 
     const bool ignoredPotentiallyFalseQuns =

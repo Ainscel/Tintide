@@ -374,6 +374,16 @@ void SyncTrayShadow(HostContext& ctx) {
     ctx.bridge.SetTrayShadow(enableShadow, isLight);
 }
 
+tintide::sensors::WindowClassifierOptions BuildWindowClassifierOptions(const tintide::AppConfig& cfg) noexcept {
+    tintide::sensors::WindowClassifierOptions opts{};
+    opts.enableSnapTide = cfg.enableSnapTide;
+    opts.enableWindowDipTide = cfg.enableWindowDipTide;
+    opts.dipTriggerMode = (cfg.windowDipTriggerMode == "bottom")
+        ? tintide::sensors::WindowDipTriggerMode::TaskbarBottom
+        : tintide::sensors::WindowDipTriggerMode::TaskbarTop;
+    return opts;
+}
+
 void SyncColorSamplerRequest(HostContext& ctx, bool forceImmediateWindow = false, bool forceImmediateWallpaper = false) {
     tintide::sensors::ColorSamplerRequest req{};
     const tintide::AppConfig cfg = (ctx.configStore != nullptr)
@@ -700,6 +710,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         SyncColorSamplerRequest(*ctx);
         if (ctx->configStore != nullptr) {
             const tintide::AppConfig latestCfg = ctx->configStore->CurrentConfig();
+            ctx->windowSensor.UpdateOptions(BuildWindowClassifierOptions(latestCfg));
             const tintide::LogLevel targetLevel =
                 latestCfg.enableVerboseLogs ? tintide::LogLevel::Debug : tintide::LogLevel::Info;
             if (tintide::Logger::Instance().MinLevel() != targetLevel) {
@@ -1429,6 +1440,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
 
     // Start live Win11 sensors on UI main thread before mounting so initial frame matches real desktop.
     ctx.themeSensor.Start(hostHwnd, kMsgThemeChanged);
+    ctx.windowSensor.UpdateOptions(BuildWindowClassifierOptions(configStore.CurrentConfig()));
     ctx.windowSensor.Start(
         hostHwnd,
         kTimerSensorCoalesce,

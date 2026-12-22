@@ -421,6 +421,9 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
     bool seenEnableShoreline = false;
     bool seenShorelineMinPx = false;
     bool seenShorelineMaxPx = false;
+    bool seenEnableSnapTide = false;
+    bool seenEnableWindowDipTide = false;
+    bool seenWindowDipTriggerMode = false;
     bool seenEnableBowWave = false;
     bool seenTrayReadabilityMode = false;
     bool seenColorMode = false;
@@ -514,6 +517,37 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
                     return result;
                 }
                 result.config.shorelineMaxPx = ClampIntWithWarning(val, 0, 20, "shorelineMaxPx", result.warnings);
+            } else if (key == "enableSnapTide") {
+                seenEnableSnapTide = true;
+                bool val = true;
+                if (!reader.ParseBool(val)) {
+                    result.error = reader.Error();
+                    return result;
+                }
+                result.config.enableSnapTide = val;
+            } else if (key == "enableWindowDipTide") {
+                seenEnableWindowDipTide = true;
+                bool val = true;
+                if (!reader.ParseBool(val)) {
+                    result.error = reader.Error();
+                    return result;
+                }
+                result.config.enableWindowDipTide = val;
+            } else if (key == "windowDipTriggerMode") {
+                seenWindowDipTriggerMode = true;
+                std::string val;
+                if (!reader.ParseString(val)) {
+                    result.error = reader.Error();
+                    return result;
+                }
+                if (val == "top" || val == "bottom") {
+                    result.config.windowDipTriggerMode = val;
+                } else {
+                    result.warnings.push_back(
+                        "Unknown windowDipTriggerMode '" + val + "', falling back to '" +
+                        result.config.windowDipTriggerMode + "'."
+                    );
+                }
             } else if (key == "enableBowWave") {
                 seenEnableBowWave = true;
                 bool val = true;
@@ -710,6 +744,9 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
         seenEnableShoreline &&
         seenShorelineMinPx &&
         seenShorelineMaxPx &&
+        seenEnableSnapTide &&
+        seenEnableWindowDipTide &&
+        seenWindowDipTriggerMode &&
         seenEnableBowWave &&
         seenTrayReadabilityMode &&
         seenColorMode &&
@@ -740,6 +777,9 @@ std::string SerializeConfigJson(const AppConfig& config) {
     oss << "  \"enableShoreline\": " << (config.enableShoreline ? "true" : "false") << ",\n";
     oss << "  \"shorelineMinPx\": " << config.shorelineMinPx << ",\n";
     oss << "  \"shorelineMaxPx\": " << config.shorelineMaxPx << ",\n";
+    oss << "  \"enableSnapTide\": " << (config.enableSnapTide ? "true" : "false") << ",\n";
+    oss << "  \"enableWindowDipTide\": " << (config.enableWindowDipTide ? "true" : "false") << ",\n";
+    oss << "  \"windowDipTriggerMode\": " << EscapeJsonString(config.windowDipTriggerMode) << ",\n";
     oss << "  \"enableBowWave\": " << (config.enableBowWave ? "true" : "false") << ",\n";
     oss << "  \"trayReadabilityMode\": " << EscapeJsonString(config.trayReadabilityMode) << ",\n";
     oss << "  \"colorMode\": " << EscapeJsonString(config.colorMode) << ",\n";

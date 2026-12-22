@@ -189,7 +189,9 @@ TideStats TideSim::Step(
             item.right = right;
             item.penPx = penPx;
             item.tbH = fullDepthPx;
-            item.winBottomY = win.isSnapped ? 0.0f : Clamp01(1.0f - penPx / tbH);
+            item.winBottomY = (win.isSnapped || win.triggerAtTaskbarBottom)
+                ? 0.0f
+                : Clamp01(1.0f - penPx / tbH);
             item.penTarget = penTarget;
             item.vx = SanitizeFinite(win.vxNormalized, 0.0f);
             item.vy = SanitizeFinite(win.vyPixels, 0.0f);

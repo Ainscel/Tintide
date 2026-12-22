@@ -104,6 +104,9 @@ private:
         ShorelineHeightRange,
         SlopeFlowFollow,
         // 交互响应
+        EnableSnapTide,
+        EnableWindowDipTide,
+        WindowDipTriggerMode,
         EnableBowWave,
         TideSlopeWidth,
         SubmergedFullDepth,

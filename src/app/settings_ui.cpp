@@ -637,10 +637,13 @@ void SettingsWindow::BuildRowDescriptors() {
     addFloat(NavTab::Flow, L"", SettingId::SlopeFlowFollow, L"水流随波峰弯曲程度", L"水面起伏时，彩色丝流跟着波峰一起弯曲贴合的程度", 0.20f, 1.00f, 0.02f, CollapsibleGroup::FlowFineTune);
 
     // 3. 交互响应
-    addToggle(NavTab::Interaction, L"窗口互动", SettingId::EnableBowWave, L"拖动窗口推起水浪", L"窗口伸入任务栏并左右拖动时，前方水面会微微涌起");
-    addFloat(NavTab::Interaction, L"", SettingId::TideSlopeWidth, L"小窗两侧水面坡度", L"小窗或分屏局部涨起时，向两侧平缓回落的宽度", 0.30f, 5.00f, 0.05f);
+    addToggle(NavTab::Interaction, L"涨水触发条件", SettingId::EnableSnapTide, L"分屏贴靠时涨水", L"使用系统左右分屏或贴边分屏时，对应区域自动涨满水");
+    addToggle(NavTab::Interaction, L"", SettingId::EnableWindowDipTide, L"小窗拖入任务栏时涨水", L"将普通窗口拖进任务栏区域时，下方水面随之涨起；关闭后仅全屏和分屏会涨水");
+    addSeg(NavTab::Interaction, L"", SettingId::WindowDipTriggerMode, L"小窗涨水触发位置", L"选择窗口拖到哪里时开始涨水", {L"越过上边缘", L"越过下边缘"});
+    addFloat(NavTab::Interaction, L"水浪与形态", SettingId::TideSlopeWidth, L"局部涨水两侧坡度", L"小窗或分屏局部涨起时，水面往两侧平缓回落的宽度", 0.30f, 5.00f, 0.05f);
+    addToggle(NavTab::Interaction, L"", SettingId::EnableBowWave, L"拖动窗口推起水浪", L"窗口浸入任务栏并左右拖动时，前方水面会微微涌起");
     addCollapsible(NavTab::Interaction, CollapsibleGroup::WindowFineTune, L"窗口响应微调");
-    addFloat(NavTab::Interaction, L"", SettingId::SubmergedFullDepth, L"小窗涨满所需深度", L"小窗向下拖入任务栏多深时，局部水位涨满（按任务栏高度倍数计）", 0.50f, 1.50f, 0.05f, CollapsibleGroup::WindowFineTune);
+    addFloat(NavTab::Interaction, L"", SettingId::SubmergedFullDepth, L"小窗涨满所需下沉距离", L"触发涨水后，窗口继续往下拖多远才会涨满（按任务栏高度倍数计算）", 0.50f, 1.50f, 0.05f, CollapsibleGroup::WindowFineTune);
 
     // 4. 系统设置
     addToggle(NavTab::System, L"常规", SettingId::AutoStart, L"开机自动启动", L"登录 Windows 时自动在后台启动");
@@ -880,11 +883,25 @@ bool SettingsWindow::IsRowVisible(const RowLayout& row) const noexcept {
     if (row.id == SettingId::ShorelineHeightRange && !config_.enableShoreline) {
         return false;
     }
+    if (!config_.enableWindowDipTide &&
+        (row.id == SettingId::WindowDipTriggerMode ||
+         row.id == SettingId::EnableBowWave ||
+         row.id == SettingId::SubmergedFullDepth ||
+         row.collapsibleGroup == CollapsibleGroup::WindowFineTune)) {
+        return false;
+    }
+    if (row.id == SettingId::TideSlopeWidth &&
+        !config_.enableSnapTide && !config_.enableWindowDipTide) {
+        return false;
+    }
     return true;
 }
 
 bool SettingsWindow::IsGroupModified(CollapsibleGroup group) const noexcept {
     if (group == CollapsibleGroup::None) {
+        return false;
+    }
+    if (group == CollapsibleGroup::WindowFineTune && !config_.enableWindowDipTide) {
         return false;
     }
     for (const RowLayout& r : rows_) {
@@ -918,6 +935,9 @@ bool SettingsWindow::IsRowModified(SettingId id) const noexcept {
         case SettingId::EnableShoreline: return config_.enableShoreline != def.enableShoreline;
         case SettingId::ShorelineHeightRange:
             return config_.shorelineMinPx != def.shorelineMinPx || config_.shorelineMaxPx != def.shorelineMaxPx;
+        case SettingId::EnableSnapTide: return config_.enableSnapTide != def.enableSnapTide;
+        case SettingId::EnableWindowDipTide: return config_.enableWindowDipTide != def.enableWindowDipTide;
+        case SettingId::WindowDipTriggerMode: return config_.windowDipTriggerMode != def.windowDipTriggerMode;
         case SettingId::EnableBowWave: return config_.enableBowWave != def.enableBowWave;
         case SettingId::TrayReadabilityMode: return config_.trayReadabilityMode != def.trayReadabilityMode;
         case SettingId::AutoStart: return autoStartEnabled_ != false;
@@ -1011,6 +1031,8 @@ int SettingsWindow::GetRowSegmentIndex(SettingId id) const noexcept {
             if (config_.trayReadabilityMode == "shadow") return 1;
             if (config_.trayReadabilityMode == "fluid") return 2;
             return 0;
+        case SettingId::WindowDipTriggerMode:
+            return (config_.windowDipTriggerMode == "bottom") ? 1 : 0;
         default:
             return 0;
     }
@@ -1019,6 +1041,8 @@ int SettingsWindow::GetRowSegmentIndex(SettingId id) const noexcept {
 bool SettingsWindow::GetRowToggleValue(SettingId id) const noexcept {
     switch (id) {
         case SettingId::EnableShoreline: return config_.enableShoreline;
+        case SettingId::EnableSnapTide: return config_.enableSnapTide;
+        case SettingId::EnableWindowDipTide: return config_.enableWindowDipTide;
         case SettingId::EnableBowWave: return config_.enableBowWave;
         case SettingId::AutoStart: return autoStartEnabled_;
         case SettingId::EnableVerboseLogs: return config_.enableVerboseLogs;
@@ -1199,6 +1223,12 @@ void SettingsWindow::ApplySegmentClick(int rowIndex, int segmentIndex) {
             config_.trayReadabilityMode = target;
             break;
         }
+        case SettingId::WindowDipTriggerMode: {
+            const std::string target = (segmentIndex == 1) ? "bottom" : "top";
+            changed = (config_.windowDipTriggerMode != target);
+            config_.windowDipTriggerMode = target;
+            break;
+        }
         default:
             return;
     }
@@ -1233,6 +1263,14 @@ void SettingsWindow::ApplyToggleClick(int rowIndex) {
     switch (row.id) {
         case SettingId::EnableShoreline:
             config_.enableShoreline = !config_.enableShoreline;
+            RecomputeLayout();
+            break;
+        case SettingId::EnableSnapTide:
+            config_.enableSnapTide = !config_.enableSnapTide;
+            RecomputeLayout();
+            break;
+        case SettingId::EnableWindowDipTide:
+            config_.enableWindowDipTide = !config_.enableWindowDipTide;
             RecomputeLayout();
             break;
         case SettingId::EnableBowWave:
@@ -1324,6 +1362,9 @@ void SettingsWindow::ResetSingleSetting(SettingId id) {
             config_.shorelineMinPx = def.shorelineMinPx;
             config_.shorelineMaxPx = def.shorelineMaxPx;
             break;
+        case SettingId::EnableSnapTide: config_.enableSnapTide = def.enableSnapTide; break;
+        case SettingId::EnableWindowDipTide: config_.enableWindowDipTide = def.enableWindowDipTide; break;
+        case SettingId::WindowDipTriggerMode: config_.windowDipTriggerMode = def.windowDipTriggerMode; break;
         case SettingId::EnableBowWave: config_.enableBowWave = def.enableBowWave; break;
         case SettingId::TrayReadabilityMode: config_.trayReadabilityMode = def.trayReadabilityMode; break;
         case SettingId::WallpaperSampleAboveTaskbar: config_.wallpaperSampleAboveTaskbar = def.wallpaperSampleAboveTaskbar; break;
@@ -1336,7 +1377,10 @@ void SettingsWindow::ResetSingleSetting(SettingId id) {
         case SettingId::AutoCheckUpdate: config_.autoCheckUpdate = def.autoCheckUpdate; break;
         default: break;
     }
-    if (id == SettingId::ColorMode || id == SettingId::EnableShoreline) {
+    if (id == SettingId::ColorMode ||
+        id == SettingId::EnableShoreline ||
+        id == SettingId::EnableSnapTide ||
+        id == SettingId::EnableWindowDipTide) {
         RecomputeLayout();
     }
     NotifyPreviewAndScheduleSave(true);

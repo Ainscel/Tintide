@@ -1429,6 +1429,43 @@ void TestUnboundedRapidColorSwapZeroPop() {
     }
 }
 
+void TestBottomEdgeTriggeredDipDepthAndPigmentInflow() {
+    tintide::sim::TideSim tide(1701u);
+    tintide::AppConfig cfg{};
+    cfg.submergedFullDepth = 1.0f;
+
+    // 1. Halfway past taskbar bottom (penetrationPx = 23 / 46): partial rise AND pigment already begins flowing
+    //    because the window physically crossed taskbar bottom (winBottomY == 0.0).
+    tintide::DesktopSnapshot snap{};
+    tintide::DippedWindow win{};
+    win.left = 0.30f;
+    win.right = 0.70f;
+    win.penetrationPx = 23.0f;
+    win.taskbarHeightPx = 46.0f;
+    win.triggerAtTaskbarBottom = true;
+    snap.dippedWindows.push_back(win);
+
+    tintide::RenderFrame frame{};
+    for (int i = 0; i < 240; ++i) {
+        tide.Step(1.0f / 60.0f, snap, cfg, frame);
+    }
+    const float halfTide = tide.SampleTideAt(0.50f);
+    const float halfPigment = tide.SampleWindowPigmentAt(0.50f);
+    TINTIDE_EXPECT(halfTide > 0.35f && halfTide < 0.65f);
+    TINTIDE_EXPECT(halfPigment > 0.08f);
+
+    // 2. Full depth past taskbar bottom (penetrationPx = 46 / 46): full height and full pigment
+    snap.dippedWindows[0].penetrationPx = 46.0f;
+    for (int i = 0; i < 240; ++i) {
+        tide.Step(1.0f / 60.0f, snap, cfg, frame);
+    }
+    const float fullTide = tide.SampleTideAt(0.50f);
+    const float fullPigment = tide.SampleWindowPigmentAt(0.50f);
+    TINTIDE_EXPECT(fullTide > 0.94f);
+    TINTIDE_EXPECT(fullPigment > 0.90f);
+    AssertFrameFiniteAndBounded(frame);
+}
+
 } // namespace
 
 int main() {
@@ -1453,9 +1490,10 @@ int main() {
     TestAdvancedSubmergedDepthAndPigmentStartTide();
     TestRapidMidSwapMultiLayerContinuity();
     TestUnboundedRapidColorSwapZeroPop();
+    TestBottomEdgeTriggeredDipDepthAndPigmentInflow();
 
     if (gFailures == 0) {
-        std::cout << "[PASS] All tintide_sim unit tests passed (21 suites).\n";
+        std::cout << "[PASS] All tintide_sim unit tests passed (22 suites).\n";
         return 0;
     }
     std::cerr << "[FAIL] " << gFailures << " assertion(s) failed.\n";

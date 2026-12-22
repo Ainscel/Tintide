@@ -158,12 +158,26 @@ private:
     std::unordered_map<std::uint64_t, TrackEntry> entries_;
 };
 
+enum class WindowDipTriggerMode : std::uint8_t {
+    TaskbarTop = 0,    // Start rising when window bottom crosses taskbar top edge
+    TaskbarBottom = 1  // Start rising when window bottom crosses taskbar bottom edge
+};
+
+struct WindowClassifierOptions {
+    bool enableSnapTide = true;
+    bool enableWindowDipTide = true;
+    WindowDipTriggerMode dipTriggerMode = WindowDipTriggerMode::TaskbarTop;
+
+    [[nodiscard]] bool operator==(const WindowClassifierOptions&) const noexcept = default;
+};
+
 DesktopClassification EvaluateDesktopWindows(
     const std::vector<ObservedWindow>& zOrderedWindows,
     const TaskbarGeometry& geom,
     WindowVelocityTracker& velocityTracker,
     double nowSec,
-    bool userNotificationFullscreen
+    bool userNotificationFullscreen,
+    const WindowClassifierOptions& options = {}
 );
 
 } // namespace tintide::sensors

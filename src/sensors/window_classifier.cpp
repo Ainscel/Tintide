@@ -172,7 +172,8 @@ DesktopClassification EvaluateDesktopWindows(
     const TaskbarGeometry& geom,
     WindowVelocityTracker& velocityTracker,
     double nowSec,
-    bool userNotificationFullscreen
+    bool userNotificationFullscreen,
+    const WindowClassifierOptions& options
 ) {
     DesktopClassification result{};
     result.isSuppressed = userNotificationFullscreen;
@@ -277,24 +278,33 @@ DesktopClassification EvaluateDesktopWindows(
             const bool wideEnough = win.bounds.Width() >= static_cast<std::int32_t>(static_cast<float>(workWidth) * 0.22f);
 
             if (tallEnough && (touchesTop || (touchesSide && wideEnough))) {
-                snappedSpans.push_back(NormSpan{leftNorm, rightNorm});
-                snappedTargets.push_back(PigmentTargetWindow{
-                    win.id,
-                    win.bounds,
-                    leftNorm,
-                    rightNorm,
-                    false,
-                    true,
-                    false,
-                    win.isForeground
-                });
+                if (options.enableSnapTide) {
+                    snappedSpans.push_back(NormSpan{leftNorm, rightNorm});
+                    snappedTargets.push_back(PigmentTargetWindow{
+                        win.id,
+                        win.bounds,
+                        leftNorm,
+                        rightNorm,
+                        false,
+                        true,
+                        false,
+                        win.isForeground
+                    });
+                }
+                // Always skip the dipped-window branch for snapped windows so disabling snap tide
+                // never misclassifies a flush-snapped window (+1~2px tolerance) as a dipped window.
                 continue;
             }
         }
 
-        // 4. Non-maximized window dipped into the taskbar region (penetration > 0)
-        if (win.bounds.bottom > geom.taskbarRect.top && win.bounds.top < geom.taskbarRect.bottom) {
-            const float penPhysical = static_cast<float>(win.bounds.bottom - geom.taskbarRect.top);
+        // 4. Non-maximized window dipped into the taskbar region
+        if (!options.enableWindowDipTide) {
+            continue;
+        }
+        const bool triggerAtBottom = (options.dipTriggerMode == WindowDipTriggerMode::TaskbarBottom);
+        const std::int32_t triggerEdgeY = triggerAtBottom ? geom.taskbarRect.bottom : geom.taskbarRect.top;
+        if (win.bounds.bottom > triggerEdgeY && win.bounds.top < geom.taskbarRect.bottom) {
+            const float penPhysical = static_cast<float>(win.bounds.bottom - triggerEdgeY);
             const float penLogical = penPhysical / dpiScale;
             const float bottomLogical = static_cast<float>(win.bounds.bottom) / dpiScale;
 
@@ -312,6 +322,7 @@ DesktopClassification EvaluateDesktopWindows(
                 dip.vxNormalized = vxNorm;
                 dip.vyPixels = vyLogical;
                 dip.isSnapped = false;
+                dip.triggerAtTaskbarBottom = triggerAtBottom;
                 result.dippedWindows.push_back(dip);
                 dippedTargets.push_back(PigmentTargetWindow{
                     win.id,
