@@ -500,6 +500,138 @@ void TestSnapAndDipTogglesAndBottomTriggerMode() {
     }
 }
 
+void TestZOrderOcclusionForMaximizedAndFullscreen() {
+    const auto geom = Make125DpiGeometry();
+    tintide::sensors::WindowVelocityTracker vel;
+
+    // 1. Foreground Left+Right dual split ABOVE an inactive background maximized window:
+    //    foreground split panes must win both dual-split mode and pigment targets.
+    {
+        std::vector<tintide::sensors::ObservedWindow> windows = {
+            {601, {0, 0, 960, 1020}, false, true, false, false},      // Left snapped (foreground)
+            {602, {960, 0, 1920, 1020}, false, false, false, false},  // Right snapped
+            {603, {0, 0, 1920, 1020}, true, false, false, false},     // Background maximized
+            {999, {0, 0, 1920, 1080}, false, false, false, true}
+        };
+        const auto res = tintide::sensors::EvaluateDesktopWindows(windows, geom, vel, 1.0, false);
+        SENSOR_EXPECT(!res.isSuppressed);
+        SENSOR_EXPECT(res.hasMaximizedWindow);
+        SENSOR_EXPECT(res.hasDualSplit);
+        SENSOR_EXPECT(std::abs(res.splitBoundaryX - 0.5f) < 0.02f);
+        SENSOR_EXPECT(res.primaryPigmentTarget.id == 601);
+        SENSOR_EXPECT(res.secondaryPigmentTarget.id == 602);
+    }
+
+    // 2. Single foreground left-half snapped window ABOVE a background maximized window:
+    //    left slot = foreground snapped window, right slot = topmost background maximized window.
+    {
+        std::vector<tintide::sensors::ObservedWindow> windows = {
+            {611, {0, 0, 960, 1020}, false, true, false, false},      // Left snapped (foreground)
+            {612, {0, 0, 1920, 1020}, true, false, false, false},     // Topmost background maximized
+            {613, {0, 0, 1920, 1020}, true, false, false, false},     // Lower background maximized
+            {999, {0, 0, 1920, 1080}, false, false, false, true}
+        };
+        const auto res = tintide::sensors::EvaluateDesktopWindows(windows, geom, vel, 2.0, false);
+        SENSOR_EXPECT(!res.isSuppressed);
+        SENSOR_EXPECT(res.hasMaximizedWindow);
+        SENSOR_EXPECT(res.hasDualSplit);
+        SENSOR_EXPECT(std::abs(res.splitBoundaryX - 0.5f) < 0.02f);
+        SENSOR_EXPECT(res.primaryPigmentTarget.id == 611);
+        SENSOR_EXPECT(res.secondaryPigmentTarget.id == 612);
+    }
+
+    // 3. Single foreground right-half snapped window ABOVE a background maximized window:
+    //    left slot = topmost background maximized window, right slot = foreground snapped window.
+    {
+        std::vector<tintide::sensors::ObservedWindow> windows = {
+            {621, {960, 0, 1920, 1020}, false, true, false, false},   // Right snapped (foreground)
+            {622, {0, 0, 1920, 1020}, true, false, false, false},     // Topmost background maximized
+            {999, {0, 0, 1920, 1080}, false, false, false, true}
+        };
+        const auto res = tintide::sensors::EvaluateDesktopWindows(windows, geom, vel, 3.0, false);
+        SENSOR_EXPECT(!res.isSuppressed);
+        SENSOR_EXPECT(res.hasMaximizedWindow);
+        SENSOR_EXPECT(res.hasDualSplit);
+        SENSOR_EXPECT(std::abs(res.splitBoundaryX - 0.5f) < 0.02f);
+        SENSOR_EXPECT(res.primaryPigmentTarget.id == 622);
+        SENSOR_EXPECT(res.secondaryPigmentTarget.id == 621);
+    }
+
+    // 4. Maximized window raised ABOVE snapped windows: snapped windows behind it are occluded.
+    {
+        std::vector<tintide::sensors::ObservedWindow> windows = {
+            {631, {0, 0, 1920, 1020}, true, true, false, false},      // Topmost maximized (foreground)
+            {632, {0, 0, 960, 1020}, false, false, false, false},     // Occluded left snapped
+            {633, {960, 0, 1920, 1020}, false, false, false, false},  // Occluded right snapped
+            {999, {0, 0, 1920, 1080}, false, false, false, true}
+        };
+        const auto res = tintide::sensors::EvaluateDesktopWindows(windows, geom, vel, 4.0, false);
+        SENSOR_EXPECT(!res.isSuppressed);
+        SENSOR_EXPECT(res.hasMaximizedWindow);
+        SENSOR_EXPECT(!res.hasDualSplit);
+        SENSOR_EXPECT(res.primaryPigmentTarget.id == 631);
+    }
+
+    // 5. Borderless fullscreen window occluded behind foreground split windows (not foreground):
+    //    must NOT suppress, and foreground split windows win.
+    {
+        std::vector<tintide::sensors::ObservedWindow> windows = {
+            {641, {0, 0, 960, 1020}, false, true, false, false},      // Left snapped (foreground)
+            {642, {960, 0, 1920, 1020}, false, false, false, false},  // Right snapped
+            {643, {0, 0, 1920, 1080}, false, false, false, false},    // Background borderless fullscreen
+            {999, {0, 0, 1920, 1080}, false, false, false, true}
+        };
+        const auto res = tintide::sensors::EvaluateDesktopWindows(windows, geom, vel, 5.0, false);
+        SENSOR_EXPECT(!res.isSuppressed);
+        SENSOR_EXPECT(res.hasMaximizedWindow);
+        SENSOR_EXPECT(res.hasDualSplit);
+        SENSOR_EXPECT(res.primaryPigmentTarget.id == 641);
+        SENSOR_EXPECT(res.secondaryPigmentTarget.id == 642);
+    }
+
+    // 6. Borderless fullscreen window occluded behind a single foreground left-snapped window:
+    //    must NOT suppress; pairs left snapped with the exposed background fullscreen window.
+    {
+        std::vector<tintide::sensors::ObservedWindow> windows = {
+            {651, {0, 0, 960, 1020}, false, true, false, false},      // Left snapped (foreground)
+            {652, {0, 0, 1920, 1080}, false, false, false, false},    // Background borderless fullscreen
+            {999, {0, 0, 1920, 1080}, false, false, false, true}
+        };
+        const auto res = tintide::sensors::EvaluateDesktopWindows(windows, geom, vel, 6.0, false);
+        SENSOR_EXPECT(!res.isSuppressed);
+        SENSOR_EXPECT(res.hasMaximizedWindow);
+        SENSOR_EXPECT(res.hasDualSplit);
+        SENSOR_EXPECT(res.primaryPigmentTarget.id == 651);
+        SENSOR_EXPECT(res.secondaryPigmentTarget.id == 652);
+    }
+
+    // 7. Borderless fullscreen on primary monitor while user focuses a secondary-monitor window:
+    //    secondary-monitor window does not occlude primary monitor -> still suppressed.
+    {
+        std::vector<tintide::sensors::ObservedWindow> windows = {
+            {661, {1920, 0, 3840, 1080}, false, true, false, false},  // Secondary monitor window (foreground)
+            {662, {0, 0, 1920, 1080}, false, false, false, false},    // Primary monitor borderless fullscreen
+            {999, {0, 0, 1920, 1080}, false, false, false, true}
+        };
+        const auto res = tintide::sensors::EvaluateDesktopWindows(windows, geom, vel, 7.0, false);
+        SENSOR_EXPECT(res.isSuppressed);
+        SENSOR_EXPECT(res.fullscreenCoverWindowId == 662);
+    }
+
+    // 8. Foreground borderless fullscreen with a small topmost PiP window above it on primary monitor:
+    //    still suppressed because the fullscreen window is actively foreground.
+    {
+        std::vector<tintide::sensors::ObservedWindow> windows = {
+            {671, {1400, 100, 1850, 360}, false, false, false, false}, // Topmost PiP floating window
+            {672, {0, 0, 1920, 1080}, false, true, false, false},      // Foreground borderless fullscreen
+            {999, {0, 0, 1920, 1080}, false, false, false, true}
+        };
+        const auto res = tintide::sensors::EvaluateDesktopWindows(windows, geom, vel, 8.0, false);
+        SENSOR_EXPECT(res.isSuppressed);
+        SENSOR_EXPECT(res.fullscreenCoverWindowId == 672);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -514,9 +646,10 @@ int main() {
     TestQunsSuppressionPolicyAndFalsePositiveRejection();
     TestPigmentTargetPriorityAndDualSplitTracking();
     TestSnapAndDipTogglesAndBottomTriggerMode();
+    TestZOrderOcclusionForMaximizedAndFullscreen();
 
     if (gFailures == 0) {
-        std::cout << "[PASS] All sensor_tests passed (11 suites).\n";
+        std::cout << "[PASS] All sensor_tests passed (12 suites).\n";
         return 0;
     }
     std::cerr << "[FAIL] sensor_tests failed with " << gFailures << " failure(s).\n";

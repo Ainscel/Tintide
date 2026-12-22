@@ -353,7 +353,7 @@ std::string DescribeClassification(const DesktopClassification& c) {
     if (c.isSuppressed) {
         out = "Suppressed";
     } else if (c.hasMaximizedWindow) {
-        out = "Maximized";
+        out = c.hasDualSplit ? "Maximized(dualSplit)" : "Maximized";
     } else if (!c.dippedWindows.empty()) {
         out = "Localized(dips=" + std::to_string(c.dippedWindows.size()) +
               ", snapped=" + std::to_string(c.snappedSpanCount) + ")";
@@ -769,6 +769,7 @@ void WindowSensor::ScanNow(const char* trigger) {
         !hasPublishedOnce_ ||
         current.isSuppressed != lastClassification_.isSuppressed ||
         current.hasMaximizedWindow != lastClassification_.hasMaximizedWindow ||
+        current.hasDualSplit != lastClassification_.hasDualSplit ||
         current.snappedSpanCount != lastClassification_.snappedSpanCount ||
         current.dippedWindows.size() != lastClassification_.dippedWindows.size();
 

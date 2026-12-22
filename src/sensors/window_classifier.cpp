@@ -191,6 +191,8 @@ DesktopClassification EvaluateDesktopWindows(
     std::vector<PigmentTargetWindow> dippedTargets;
     std::vector<std::uint64_t> activeDipIds;
 
+    bool seenVisibleNormalWindow = false;
+
     for (const ObservedWindow& win : zOrderedWindows) {
         // Stop at the desktop shell layer (Progman / WorkerW hosting SHELLDLL_DefView).
         // Anything below this layer is hidden behind Show Desktop (Win+D) or is a wallpaper host.
@@ -201,23 +203,28 @@ DesktopClassification EvaluateDesktopWindows(
             continue;
         }
 
-        // 1. Borderless fullscreen / F11 video covering the entire monitor (including taskbar area)
+        // Ignore windows vertically outside the primary monitor
+        if (win.bounds.bottom <= geom.monitorRect.top || win.bounds.top >= geom.monitorRect.bottom) {
+            continue;
+        }
+
+        // 1. Borderless fullscreen / F11 video covering the entire monitor (including taskbar area).
+        // Only suppress when unoccluded on the primary monitor (top of Z-order) or actively foreground;
+        // if occluded behind normal windows on the primary monitor (e.g. Alt+Tab to split windows),
+        // fall through so it acts as a background maximized window rather than freezing the taskbar.
         const bool coversEntireMonitor =
             win.bounds.left <= geom.monitorRect.left + 2 &&
             win.bounds.top <= geom.monitorRect.top + 2 &&
             win.bounds.right >= geom.monitorRect.right - 2 &&
             win.bounds.bottom >= geom.monitorRect.bottom - 2;
         if (coversEntireMonitor) {
-            result.isSuppressed = true;
-            if (result.fullscreenCoverWindowId == 0) {
-                result.fullscreenCoverWindowId = win.id;
+            if (!seenVisibleNormalWindow || win.isForeground) {
+                result.isSuppressed = true;
+                if (result.fullscreenCoverWindowId == 0) {
+                    result.fullscreenCoverWindowId = win.id;
+                }
+                break;
             }
-            continue;
-        }
-
-        // Ignore windows vertically outside the primary monitor
-        if (win.bounds.bottom <= geom.monitorRect.top || win.bounds.top >= geom.monitorRect.bottom) {
-            continue;
         }
 
         // Horizontal intersection with the primary taskbar
@@ -237,6 +244,8 @@ DesktopClassification EvaluateDesktopWindows(
         if (spanNorm <= 0.005f) {
             continue;
         }
+
+        seenVisibleNormalWindow = true;
 
         // 2. Maximized window (standard IsZoomed or borderless full-work-area maximized)
         const bool coversFullWorkArea =
@@ -260,7 +269,9 @@ DesktopClassification EvaluateDesktopWindows(
                 true,
                 win.isForeground
             });
-            continue;
+            // A maximized window covers the entire work area; everything behind it in Z-order
+            // is fully occluded and cannot contribute snapped panes or background pigment.
+            break;
         }
 
         // 3. Snap-fit localized full tide (Win+Left, Win+Right, vertical column, or bottom quadrant snap)
@@ -419,11 +430,9 @@ DesktopClassification EvaluateDesktopWindows(
         }
     }
 
-    if (!maximizedTargets.empty()) {
-        // True maximized window covers the entire work area; topmost maximized wins.
-        result.primaryPigmentTarget = maximizedTargets.front();
-    } else if (visibleSnapped.size() >= 2) {
-        // Side-by-side split screen: sort leftmost & rightmost visible snapped panes.
+    if (visibleSnapped.size() >= 2) {
+        // Side-by-side split screen (takes priority over any occluded background maximized window):
+        // sort leftmost & rightmost visible snapped panes.
         auto leftRight = visibleSnapped;
         std::sort(leftRight.begin(), leftRight.end(), [](const PigmentTargetWindow& a, const PigmentTargetWindow& b) {
             return a.leftNorm < b.leftNorm;
@@ -440,6 +449,32 @@ DesktopClassification EvaluateDesktopWindows(
         } else {
             result.primaryPigmentTarget = pickActiveOrTop(visibleSnapped);
         }
+    } else if (visibleSnapped.size() == 1 && !maximizedTargets.empty()) {
+        // Single foreground side-snapped window above a background maximized window:
+        // pair the foreground snapped pane with the topmost exposed background maximized window
+        // using fixed spatial left/right slots.
+        const PigmentTargetWindow& snapPane = visibleSnapped.front();
+        const PigmentTargetWindow& bgMax = maximizedTargets.front();
+        const bool touchesLeft = snapPane.leftNorm <= kSnapScreenEdgeTolNorm;
+        const bool touchesRight = snapPane.rightNorm >= 1.0f - kSnapScreenEdgeTolNorm;
+        if (touchesLeft && !touchesRight) {
+            result.hasDualSplit = true;
+            result.splitBoundaryX = std::clamp(snapPane.rightNorm, 0.15f, 0.85f);
+            result.primaryPigmentTarget = snapPane;
+            result.secondaryPigmentTarget = bgMax;
+        } else if (touchesRight && !touchesLeft) {
+            result.hasDualSplit = true;
+            result.splitBoundaryX = std::clamp(snapPane.leftNorm, 0.15f, 0.85f);
+            result.primaryPigmentTarget = bgMax;
+            result.secondaryPigmentTarget = snapPane;
+        } else if (touchesLeft && touchesRight) {
+            result.primaryPigmentTarget = snapPane;
+        } else {
+            result.primaryPigmentTarget = snapPane.isForeground ? snapPane : bgMax;
+        }
+    } else if (!maximizedTargets.empty()) {
+        // True maximized window covers the entire work area with no foreground snapped panes; topmost maximized wins.
+        result.primaryPigmentTarget = maximizedTargets.front();
     } else if (!dippedTargets.empty() || !visibleSnapped.empty()) {
         // Unified rule: foreground dipped/snapped window takes priority; otherwise topmost Z-order.
         bool pickedForeground = false;
