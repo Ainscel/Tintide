@@ -557,8 +557,8 @@ void PigmentSim::StepSecondary(
     // - Exit  split (1 -> 0): inflection glides smoothly left-to-right from splitBoundaryX off the right edge.
     const float targetDive = dualSplitActive ? 1.0f : 0.0f;
     const float diveRate = dualSplitActive
-        ? ((1.35f + flowSpeed * 0.65f) / laziness)
-        : ((1.35f + flowSpeed * 0.75f) / laziness);
+        ? ((0.58f + flowSpeed * 0.36f) / laziness)
+        : ((0.68f + flowSpeed * 0.42f) / laziness);
     if (targetDive > dualSplitDive_) {
         dualSplitDive_ = std::min(1.0f, dualSplitDive_ + safeDt * diveRate);
     } else if (targetDive < dualSplitDive_) {
