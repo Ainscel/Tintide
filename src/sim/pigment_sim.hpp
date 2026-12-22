@@ -45,6 +45,7 @@ public:
     [[nodiscard]] const WallpaperPalette& TargetWallpaper() const noexcept { return targetWallpaper_; }
     [[nodiscard]] float DualSplitWeight() const noexcept { return dualSplitWeight_; }
     [[nodiscard]] float SplitBoundaryX() const noexcept { return splitBoundaryX_; }
+    [[nodiscard]] float DualSplitDive() const noexcept { return dualSplitDive_; }
 
 private:
     float NextRandomUnit() noexcept;
@@ -72,6 +73,7 @@ private:
     WallpaperPalette targetWallpaper_{};
     float dualSplitWeight_ = 0.0f;
     float splitBoundaryX_ = 0.5f;
+    float dualSplitDive_ = 0.0f;
     std::uint32_t rngState_ = 0x5069676Du;
 };
 

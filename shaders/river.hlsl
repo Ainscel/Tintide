@@ -34,6 +34,11 @@ cbuffer RiverConstants : register(b0) {
     float u_dualSplitWeight;
     float u_splitBoundaryX;
 
+    float u_dualSplitDive;
+    float u_padSplit1;
+    float u_padSplit2;
+    float u_padSplit3;
+
     float3 u_wpDeep;
     float  u_windowColorScale;
 
@@ -495,18 +500,24 @@ float4 PSMain(VSOut i) : SV_Target {
         : lerp(1.0f, 1.22f, saturate((winScale - 1.0f) / 0.875f));
 
     // Dual split-screen choreography (Scheme A: long downstream dive-carry across splitX)
+    // Symmetric sliding S-curve inflection point:
+    // - Enter split (diveT: 0 -> 1): diveX glides right-to-left from 1.18 -> splitX
+    // - Exit  split (diveT: 1 -> 0): diveX glides left-to-right from splitX -> 1.18
     float dw = saturate(u_dualSplitWeight);
     float splitX = clamp(u_splitBoundaryX, 0.15f, 0.85f);
-    float crossDive = SafeSmoothstep(splitX - 0.07f, splitX + 0.11f, x) * dw;
+    float diveT = saturate(u_dualSplitDive);
+    float diveEase = diveT * diveT * (3.0f - 2.0f * diveT);
+    float diveX = lerp(1.18f, splitX, diveEase);
+    float crossDive = SafeSmoothstep(diveX - 0.07f, diveX + 0.11f, x);
     float crossRise = SafeSmoothstep(splitX - 0.06f, splitX + 0.10f, x);
 
     float leftLowBaseY  = lerp(0.46f, 0.26f, crossDive);
     float leftMidBaseY  = lerp(0.68f, 0.36f, crossDive);
     float leftMainBaseY = lerp(0.88f, 0.52f, crossDive);
 
-    float leftLowWidthMul  = lerp(1.0f, 0.66f, crossDive) * lerp(1.0f, 1.0f - 0.45f * SafeSmoothstep(splitX + 0.30f, 1.04f, x), dw);
-    float leftMidWidthMul  = lerp(1.0f, 0.64f, crossDive) * lerp(1.0f, 1.0f - 0.55f * SafeSmoothstep(splitX + 0.24f, 1.02f, x), dw);
-    float leftMainWidthMul = lerp(1.0f, 0.76f, crossDive) * lerp(1.0f, 1.0f - 0.42f * SafeSmoothstep(splitX + 0.28f, 1.04f, x), dw);
+    float leftLowWidthMul  = lerp(1.0f, 0.66f, crossDive) * lerp(1.0f, 1.0f - 0.45f * SafeSmoothstep(splitX + 0.30f, 1.04f, x), crossDive);
+    float leftMidWidthMul  = lerp(1.0f, 0.64f, crossDive) * lerp(1.0f, 1.0f - 0.55f * SafeSmoothstep(splitX + 0.24f, 1.02f, x), crossDive);
+    float leftMainWidthMul = lerp(1.0f, 0.76f, crossDive) * lerp(1.0f, 1.0f - 0.42f * SafeSmoothstep(splitX + 0.28f, 1.04f, x), crossDive);
 
     // Pre-evaluate all concurrent primary layers (oldest -> newest)
     EvaluatedLayer pLayers[kMaxPigmentLayers];
@@ -673,7 +684,7 @@ float4 PSMain(VSOut i) : SV_Target {
     }
 
     if ((leftSeamWeightSum > 0.004f || rightSeamWeightSum > 0.004f) && attachHere > 0.004f) {
-        float sideR = SafeSmoothstep(splitX - 0.022f, splitX + 0.022f, x) * dw;
+        float sideR = SafeSmoothstep(diveX - 0.022f, diveX + 0.022f, x) * dw;
         float rightShare = sideR * SafeSmoothstep(0.0f, 0.25f, rightSeamWeightSum);
         float3 seamWinCol = lerp(leftSeamCol, rightSeamCol, rightShare);
         float seamStrength = lerp(

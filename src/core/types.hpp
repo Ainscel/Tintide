@@ -154,8 +154,9 @@ struct RenderFrame {
     float secPrevSeed = 0.0f;
     float secCurrSeed = 0.0f;
 
-    float dualSplitWeight = 0.0f;       // Smooth [0, 1] dual-split blend (avoids hard pop on enter/exit split)
+    float dualSplitWeight = 0.0f;       // Smooth [0, 1] dual-split blend (keeps outgoing right-pane streams visible while washing out)
     float splitBoundaryX = 0.5f;        // Smoothed normalized [0, 1] divider position
+    float dualSplitDive = 0.0f;         // [0, 1] symmetric S-curve inflection progress (0 = off right edge, 1 = anchored at splitBoundaryX)
 
     float windowPigmentPresence = 0.0f; // [0, 1] max active window-pigment strength written by TideSim
     bool hasWindowPigmentSource = false;// true when maximized/snapped/submerged window is supplying pigment

@@ -41,6 +41,7 @@ void AssertFrameFiniteAndBounded(const tintide::RenderFrame& frame) {
     TINTIDE_EXPECT(std::isfinite(frame.secPigmentOutT) && frame.secPigmentOutT >= 0.0f && frame.secPigmentOutT <= 1.0f);
     TINTIDE_EXPECT(std::isfinite(frame.secPigmentOutPeak) && frame.secPigmentOutPeak >= 0.0f && frame.secPigmentOutPeak <= 1.0f);
     TINTIDE_EXPECT(std::isfinite(frame.dualSplitWeight) && frame.dualSplitWeight >= 0.0f && frame.dualSplitWeight <= 1.0f);
+    TINTIDE_EXPECT(std::isfinite(frame.dualSplitDive) && frame.dualSplitDive >= 0.0f && frame.dualSplitDive <= 1.0f);
     TINTIDE_EXPECT(std::isfinite(frame.splitBoundaryX) && frame.splitBoundaryX >= 0.0f && frame.splitBoundaryX <= 1.0f);
     TINTIDE_EXPECT(std::isfinite(frame.windowPigmentPresence) && frame.windowPigmentPresence >= 0.0f && frame.windowPigmentPresence <= 1.0f);
     for (const auto& l : frame.primaryLayers) {
@@ -1029,12 +1030,14 @@ void TestDualSplitSecondaryPigmentSlotIndependenceAndTransitions() {
     }
     TINTIDE_EXPECT(frame.pigmentInT >= 0.999f);
 
-    // 1. Enter dual split at splitX = 0.60: splitBoundaryX snaps immediately from idle, dualSplitWeight ramps smoothly
+    // 1. Enter dual split at splitX = 0.60: splitBoundaryX snaps immediately from idle,
+    //    dualSplitWeight & dualSplitDive ramp smoothly without snapping
     secondary.SetTargetPalette(lightPal);
     frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
     secondary.StepSecondary(1.0f / 60.0f, cfg, true, 0.60f, frame);
     TINTIDE_EXPECT(std::abs(frame.splitBoundaryX - 0.60f) < 0.001f);
     TINTIDE_EXPECT(frame.dualSplitWeight > 0.01f && frame.dualSplitWeight < 0.50f);
+    TINTIDE_EXPECT(frame.dualSplitDive > 0.005f && frame.dualSplitDive < 0.20f);
     TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Active60Fps);
     AssertFrameFiniteAndBounded(frame);
 
@@ -1044,6 +1047,7 @@ void TestDualSplitSecondaryPigmentSlotIndependenceAndTransitions() {
         secondary.StepSecondary(1.0f / 60.0f, cfg, true, 0.60f, frame);
     }
     TINTIDE_EXPECT(frame.dualSplitWeight >= 0.999f);
+    TINTIDE_EXPECT(frame.dualSplitDive >= 0.999f);
     TINTIDE_EXPECT(frame.secPigmentInT >= 0.999f);
     TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Calm30Fps);
 
@@ -1070,12 +1074,21 @@ void TestDualSplitSecondaryPigmentSlotIndependenceAndTransitions() {
     secondary.StepSecondary(1.0f / 60.0f, cfg, true, 0.40f, frame);
     TINTIDE_EXPECT(frame.splitBoundaryX < 0.60f && frame.splitBoundaryX > 0.45f);
 
-    // 4. Exit dual split while primary remains maximized: secondary washes out cleanly while holding dualSplitWeight > 0
+    // 4. Exit dual split while primary remains maximized: secondary washes out cleanly while holding dualSplitWeight > 0,
+    //    and dualSplitDive immediately begins gliding back toward 0 in sync with wash-out (no post-washout snap).
     secondary.StepSecondary(1.0f / 60.0f, cfg, false, 0.40f, frame);
     TINTIDE_EXPECT(frame.secPigmentInT == 0.0f);
     TINTIDE_EXPECT(frame.secPigmentOutPeak >= 0.99f);
     TINTIDE_EXPECT(!frame.secPigmentOutUseLiveMask);
     TINTIDE_EXPECT(frame.dualSplitWeight > 0.90f);
+    TINTIDE_EXPECT(frame.dualSplitDive < 0.995f);
+
+    for (int i = 0; i < 15; ++i) {
+        primary.Step(1.0f / 60.0f, cfg, frame);
+        secondary.StepSecondary(1.0f / 60.0f, cfg, false, 0.40f, frame);
+    }
+    TINTIDE_EXPECT(frame.dualSplitWeight > 0.90f);
+    TINTIDE_EXPECT(frame.dualSplitDive > 0.15f && frame.dualSplitDive < 0.80f);
 
     for (int i = 0; i < 180; ++i) {
         frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
@@ -1084,6 +1097,7 @@ void TestDualSplitSecondaryPigmentSlotIndependenceAndTransitions() {
     }
     TINTIDE_EXPECT(frame.secPigmentOutT >= 0.999f);
     TINTIDE_EXPECT(frame.dualSplitWeight <= 0.001f);
+    TINTIDE_EXPECT(frame.dualSplitDive <= 0.001f);
     TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Calm30Fps);
     AssertFrameFiniteAndBounded(frame);
 }

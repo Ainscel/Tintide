@@ -40,7 +40,7 @@ struct alignas(16) PigmentLayerCB {
 static_assert(sizeof(PigmentLayerCB) == 48, "PigmentLayerCB must be exactly 48 bytes");
 static_assert(sizeof(PigmentLayerCB) % 16 == 0, "PigmentLayerCB must be 16-byte aligned");
 
-// Strict 16-byte-aligned cbuffer contract matching shaders/river.hlsl (56 x 16B = 896 bytes).
+// Strict 16-byte-aligned cbuffer contract matching shaders/river.hlsl (57 x 16B = 912 bytes).
 struct alignas(16) RiverConstants {
     float maxTide;
     float time;
@@ -56,6 +56,9 @@ struct alignas(16) RiverConstants {
     float taskbarHeightLogical;
     float dualSplitWeight;
     float splitBoundaryX;
+
+    float dualSplitDive;
+    float padSplit[3];
 
     float wpDeep[3];
     float windowColorScale;
@@ -76,12 +79,12 @@ struct alignas(16) RiverConstants {
     PigmentLayerCB secondaryLayers[kMaxPigmentLayers];
 };
 
-static_assert(sizeof(RiverConstants) == 896, "RiverConstants must be exactly 896 bytes");
+static_assert(sizeof(RiverConstants) == 912, "RiverConstants must be exactly 912 bytes");
 static_assert(sizeof(RiverConstants) % 16 == 0, "RiverConstants must be 16-byte aligned");
-static_assert(offsetof(RiverConstants, wpDeep) == 48, "RiverConstants::wpDeep offset mismatch");
-static_assert(offsetof(RiverConstants, wpPeach) == 112, "RiverConstants::wpPeach offset mismatch");
-static_assert(offsetof(RiverConstants, primaryLayers) == 128, "RiverConstants::primaryLayers offset mismatch");
-static_assert(offsetof(RiverConstants, secondaryLayers) == 512, "RiverConstants::secondaryLayers offset mismatch");
+static_assert(offsetof(RiverConstants, wpDeep) == 64, "RiverConstants::wpDeep offset mismatch");
+static_assert(offsetof(RiverConstants, wpPeach) == 128, "RiverConstants::wpPeach offset mismatch");
+static_assert(offsetof(RiverConstants, primaryLayers) == 144, "RiverConstants::primaryLayers offset mismatch");
+static_assert(offsetof(RiverConstants, secondaryLayers) == 528, "RiverConstants::secondaryLayers offset mismatch");
 
 void CopyRgb(float (&dst)[3], const RgbColor& src) noexcept {
     dst[0] = src.r;
@@ -865,6 +868,7 @@ bool D3DRenderer::RenderRiver(const RenderFrame& frame, const AppConfig& config)
     cb.taskbarHeightLogical = logicalHeight_;
     cb.dualSplitWeight = frame.dualSplitWeight;
     cb.splitBoundaryX = frame.splitBoundaryX;
+    cb.dualSplitDive = frame.dualSplitDive;
 
     CopyRgb(cb.wpDeep, frame.wallpaper.deep);
     cb.windowColorScale = std::clamp(static_cast<float>(config.windowColorPercent) / 40.0f, 0.25f, 1.875f);

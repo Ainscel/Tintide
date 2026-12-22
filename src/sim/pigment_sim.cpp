@@ -53,6 +53,7 @@ void PigmentSim::Reset(std::string_view initialPreset, bool initiallyPresent) {
     lastSeed_ = 0.0f;
     dualSplitWeight_ = 0.0f;
     splitBoundaryX_ = 0.5f;
+    dualSplitDive_ = 0.0f;
 
     if (initiallyPresent) {
         PigmentLayerState settled{};
@@ -550,6 +551,20 @@ void PigmentSim::StepSecondary(
         dualSplitWeight_ = std::max(0.0f, dualSplitWeight_ - safeDt * weightRate);
     }
 
+    // Symmetric S-curve inflection glide (independent of hasLiveOutgoing so exit starts flowing
+    // back to row 1 immediately alongside right-pane wash-out instead of waiting and snapping):
+    // - Enter split (0 -> 1): inflection glides smoothly right-to-left from screen right edge to splitBoundaryX.
+    // - Exit  split (1 -> 0): inflection glides smoothly left-to-right from splitBoundaryX off the right edge.
+    const float targetDive = dualSplitActive ? 1.0f : 0.0f;
+    const float diveRate = dualSplitActive
+        ? ((1.35f + flowSpeed * 0.65f) / laziness)
+        : ((1.35f + flowSpeed * 0.75f) / laziness);
+    if (targetDive > dualSplitDive_) {
+        dualSplitDive_ = std::min(1.0f, dualSplitDive_ + safeDt * diveRate);
+    } else if (targetDive < dualSplitDive_) {
+        dualSplitDive_ = std::max(0.0f, dualSplitDive_ - safeDt * diveRate);
+    }
+
     outFrame.secondaryLayers = layers_;
 
     const PigmentLayerState* active = FindActiveLayer();
@@ -585,12 +600,14 @@ void PigmentSim::StepSecondary(
 
     outFrame.dualSplitWeight = dualSplitWeight_;
     outFrame.splitBoundaryX = splitBoundaryX_;
+    outFrame.dualSplitDive = dualSplitDive_;
 
     bool secAnimating =
         hasPendingPalette_ ||
         hasLiveOutgoing ||
         (presentNow && active != nullptr && active->inProgress < 0.999f) ||
         (std::abs(dualSplitWeight_ - targetWeight) > 0.002f) ||
+        (std::abs(dualSplitDive_ - targetDive) > 0.002f) ||
         (dualSplitActive && std::abs(splitBoundaryX_ - clampedSplitX) > 0.002f);
     if (secAnimating && outFrame.targetFpsTier != FrameRateTier::Sleep0Fps) {
         outFrame.targetFpsTier = FrameRateTier::Active60Fps;
