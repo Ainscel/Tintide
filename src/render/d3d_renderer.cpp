@@ -40,7 +40,7 @@ struct alignas(16) PigmentLayerCB {
 static_assert(sizeof(PigmentLayerCB) == 48, "PigmentLayerCB must be exactly 48 bytes");
 static_assert(sizeof(PigmentLayerCB) % 16 == 0, "PigmentLayerCB must be 16-byte aligned");
 
-// Strict 16-byte-aligned cbuffer contract matching shaders/river.hlsl (26 x 16B = 416 bytes).
+// Strict 16-byte-aligned cbuffer contract matching shaders/river.hlsl (56 x 16B = 896 bytes).
 struct alignas(16) RiverConstants {
     float maxTide;
     float time;
@@ -76,12 +76,12 @@ struct alignas(16) RiverConstants {
     PigmentLayerCB secondaryLayers[kMaxPigmentLayers];
 };
 
-static_assert(sizeof(RiverConstants) == 416, "RiverConstants must be exactly 416 bytes");
+static_assert(sizeof(RiverConstants) == 896, "RiverConstants must be exactly 896 bytes");
 static_assert(sizeof(RiverConstants) % 16 == 0, "RiverConstants must be 16-byte aligned");
 static_assert(offsetof(RiverConstants, wpDeep) == 48, "RiverConstants::wpDeep offset mismatch");
 static_assert(offsetof(RiverConstants, wpPeach) == 112, "RiverConstants::wpPeach offset mismatch");
 static_assert(offsetof(RiverConstants, primaryLayers) == 128, "RiverConstants::primaryLayers offset mismatch");
-static_assert(offsetof(RiverConstants, secondaryLayers) == 272, "RiverConstants::secondaryLayers offset mismatch");
+static_assert(offsetof(RiverConstants, secondaryLayers) == 512, "RiverConstants::secondaryLayers offset mismatch");
 
 void CopyRgb(float (&dst)[3], const RgbColor& src) noexcept {
     dst[0] = src.r;
@@ -841,7 +841,7 @@ bool D3DRenderer::RenderRiver(const RenderFrame& frame, const AppConfig& config)
     }
     context_->Unmap(tideTexture_.Get(), 0);
 
-    // 2. Upload 416B RiverConstants cbuffer (3 concurrent pigment layers per slot)
+    // 2. Upload 896B RiverConstants cbuffer (8 concurrent pigment layers per slot)
     D3D11_MAPPED_SUBRESOURCE mappedCb{};
     const HRESULT hrCb = context_->Map(riverConstantBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedCb);
     if (FAILED(hrCb)) {

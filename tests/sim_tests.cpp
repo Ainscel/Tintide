@@ -1194,7 +1194,7 @@ void TestRapidMidSwapMultiLayerContinuity() {
         TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Calm30Fps);
     }
 
-    // 2. Rapid 4-window spam A -> B -> C -> D within <1s: evicts oldest A, preserves B & C continuously, settles to D.
+    // 2. Rapid 4-window spam A -> B -> C -> D within <1s: preserves all 4 layers (A, B, C, D) continuously without eviction, settles to D.
     {
         tintide::sim::PigmentSim pigment(2027u);
         pigment.Reset("white", true);
@@ -1212,22 +1212,26 @@ void TestRapidMidSwapMultiLayerContinuity() {
             pigment.Step(1.0f / 60.0f, cfg, frame);
         }
         TINTIDE_EXPECT(pigment.ActiveLayerCount() == 3);
+        const float aOutBeforeD = pigment.Layers()[0].outProgress;
         const float bOutBeforeD = pigment.Layers()[1].outProgress;
         const float cInBeforeD = pigment.Layers()[2].inProgress;
+        const float aSeed = pigment.Layers()[0].seed;
         const float bSeed = pigment.Layers()[1].seed;
         const float cSeed = pigment.Layers()[2].seed;
 
         pigment.SetTargetPalette(palD);
-        TINTIDE_EXPECT(pigment.ActiveLayerCount() == 3);
-        // Oldest A was evicted; B shifted cleanly to slot 0 without resetting outProgress; C converted cleanly to slot 1.
-        TINTIDE_EXPECT(pigment.Layers()[0].seed == bSeed);
-        TINTIDE_EXPECT(std::abs(pigment.Layers()[0].outProgress - bOutBeforeD) < 1e-5f);
-        TINTIDE_EXPECT(pigment.Layers()[1].seed == cSeed);
-        TINTIDE_EXPECT(pigment.Layers()[1].mode == tintide::PigmentLayerMode::OutSwap);
-        TINTIDE_EXPECT(pigment.Layers()[1].outProgress == 0.0f);
-        TINTIDE_EXPECT(std::abs(pigment.Layers()[1].inProgress - cInBeforeD) < 1e-5f);
-        TINTIDE_EXPECT(pigment.Layers()[2].mode == tintide::PigmentLayerMode::ActiveSwap);
-        TINTIDE_EXPECT(std::abs(pigment.Layers()[2].winRgb.g - palD.winRgb.g) < 1e-4f);
+        TINTIDE_EXPECT(pigment.ActiveLayerCount() == 4);
+        // Oldest A stays intact in slot 0; B stays intact in slot 1; C converts cleanly to OutSwap in slot 2; D arrives in slot 3.
+        TINTIDE_EXPECT(pigment.Layers()[0].seed == aSeed);
+        TINTIDE_EXPECT(std::abs(pigment.Layers()[0].outProgress - aOutBeforeD) < 1e-5f);
+        TINTIDE_EXPECT(pigment.Layers()[1].seed == bSeed);
+        TINTIDE_EXPECT(std::abs(pigment.Layers()[1].outProgress - bOutBeforeD) < 1e-5f);
+        TINTIDE_EXPECT(pigment.Layers()[2].seed == cSeed);
+        TINTIDE_EXPECT(pigment.Layers()[2].mode == tintide::PigmentLayerMode::OutSwap);
+        TINTIDE_EXPECT(pigment.Layers()[2].outProgress == 0.0f);
+        TINTIDE_EXPECT(std::abs(pigment.Layers()[2].inProgress - cInBeforeD) < 1e-5f);
+        TINTIDE_EXPECT(pigment.Layers()[3].mode == tintide::PigmentLayerMode::ActiveSwap);
+        TINTIDE_EXPECT(std::abs(pigment.Layers()[3].winRgb.g - palD.winRgb.g) < 1e-4f);
 
         for (int i = 0; i < 260; ++i) {
             frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
@@ -1278,6 +1282,153 @@ void TestRapidMidSwapMultiLayerContinuity() {
     }
 }
 
+void TestUnboundedRapidColorSwapZeroPop() {
+    auto makeDistinctPalette = [](int idx) -> tintide::WindowPalette {
+        const float r = 0.12f + 0.031f * static_cast<float>((idx * 7) % 25);
+        const float g = 0.14f + 0.032f * static_cast<float>((idx * 11 + 5) % 25);
+        const float b = 0.16f + 0.030f * static_cast<float>((idx * 17 + 9) % 25);
+        return tintide::WindowPalette{
+            tintide::RgbColor{r, g, b},
+            tintide::RgbColor{r * 0.82f + 0.08f, g * 0.82f + 0.08f, b * 0.82f + 0.08f}
+        };
+    };
+
+    auto assertNoForceEviction = [](const std::array<tintide::PigmentLayerState, tintide::kMaxPigmentLayers>& prevLayers,
+                                    std::size_t prevCount,
+                                    const std::array<tintide::PigmentLayerState, tintide::kMaxPigmentLayers>& currLayers,
+                                    std::size_t currCount) {
+        for (std::size_t i = 0; i < prevCount; ++i) {
+            const auto& oldL = prevLayers[i];
+            // Invisible just-spawned layers (inProgress <= 0.005) may be retargeted in-place with zero pop.
+            if (oldL.inProgress <= 0.005f) {
+                continue;
+            }
+            bool stillPresent = false;
+            for (std::size_t j = 0; j < currCount; ++j) {
+                if (std::abs(currLayers[j].seed - oldL.seed) < 1e-6f &&
+                    std::abs(currLayers[j].winRgb.r - oldL.winRgb.r) < 1e-5f &&
+                    std::abs(currLayers[j].winRgb.g - oldL.winRgb.g) < 1e-5f) {
+                    stillPresent = true;
+                    break;
+                }
+            }
+            if (!stillPresent) {
+                // Any visible layer that leaves the active array must have been outgoing and naturally reached completion.
+                const bool wasOutgoing =
+                    (oldL.mode == tintide::PigmentLayerMode::OutSwap ||
+                     oldL.mode == tintide::PigmentLayerMode::OutExit);
+                TINTIDE_EXPECT(wasOutgoing);
+                TINTIDE_EXPECT(oldL.outProgress >= 0.85f);
+            }
+        }
+    };
+
+    tintide::AppConfig cfg{};
+    tintide::RenderFrame frame{};
+    frame.hasWindowPigmentSource = true;
+    frame.windowPigmentPresence = 1.0f;
+
+    // 1. 25 consecutive rapid swaps (every 4 frames = ~66ms): zero forced eviction, pending coalescing, exact final convergence.
+    {
+        tintide::sim::PigmentSim pigment(3001u);
+        pigment.Reset("white", true);
+        const auto pal0 = makeDistinctPalette(0);
+        pigment.SetTargetPalette(pal0);
+        for (int i = 0; i < 200; ++i) {
+            pigment.Step(1.0f / 60.0f, cfg, frame);
+        }
+        TINTIDE_EXPECT(pigment.ActiveLayerCount() == 1);
+
+        auto prevLayers = pigment.Layers();
+        std::size_t prevCount = pigment.ActiveLayerCount();
+        bool sawPending = false;
+        std::size_t peakLayers = 0;
+        tintide::WindowPalette finalPal = pal0;
+
+        for (int swapIdx = 1; swapIdx <= 25; ++swapIdx) {
+            finalPal = makeDistinctPalette(swapIdx);
+            pigment.SetTargetPalette(finalPal);
+            if (pigment.HasPendingPalette()) {
+                sawPending = true;
+            }
+            // Verify SetTargetPalette itself never force-evicts any layer.
+            assertNoForceEviction(prevLayers, prevCount, pigment.Layers(), pigment.ActiveLayerCount());
+            prevLayers = pigment.Layers();
+            prevCount = pigment.ActiveLayerCount();
+            peakLayers = std::max(peakLayers, prevCount);
+
+            for (int f = 0; f < 4; ++f) {
+                frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
+                pigment.Step(1.0f / 60.0f, cfg, frame);
+                AssertFrameFiniteAndBounded(frame);
+                assertNoForceEviction(prevLayers, prevCount, pigment.Layers(), pigment.ActiveLayerCount());
+                prevLayers = pigment.Layers();
+                prevCount = pigment.ActiveLayerCount();
+                peakLayers = std::max(peakLayers, prevCount);
+            }
+        }
+
+        TINTIDE_EXPECT(peakLayers == tintide::kMaxPigmentLayers);
+        TINTIDE_EXPECT(sawPending);
+
+        // Let all trailing layers and pending target drain and settle cleanly.
+        for (int f = 0; f < 360; ++f) {
+            frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
+            pigment.Step(1.0f / 60.0f, cfg, frame);
+            AssertFrameFiniteAndBounded(frame);
+            assertNoForceEviction(prevLayers, prevCount, pigment.Layers(), pigment.ActiveLayerCount());
+            prevLayers = pigment.Layers();
+            prevCount = pigment.ActiveLayerCount();
+        }
+
+        TINTIDE_EXPECT(!pigment.HasPendingPalette());
+        TINTIDE_EXPECT(pigment.ActiveLayerCount() == 1);
+        TINTIDE_EXPECT(std::abs(frame.primaryLayers[0].winRgb.r - finalPal.winRgb.r) < 1e-4f);
+        TINTIDE_EXPECT(std::abs(frame.primaryLayers[0].winRgb.g - finalPal.winRgb.g) < 1e-4f);
+        TINTIDE_EXPECT(std::abs(frame.primaryLayers[0].winRgb.b - finalPal.winRgb.b) < 1e-4f);
+        TINTIDE_EXPECT(frame.primaryLayers[0].inProgress >= 0.999f);
+        TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Calm30Fps);
+    }
+
+    // 2. Full-queue pending state interrupted by abrupt exit to desktop: clears pending, exits smoothly with zero ghost layers.
+    {
+        tintide::sim::PigmentSim pigment(3002u);
+        pigment.Reset("white", true);
+        frame.hasWindowPigmentSource = true;
+        frame.windowPigmentPresence = 1.0f;
+        for (int i = 0; i < 180; ++i) {
+            pigment.Step(1.0f / 60.0f, cfg, frame);
+        }
+
+        for (int swapIdx = 1; swapIdx <= 12; ++swapIdx) {
+            pigment.SetTargetPalette(makeDistinctPalette(swapIdx + 30));
+            for (int f = 0; f < 4; ++f) {
+                pigment.Step(1.0f / 60.0f, cfg, frame);
+            }
+        }
+        // Trigger one more swap while all 8 slots are occupied so pendingPalette_ is actively queued right before exit.
+        pigment.SetTargetPalette(makeDistinctPalette(99));
+        TINTIDE_EXPECT(pigment.ActiveLayerCount() == tintide::kMaxPigmentLayers);
+        TINTIDE_EXPECT(pigment.HasPendingPalette());
+
+        frame.hasWindowPigmentSource = false;
+        frame.windowPigmentPresence = 0.0f;
+        pigment.Step(1.0f / 60.0f, cfg, frame);
+        TINTIDE_EXPECT(!pigment.HasPendingPalette());
+        for (std::size_t i = 0; i < pigment.ActiveLayerCount(); ++i) {
+            TINTIDE_EXPECT(pigment.Layers()[i].mode == tintide::PigmentLayerMode::OutExit);
+        }
+
+        for (int f = 0; f < 160; ++f) {
+            frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
+            pigment.Step(1.0f / 60.0f, cfg, frame);
+            AssertFrameFiniteAndBounded(frame);
+        }
+        TINTIDE_EXPECT(pigment.ActiveLayerCount() == 0);
+        TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Calm30Fps);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1301,9 +1452,10 @@ int main() {
     TestDualSplitSecondaryPigmentSlotIndependenceAndTransitions();
     TestAdvancedSubmergedDepthAndPigmentStartTide();
     TestRapidMidSwapMultiLayerContinuity();
+    TestUnboundedRapidColorSwapZeroPop();
 
     if (gFailures == 0) {
-        std::cout << "[PASS] All tintide_sim unit tests passed (20 suites).\n";
+        std::cout << "[PASS] All tintide_sim unit tests passed (21 suites).\n";
         return 0;
     }
     std::cerr << "[FAIL] " << gFailures << " assertion(s) failed.\n";

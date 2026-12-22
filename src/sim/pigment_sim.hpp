@@ -39,6 +39,7 @@ public:
     [[nodiscard]] float CurrSeed() const noexcept;
     [[nodiscard]] const std::array<PigmentLayerState, kMaxPigmentLayers>& Layers() const noexcept { return layers_; }
     [[nodiscard]] std::size_t ActiveLayerCount() const noexcept { return layerCount_; }
+    [[nodiscard]] bool HasPendingPalette() const noexcept { return hasPendingPalette_; }
     [[nodiscard]] const std::string& CurrentPreset() const noexcept { return currentPreset_; }
     [[nodiscard]] const WallpaperPalette& CurrentWallpaper() const noexcept { return currentWallpaper_; }
     [[nodiscard]] const WallpaperPalette& TargetWallpaper() const noexcept { return targetWallpaper_; }
@@ -53,12 +54,16 @@ private:
     [[nodiscard]] const PigmentLayerState* FindActiveLayer() const noexcept;
     [[nodiscard]] PigmentLayerState* FindActiveLayer() noexcept;
     [[nodiscard]] const PigmentLayerState* FindNewestOutgoingLayer() const noexcept;
-    void PushLayer(const PigmentLayerState& layer) noexcept;
+    bool PushLayer(const PigmentLayerState& layer) noexcept;
+    void StartSwapLayer(PigmentLayerState& active, const WindowPalette& target) noexcept;
+    void TryDispatchPendingLayer(bool presentNow) noexcept;
     void CompactLayers() noexcept;
     void AdvanceWindowChannel(float safeDt, float flowSpeed, float laziness, bool presentNow) noexcept;
 
     std::string currentPreset_ = "white";
     WindowPalette targetPalette_{};
+    bool hasPendingPalette_ = false;
+    WindowPalette pendingPalette_{};
     std::array<PigmentLayerState, kMaxPigmentLayers> layers_{};
     std::size_t layerCount_ = 0;
     bool wasPresent_ = false;

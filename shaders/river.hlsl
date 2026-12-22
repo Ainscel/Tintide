@@ -3,7 +3,7 @@
 // Coordinate contract: uv.x in [0, 1] left->right, uv.y = 0 at screen bottom edge, uv.y = 1 at taskbar top edge.
 // Output contract: strict premultiplied alpha float4(col * alpha, alpha).
 
-static const int kMaxPigmentLayers = 3;
+static const int kMaxPigmentLayers = 8;
 
 struct PigmentLayerCB {
     float3 winRgb;
@@ -508,7 +508,7 @@ float4 PSMain(VSOut i) : SV_Target {
     float leftMidWidthMul  = lerp(1.0f, 0.64f, crossDive) * lerp(1.0f, 1.0f - 0.55f * SafeSmoothstep(splitX + 0.24f, 1.02f, x), dw);
     float leftMainWidthMul = lerp(1.0f, 0.76f, crossDive) * lerp(1.0f, 1.0f - 0.42f * SafeSmoothstep(splitX + 0.28f, 1.04f, x), dw);
 
-    // Pre-evaluate all 3 concurrent primary layers (oldest -> newest)
+    // Pre-evaluate all concurrent primary layers (oldest -> newest)
     EvaluatedLayer pLayers[kMaxPigmentLayers];
     int k = 0;
     [unroll]
@@ -525,27 +525,6 @@ float4 PSMain(VSOut i) : SV_Target {
             0.22f,
             1.0f,
             false
-        );
-    }
-
-    // Pre-evaluate all 3 concurrent secondary layers (active only when dual-split is visible)
-    EvaluatedLayer sLayers[kMaxPigmentLayers];
-    float secRiseStartX = min(0.95f, splitX + 0.28f);
-    float secSwapStartX = min(0.92f, splitX + 0.22f);
-    [unroll]
-    for (k = 0; k < kMaxPigmentLayers; ++k) {
-        sLayers[k] = EvalPigmentLayer(
-            u_secondaryLayers[k],
-            x,
-            localWinIn,
-            tideOutMask,
-            activeFollow,
-            secRiseStartX,
-            secSwapStartX,
-            splitX - 0.18f,
-            0.18f,
-            dw,
-            true
         );
     }
 
@@ -616,7 +595,29 @@ float4 PSMain(VSOut i) : SV_Target {
     }
 
     // Layer 9B: Secondary (right split pane) ascending streams crossing OVER diving left streams at splitX
+    float3 rightSeamCol = float3(0.0f, 0.0f, 0.0f);
+    float  rightSeamWeightSum = 0.0f;
     if (dw > 0.002f) {
+        EvaluatedLayer sLayers[kMaxPigmentLayers];
+        float secRiseStartX = min(0.95f, splitX + 0.28f);
+        float secSwapStartX = min(0.92f, splitX + 0.22f);
+        [unroll]
+        for (k = 0; k < kMaxPigmentLayers; ++k) {
+            sLayers[k] = EvalPigmentLayer(
+                u_secondaryLayers[k],
+                x,
+                localWinIn,
+                tideOutMask,
+                activeFollow,
+                secRiseStartX,
+                secSwapStartX,
+                splitX - 0.18f,
+                0.18f,
+                dw,
+                true
+            );
+        }
+
         float rightMidBaseY  = lerp(0.42f, 0.68f, crossRise);
         float rightMainBaseY = lerp(0.54f, 0.88f, crossRise);
 
@@ -646,6 +647,16 @@ float4 PSMain(VSOut i) : SV_Target {
                 col = lerp(col, sLayers[k].winRgb, saturate(sT * 0.86f * winAlphaScale * saturate(wT) * trayThinT));
             }
         }
+
+        [unroll]
+        for (k = 0; k < kMaxPigmentLayers; ++k) {
+            float sw = saturate(sLayers[k].wSeam);
+            if (sw > 0.002f) {
+                float nextSum = rightSeamWeightSum + sw;
+                rightSeamCol = lerp(rightSeamCol, sLayers[k].winRgb, sw / max(nextSum, 1e-4f));
+                rightSeamWeightSum = nextSum;
+            }
+        }
     }
 
     // Layer 10: Independent top seam melt across all concurrent layers (C0-continuous on rapid mid-swap)
@@ -658,20 +669,6 @@ float4 PSMain(VSOut i) : SV_Target {
             float nextSum = leftSeamWeightSum + sw;
             leftSeamCol = lerp(leftSeamCol, pLayers[k].winRgb, sw / max(nextSum, 1e-4f));
             leftSeamWeightSum = nextSum;
-        }
-    }
-
-    float3 rightSeamCol = float3(0.0f, 0.0f, 0.0f);
-    float  rightSeamWeightSum = 0.0f;
-    if (dw > 0.002f) {
-        [unroll]
-        for (k = 0; k < kMaxPigmentLayers; ++k) {
-            float sw = saturate(sLayers[k].wSeam);
-            if (sw > 0.002f) {
-                float nextSum = rightSeamWeightSum + sw;
-                rightSeamCol = lerp(rightSeamCol, sLayers[k].winRgb, sw / max(nextSum, 1e-4f));
-                rightSeamWeightSum = nextSum;
-            }
         }
     }
 

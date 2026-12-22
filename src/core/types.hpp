@@ -9,7 +9,7 @@
 namespace tintide {
 
 inline constexpr std::size_t kTideSampleCount = 64;
-inline constexpr std::size_t kMaxPigmentLayers = 3;
+inline constexpr std::size_t kMaxPigmentLayers = 8;
 
 struct RgbColor {
     float r = 0.0f;
@@ -124,7 +124,7 @@ struct RenderFrame {
     float mouseX = 0.5f;
     float mouseEnergy = 0.0f;
 
-    // Multi-layer concurrent pigment streams (up to 3 simultaneous layers per channel for C0 mid-swap continuity)
+    // Multi-layer concurrent pigment streams (up to 8 simultaneous layers per channel for zero-pop continuity)
     std::array<PigmentLayerState, kMaxPigmentLayers> primaryLayers{};
     std::array<PigmentLayerState, kMaxPigmentLayers> secondaryLayers{};
 

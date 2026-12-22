@@ -43,6 +43,8 @@ PigmentSim::PigmentSim(std::uint32_t seed) noexcept
 void PigmentSim::Reset(std::string_view initialPreset, bool initiallyPresent) {
     currentPreset_.assign(initialPreset.empty() ? "white" : initialPreset);
     targetPalette_ = ResolvePresetPalette(currentPreset_);
+    hasPendingPalette_ = false;
+    pendingPalette_ = WindowPalette{};
     for (auto& layer : layers_) {
         layer = PigmentLayerState{};
     }
@@ -115,18 +117,72 @@ const PigmentLayerState* PigmentSim::FindNewestOutgoingLayer() const noexcept {
     return nullptr;
 }
 
-void PigmentSim::PushLayer(const PigmentLayerState& layer) noexcept {
+bool PigmentSim::PushLayer(const PigmentLayerState& layer) noexcept {
     if (layerCount_ >= kMaxPigmentLayers) {
-        // Evict the oldest outgoing tail (index 0) so newer mid-swap streams remain 100% continuous.
-        for (std::size_t i = 1; i < kMaxPigmentLayers; ++i) {
-            layers_[i - 1] = layers_[i];
-        }
-        layerCount_ = kMaxPigmentLayers - 1;
+        return false;
     }
     layers_[layerCount_++] = layer;
     for (std::size_t i = layerCount_; i < kMaxPigmentLayers; ++i) {
         layers_[i] = PigmentLayerState{};
     }
+    return true;
+}
+
+void PigmentSim::StartSwapLayer(PigmentLayerState& active, const WindowPalette& target) noexcept {
+    // C0-continuous handoff:
+    // 1. Any already-outgoing earlier layer(s) stay 100% untouched (keep their outProgress, seed, and pure color).
+    // 2. Current active layer converts IN-PLACE to OutSwap keeping its exact reached inProgress, seed, enteredViaSwap, and pure color.
+    active.mode = PigmentLayerMode::OutSwap;
+    active.outProgress = 0.0f;
+
+    // 3. Spawn a fresh ActiveSwap layer from the left (inProgress = 0 -> zero visual pop on the interrupt frame).
+    PigmentLayerState incoming{};
+    incoming.winRgb = target.winRgb;
+    incoming.midRgb = target.midRgb;
+    incoming.inProgress = 0.0f;
+    incoming.outProgress = 0.0f;
+    incoming.seed = NextWaveSeed();
+    incoming.mode = PigmentLayerMode::ActiveSwap;
+    incoming.enteredViaSwap = true;
+    (void)PushLayer(incoming);
+}
+
+void PigmentSim::TryDispatchPendingLayer(bool presentNow) noexcept {
+    if (!hasPendingPalette_ || !presentNow || layerCount_ >= kMaxPigmentLayers) {
+        return;
+    }
+
+    PigmentLayerState* active = FindActiveLayer();
+    if (active == nullptr) {
+        PigmentLayerState arrival{};
+        arrival.winRgb = pendingPalette_.winRgb;
+        arrival.midRgb = pendingPalette_.midRgb;
+        arrival.inProgress = 0.0f;
+        arrival.outProgress = 0.0f;
+        arrival.seed = NextWaveSeed();
+        arrival.mode = PigmentLayerMode::ActiveRise;
+        arrival.enteredViaSwap = false;
+        if (PushLayer(arrival)) {
+            hasPendingPalette_ = false;
+        }
+        return;
+    }
+
+    if (ColorsNearEqual(active->winRgb, pendingPalette_.winRgb) &&
+        ColorsNearEqual(active->midRgb, pendingPalette_.midRgb)) {
+        hasPendingPalette_ = false;
+        return;
+    }
+
+    if (active->inProgress <= kVisibleEps) {
+        active->winRgb = pendingPalette_.winRgb;
+        active->midRgb = pendingPalette_.midRgb;
+        hasPendingPalette_ = false;
+        return;
+    }
+
+    StartSwapLayer(*active, pendingPalette_);
+    hasPendingPalette_ = false;
 }
 
 void PigmentSim::CompactLayers() noexcept {
@@ -197,6 +253,9 @@ void PigmentSim::SetTargetPalette(const WindowPalette& target) noexcept {
             active->winRgb = target.winRgb;
             active->midRgb = target.midRgb;
         }
+        if (hasPendingPalette_) {
+            pendingPalette_ = target;
+        }
         return;
     }
 
@@ -204,25 +263,25 @@ void PigmentSim::SetTargetPalette(const WindowPalette& target) noexcept {
     if (active->inProgress <= kVisibleEps) {
         active->winRgb = target.winRgb;
         active->midRgb = target.midRgb;
+        hasPendingPalette_ = false;
         return;
     }
 
-    // C0-continuous handoff:
-    // 1. Any already-outgoing earlier layer(s) stay 100% untouched (keep their outProgress, seed, and pure color).
-    // 2. Current active layer converts IN-PLACE to OutSwap keeping its exact reached inProgress, seed, enteredViaSwap, and pure color.
-    active->mode = PigmentLayerMode::OutSwap;
-    active->outProgress = 0.0f;
+    // If switching back to the color already flowing in on the active layer, simply cancel any queued pending swap.
+    if (ColorsNearEqual(active->winRgb, target.winRgb) &&
+        ColorsNearEqual(active->midRgb, target.midRgb)) {
+        hasPendingPalette_ = false;
+        return;
+    }
 
-    // 3. Spawn a fresh ActiveSwap layer from the left (inProgress = 0 -> zero visual pop on the interrupt frame).
-    PigmentLayerState incoming{};
-    incoming.winRgb = target.winRgb;
-    incoming.midRgb = target.midRgb;
-    incoming.inProgress = 0.0f;
-    incoming.outProgress = 0.0f;
-    incoming.seed = NextWaveSeed();
-    incoming.mode = PigmentLayerMode::ActiveSwap;
-    incoming.enteredViaSwap = true;
-    PushLayer(incoming);
+    if (layerCount_ < kMaxPigmentLayers) {
+        hasPendingPalette_ = false;
+        StartSwapLayer(*active, target);
+    } else {
+        // Never force-evict a still-visible outgoing layer: coalesce into pending target and let the oldest tail drain naturally to 1.0.
+        hasPendingPalette_ = true;
+        pendingPalette_ = target;
+    }
 }
 
 void PigmentSim::SetTargetPreset(std::string_view presetName) {
@@ -268,10 +327,16 @@ void PigmentSim::AdvanceWindowChannel(float safeDt, float flowSpeed, float lazin
             arrival.seed = NextWaveSeed();
             arrival.mode = PigmentLayerMode::ActiveRise;
             arrival.enteredViaSwap = false;
-            PushLayer(arrival);
+            if (PushLayer(arrival)) {
+                hasPendingPalette_ = false;
+            } else {
+                hasPendingPalette_ = true;
+                pendingPalette_ = targetPalette_;
+            }
         }
     } else if (!presentNow && wasPresent_) {
         // Window left fullscreen/snap/dip: hand off every live stream cleanly to rapid top-down rightward wash-out.
+        hasPendingPalette_ = false;
         for (std::size_t i = 0; i < layerCount_; ++i) {
             auto& l = layers_[i];
             if (IsActiveMode(l.mode)) {
@@ -289,13 +354,20 @@ void PigmentSim::AdvanceWindowChannel(float safeDt, float flowSpeed, float lazin
         CompactLayers();
     }
 
-    // Count concurrent OutSwap layers so older trailing tails gently clear the queue without jumping.
+    // Count concurrent outgoing layers so older trailing tails smoothly clear the queue without ever popping.
     std::size_t outSwapCount = 0;
-    std::size_t newestOutSwapIdx = kMaxPigmentLayers;
+    std::size_t oldestOutSwapIdx = kMaxPigmentLayers;
+    std::size_t oldestOutExitIdx = kMaxPigmentLayers;
     for (std::size_t i = 0; i < layerCount_; ++i) {
         if (layers_[i].mode == PigmentLayerMode::OutSwap) {
+            if (oldestOutSwapIdx == kMaxPigmentLayers) {
+                oldestOutSwapIdx = i;
+            }
             ++outSwapCount;
-            newestOutSwapIdx = i;
+        } else if (layers_[i].mode == PigmentLayerMode::OutExit) {
+            if (oldestOutExitIdx == kMaxPigmentLayers) {
+                oldestOutExitIdx = i;
+            }
         }
     }
 
@@ -303,6 +375,7 @@ void PigmentSim::AdvanceWindowChannel(float safeDt, float flowSpeed, float lazin
     const float riseRate = (0.72f + flowSpeed * 0.65f) / laziness;
     const float exitRate = (1.30f + flowSpeed * 0.75f) / laziness;
 
+    std::size_t outSwapOrder = 0;
     for (std::size_t i = 0; i < layerCount_; ++i) {
         auto& l = layers_[i];
         if (l.mode == PigmentLayerMode::ActiveRise) {
@@ -318,14 +391,31 @@ void PigmentSim::AdvanceWindowChannel(float safeDt, float flowSpeed, float lazin
                 l.mode = PigmentLayerMode::Inactive;
             }
         } else if (l.mode == PigmentLayerMode::OutSwap) {
-            const float accel = (outSwapCount >= 2 && i < newestOutSwapIdx) ? 1.25f : 1.0f;
+            const std::size_t ageRank = (outSwapCount > 0 && outSwapOrder < outSwapCount)
+                ? (outSwapCount - 1 - outSwapOrder)
+                : 0;
+            ++outSwapOrder;
+
+            float accel = 1.0f;
+            if (outSwapCount >= 2 && ageRank >= 1) {
+                accel = std::min(3.5f, 1.0f + 0.35f * static_cast<float>(ageRank));
+            }
+            if (hasPendingPalette_) {
+                if (i == oldestOutSwapIdx) {
+                    accel = std::max(accel, 4.5f);
+                } else if (ageRank >= 1) {
+                    accel = std::max(accel, 1.5f);
+                }
+            }
             l.outProgress = std::min(1.0f, l.outProgress + safeDt * swapRate * accel);
         } else if (l.mode == PigmentLayerMode::OutExit) {
-            l.outProgress = std::min(1.0f, l.outProgress + safeDt * exitRate);
+            const float exitAccel = (hasPendingPalette_ && i == oldestOutExitIdx) ? 2.5f : 1.0f;
+            l.outProgress = std::min(1.0f, l.outProgress + safeDt * exitRate * exitAccel);
         }
     }
 
     CompactLayers();
+    TryDispatchPendingLayer(presentNow);
     wasPresent_ = presentNow;
 }
 
@@ -388,8 +478,8 @@ void PigmentSim::Step(float dt, const AppConfig& config, RenderFrame& outFrame) 
     currentWallpaper_.peach = StepSmoothColor(currentWallpaper_.peach, targetWallpaper_.peach, wpAlpha);
     outFrame.wallpaper = currentWallpaper_;
 
-    // Keep render tier active while any outgoing layer is draining or active layer is still flowing in.
-    bool pigmentAnimating = false;
+    // Keep render tier active while any outgoing layer is draining, active layer is flowing in, or a swap is queued.
+    bool pigmentAnimating = hasPendingPalette_;
     for (std::size_t i = 0; i < layerCount_; ++i) {
         const auto& l = layers_[i];
         if (IsOutgoingMode(l.mode) && l.outProgress < 0.999f) {
@@ -497,6 +587,7 @@ void PigmentSim::StepSecondary(
     outFrame.splitBoundaryX = splitBoundaryX_;
 
     bool secAnimating =
+        hasPendingPalette_ ||
         hasLiveOutgoing ||
         (presentNow && active != nullptr && active->inProgress < 0.999f) ||
         (std::abs(dualSplitWeight_ - targetWeight) > 0.002f) ||
