@@ -655,7 +655,7 @@ void SettingsWindow::BuildRowDescriptors() {
     // 5. 关于
     addAction(NavTab::About, L"项目与更新", SettingId::OpenProjectUrl, L"项目地址", L"https://github.com/Ainscel/Tintide", L"打开 GitHub", false, L"", true);
     addAction(NavTab::About, L"", SettingId::CheckUpdate, L"检查更新", L"", L"检查更新");
-    addToggle(NavTab::About, L"", SettingId::AutoCheckUpdate, L"自动检查更新", L"后台静默检查新版本，不打扰日常使用");
+    addToggle(NavTab::About, L"", SettingId::AutoCheckUpdate, L"自动检查更新", L"后台静默检查新版本，仅检测是否有更新，不会自动执行更新");
 }
 
 void SettingsWindow::RecomputeLayout() {
