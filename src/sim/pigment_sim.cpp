@@ -421,7 +421,7 @@ void PigmentSim::AdvanceWindowChannel(float safeDt, float flowSpeed, float lazin
 }
 
 void PigmentSim::Step(float dt, const AppConfig& config, RenderFrame& outFrame) noexcept {
-    const float safeDt = std::isfinite(dt) ? std::clamp(dt, 0.0f, 0.05f) : 0.0f;
+    const float safeDt = std::isfinite(dt) ? std::clamp(dt, 0.0f, 0.10f) : 0.0f;
     const float flowSpeed = std::isfinite(config.flowSpeed)
         ? std::clamp(config.flowSpeed, 0.1f, 1.0f)
         : 0.28f;
@@ -504,7 +504,7 @@ void PigmentSim::StepSecondary(
     float targetSplitX,
     RenderFrame& outFrame
 ) noexcept {
-    const float safeDt = std::isfinite(dt) ? std::clamp(dt, 0.0f, 0.05f) : 0.0f;
+    const float safeDt = std::isfinite(dt) ? std::clamp(dt, 0.0f, 0.10f) : 0.0f;
     const float flowSpeed = std::isfinite(config.flowSpeed)
         ? std::clamp(config.flowSpeed, 0.1f, 1.0f)
         : 0.28f;

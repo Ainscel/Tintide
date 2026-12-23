@@ -40,7 +40,8 @@ public:
         FrameRateTier tier,
         std::chrono::steady_clock::time_point frameStart,
         const std::atomic<bool>& stopRequested,
-        std::string_view sleepReason = {}
+        std::string_view sleepReason = {},
+        std::string_view performanceMode = "smooth"
     );
 
     [[nodiscard]] bool IsInitialized() const noexcept { return static_cast<bool>(wakeEvent_); }

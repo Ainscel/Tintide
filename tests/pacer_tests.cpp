@@ -233,6 +233,40 @@ void TestSuppressionFlagsAggregation() {
     EXPECT_TRUE(flags.DescribeFrozenReasons() == "systemSuspended");
 }
 
+void TestPerformanceModesMultiVBlankPacing() {
+    auto countFlushesAt60Hz = [](tintide::FrameRateTier tier, std::string_view perfMode) {
+        int flushes = 0;
+        tintide::render::FramePacer pacer([&]() -> HRESULT {
+            ++flushes;
+            PreciseMockVBlank(std::chrono::microseconds(16670));
+            return S_OK;
+        });
+        EXPECT_TRUE(pacer.Initialize());
+        std::atomic<bool> stop{false};
+        const auto res = pacer.WaitForNextFrame(
+            tier,
+            std::chrono::steady_clock::now(),
+            stop,
+            {},
+            perfMode
+        );
+        EXPECT_TRUE(res == tintide::render::PaceResult::NextFrame);
+        return flushes;
+    };
+
+    // smooth: Active=60fps (1 VBlank), Calm=30fps (2 VBlanks)
+    EXPECT_TRUE(countFlushesAt60Hz(tintide::FrameRateTier::Active60Fps, "smooth") == 1);
+    EXPECT_TRUE(countFlushesAt60Hz(tintide::FrameRateTier::Calm30Fps, "smooth") == 2);
+
+    // eco: Active=30fps (2 VBlanks), Calm=20fps (3 VBlanks)
+    EXPECT_TRUE(countFlushesAt60Hz(tintide::FrameRateTier::Active60Fps, "eco") == 2);
+    EXPECT_TRUE(countFlushesAt60Hz(tintide::FrameRateTier::Calm30Fps, "eco") == 3);
+
+    // ultra_eco: Active=15fps (4 VBlanks), Calm=15fps (4 VBlanks)
+    EXPECT_TRUE(countFlushesAt60Hz(tintide::FrameRateTier::Active60Fps, "ultra_eco") == 4);
+    EXPECT_TRUE(countFlushesAt60Hz(tintide::FrameRateTier::Calm30Fps, "ultra_eco") == 4);
+}
+
 } // namespace
 
 int main() {
@@ -241,9 +275,10 @@ int main() {
     TestCalm30FpsPacesAcrossRefreshRatesAndInterrupts();
     TestDwmFailureAndSpinGuard();
     TestSuppressionFlagsAggregation();
+    TestPerformanceModesMultiVBlankPacing();
 
     if (gFailures == 0) {
-        std::cout << "[PASS] pacer_tests (5/5 groups passed)\n";
+        std::cout << "[PASS] pacer_tests (6/6 groups passed)\n";
         return 0;
     }
     std::cerr << "[FAIL] pacer_tests had " << gFailures << " failure(s)\n";

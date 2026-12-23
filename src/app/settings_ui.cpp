@@ -647,6 +647,7 @@ void SettingsWindow::BuildRowDescriptors() {
 
     // 4. 系统设置
     addToggle(NavTab::System, L"常规", SettingId::AutoStart, L"开机自动启动", L"登录 Windows 时自动在后台启动");
+    addSeg(NavTab::System, L"", SettingId::PerformanceMode, L"性能与帧率模式", L"流畅：交互 60 / 静息 30 fps；节能：交互 30 / 静息 20 fps；超级节能：15 fps", {L"流畅", L"节能", L"超级节能"});
     addAction(NavTab::System, L"配置与日志", SettingId::OpenConfig, L"配置文件", L"直接编辑 config.json，保存后立即生效", L"打开文件");
     addAction(NavTab::System, L"", SettingId::OpenLogs, L"运行日志", L"查看程序运行与排错日志所在文件夹", L"打开目录");
     addToggle(NavTab::System, L"", SettingId::EnableVerboseLogs, L"详细诊断日志", L"记录更详细的取色与窗口状态日志，仅排查问题时开启");
@@ -941,6 +942,7 @@ bool SettingsWindow::IsRowModified(SettingId id) const noexcept {
         case SettingId::EnableBowWave: return config_.enableBowWave != def.enableBowWave;
         case SettingId::TrayReadabilityMode: return config_.trayReadabilityMode != def.trayReadabilityMode;
         case SettingId::AutoStart: return autoStartEnabled_ != false;
+        case SettingId::PerformanceMode: return config_.performanceMode != def.performanceMode;
         case SettingId::EnableVerboseLogs: return config_.enableVerboseLogs != def.enableVerboseLogs;
         case SettingId::WallpaperSampleAboveTaskbar: return config_.wallpaperSampleAboveTaskbar != def.wallpaperSampleAboveTaskbar;
         case SettingId::WindowSampleMode: return config_.windowSampleMode != def.windowSampleMode;
@@ -1033,6 +1035,10 @@ int SettingsWindow::GetRowSegmentIndex(SettingId id) const noexcept {
             return 0;
         case SettingId::WindowDipTriggerMode:
             return (config_.windowDipTriggerMode == "bottom") ? 1 : 0;
+        case SettingId::PerformanceMode:
+            if (config_.performanceMode == "eco") return 1;
+            if (config_.performanceMode == "ultra_eco") return 2;
+            return 0;
         default:
             return 0;
     }
@@ -1229,6 +1235,13 @@ void SettingsWindow::ApplySegmentClick(int rowIndex, int segmentIndex) {
             config_.windowDipTriggerMode = target;
             break;
         }
+        case SettingId::PerformanceMode: {
+            static constexpr const char* kPerfModes[3] = {"smooth", "eco", "ultra_eco"};
+            const std::string target = kPerfModes[std::clamp(segmentIndex, 0, 2)];
+            changed = (config_.performanceMode != target);
+            config_.performanceMode = target;
+            break;
+        }
         default:
             return;
     }
@@ -1373,6 +1386,7 @@ void SettingsWindow::ResetSingleSetting(SettingId id) {
         case SettingId::SubmergedFullDepth: config_.submergedFullDepth = def.submergedFullDepth; break;
         case SettingId::WindowPigmentStartTide: config_.windowPigmentStartTide = def.windowPigmentStartTide; break;
         case SettingId::SlopeFlowFollow: config_.slopeFlowFollow = def.slopeFlowFollow; break;
+        case SettingId::PerformanceMode: config_.performanceMode = def.performanceMode; break;
         case SettingId::EnableVerboseLogs: config_.enableVerboseLogs = def.enableVerboseLogs; break;
         case SettingId::AutoCheckUpdate: config_.autoCheckUpdate = def.autoCheckUpdate; break;
         default: break;

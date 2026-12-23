@@ -1857,7 +1857,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
                 }
             }
 
-            ctx.framePacer.WaitForNextFrame(frame.targetFpsTier, frameStart, stopFlag);
+            ctx.framePacer.WaitForNextFrame(
+                frame.targetFpsTier,
+                frameStart,
+                stopFlag,
+                {},
+                activeConfig.performanceMode
+            );
         }
     });
 

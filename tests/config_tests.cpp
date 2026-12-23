@@ -201,6 +201,20 @@ void TestMalformedAndTypeErrorsRejected() {
         const auto res = tintide::ParseConfigJson("");
         Check(!res.ok && !res.error.empty(), "Malformed: empty text must fail.");
     }
+    // PerformanceMode round-trip & unknown value fallback
+    {
+        for (const char* mode : {"smooth", "eco", "ultra_eco"}) {
+            tintide::AppConfig cfg{};
+            cfg.performanceMode = mode;
+            const std::string json = tintide::SerializeConfigJson(cfg);
+            const auto parsed = tintide::ParseConfigJson(json);
+            Check(parsed.ok && parsed.config.performanceMode == mode && !parsed.hasMissingCanonicalFields,
+                  "PerformanceMode round-trip failed.");
+        }
+        const auto unknownRes = tintide::ParseConfigJson(R"JSON({"performanceMode": "turbo"})JSON");
+        Check(unknownRes.ok && unknownRes.config.performanceMode == "smooth" && !unknownRes.warnings.empty(),
+              "Unknown performanceMode must fall back to smooth with warning.");
+    }
 }
 
 } // namespace

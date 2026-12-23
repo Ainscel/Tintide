@@ -11,7 +11,7 @@ namespace tintide::sim {
 namespace {
 
 constexpr float kTwoPi = 6.28318530718f;
-constexpr float kMaxDt = 0.05f;
+constexpr float kMaxDt = 0.10f;
 constexpr float kMaxSubstep = 1.0f / 60.0f;
 constexpr float kDiffStrength = 12.0f; // Smooth ~2-cell meniscus without flattening localized dipped windows
 constexpr std::size_t kMaxPreparedDips = 16;

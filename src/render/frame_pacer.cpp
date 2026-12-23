@@ -11,11 +11,18 @@ namespace tintide::render {
 
 namespace {
 
-// 30.0 ms threshold locks to 2 VBlanks (~33.3 ms) at 60 Hz and 4 VBlanks (~33.3 ms) at 120 Hz.
-constexpr auto kCalmMinFrameInterval = std::chrono::microseconds(30000);
-constexpr auto kCalmFallbackTargetMs = std::chrono::milliseconds(33);
+// Multi-VBlank pacing thresholds (lock cleanly to integer VBlanks at 60/120/144/240 Hz):
+// - 30 fps: 30.0 ms -> 2 VBlanks @ 60 Hz (~33.3 ms), 4 VBlanks @ 120 Hz (~33.3 ms)
+// - 20 fps: 46.0 ms -> 3 VBlanks @ 60 Hz (~50.0 ms), 6 VBlanks @ 120 Hz (~50.0 ms)
+// - 15 fps: 62.0 ms -> 4 VBlanks @ 60 Hz (~66.7 ms), 8 VBlanks @ 120 Hz (~66.7 ms)
+constexpr auto kFps30MinInterval = std::chrono::microseconds(30000);
+constexpr auto kFps30FallbackMs = std::chrono::milliseconds(33);
+constexpr auto kFps20MinInterval = std::chrono::microseconds(46000);
+constexpr auto kFps20FallbackMs = std::chrono::milliseconds(50);
+constexpr auto kFps15MinInterval = std::chrono::microseconds(62000);
+constexpr auto kFps15FallbackMs = std::chrono::milliseconds(67);
 constexpr auto kSpinGuardMinFlush = std::chrono::microseconds(500);
-constexpr int kMaxCalmFlushIterations = 12;
+constexpr int kMaxMultiVBlankFlushIterations = 32;
 
 } // namespace
 
@@ -86,7 +93,8 @@ PaceResult FramePacer::WaitForNextFrame(
     FrameRateTier tier,
     std::chrono::steady_clock::time_point frameStart,
     const std::atomic<bool>& stopRequested,
-    std::string_view sleepReason
+    std::string_view sleepReason,
+    std::string_view performanceMode
 ) {
     LogTierTransitionIfNeeded(tier, sleepReason);
 
@@ -118,7 +126,13 @@ PaceResult FramePacer::WaitForNextFrame(
             : PaceResult::WokenFromSleep;
     }
 
-    if (tier == FrameRateTier::Active60Fps) {
+    // Resolve target multi-VBlank pacing interval according to performanceMode:
+    // - "smooth"    : Active=60fps (1 VBlank), Calm=30fps
+    // - "eco"       : Active=30fps,            Calm=20fps
+    // - "ultra_eco" : Active=15fps,            Calm=15fps
+    const bool useSingleVBlank = (tier == FrameRateTier::Active60Fps) &&
+                                 (performanceMode != "eco" && performanceMode != "ultra_eco");
+    if (useSingleVBlank) {
         const auto flushStart = std::chrono::steady_clock::now();
         const HRESULT hr = InvokeFlush();
         const auto flushElapsed = std::chrono::steady_clock::now() - flushStart;
@@ -135,12 +149,22 @@ PaceResult FramePacer::WaitForNextFrame(
             : PaceResult::NextFrame;
     }
 
-    // FrameRateTier::Calm30Fps
+    auto minInterval = kFps30MinInterval;
+    auto fallbackTargetMs = kFps30FallbackMs;
+    if (performanceMode == "ultra_eco") {
+        minInterval = kFps15MinInterval;
+        fallbackTargetMs = kFps15FallbackMs;
+    } else if (performanceMode == "eco" && tier == FrameRateTier::Calm30Fps) {
+        minInterval = kFps20MinInterval;
+        fallbackTargetMs = kFps20FallbackMs;
+    }
+
+    // Multi-VBlank pacing (30 / 20 / 15 fps), immediately interruptible via Wake()
     if (::WaitForSingleObject(wakeEvent_.Get(), 0u) == WAIT_OBJECT_0) {
         return PaceResult::Interrupted;
     }
 
-    for (int iter = 0; iter < kMaxCalmFlushIterations; ++iter) {
+    for (int iter = 0; iter < kMaxMultiVBlankFlushIterations; ++iter) {
         const auto flushStart = std::chrono::steady_clock::now();
         const HRESULT hr = InvokeFlush();
         const auto now = std::chrono::steady_clock::now();
@@ -152,9 +176,13 @@ PaceResult FramePacer::WaitForNextFrame(
 
         if (FAILED(hr) || flushElapsed < kSpinGuardMinFlush) {
             const auto totalElapsed = now - frameStart;
-            const auto remaining = kCalmFallbackTargetMs -
+            const auto remaining = fallbackTargetMs -
                 std::chrono::duration_cast<std::chrono::milliseconds>(totalElapsed);
-            const DWORD waitMs = static_cast<DWORD>(std::clamp<std::int64_t>(remaining.count(), 1, 33));
+            const DWORD waitMs = static_cast<DWORD>(std::clamp<std::int64_t>(
+                remaining.count(),
+                1,
+                fallbackTargetMs.count()
+            ));
             const DWORD w = ::WaitForSingleObject(wakeEvent_.Get(), waitMs);
             if (stopRequested.load(std::memory_order_acquire) || w == WAIT_OBJECT_0) {
                 return PaceResult::Interrupted;
@@ -166,7 +194,7 @@ PaceResult FramePacer::WaitForNextFrame(
             return PaceResult::Interrupted;
         }
 
-        if ((now - frameStart) >= kCalmMinFrameInterval) {
+        if ((now - frameStart) >= minInterval) {
             return PaceResult::NextFrame;
         }
     }
