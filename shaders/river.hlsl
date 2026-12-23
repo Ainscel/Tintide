@@ -3,18 +3,36 @@
 // Coordinate contract: uv.x in [0, 1] left->right, uv.y = 0 at screen bottom edge, uv.y = 1 at taskbar top edge.
 // Output contract: strict premultiplied alpha float4(col * alpha, alpha).
 
-static const int kMaxPigmentLayers = 8;
+static const uint kMaxPigmentLayers = 8;
 
-struct PigmentLayerCB {
+struct PreparedPigmentLayerCB {
     float3 winRgb;
-    float  inProgress;
+    float  scaleLow;
 
     float3 midRgb;
-    float  outProgress;
+    float  scaleMid;
 
+    float3 midUpperRgb;
+    float  scaleMain;
+
+    float  scaleSeam;
+    float  driftX;
     float  seed;
-    float  mode;           // 0=Inactive, 1=ActiveRise, 2=ActiveSwap, 3=OutSwap, 4=OutExit
-    float  enteredViaSwap; // 0.0 or 1.0
+    float  follow;
+
+    float  endLowX;
+    float  endMidX;
+    float  endMainX;
+    float  inProgressCap;
+
+    float  seamInEdge0;
+    float  seamInEdge1;
+    float  seamOutEdge0;
+    float  seamOutEdge1;
+
+    float  maskMode;             // 0 = localWinIn, 1 = max(localWinIn, tideOutMask), 2 = tideOutMask
+    float  trayConflictWin;      // Precomputed tray readability conflict for winRgb
+    float  trayConflictMidUpper; // Precomputed tray readability conflict for midUpperRgb
     float  pad;
 };
 
@@ -34,28 +52,38 @@ cbuffer RiverConstants : register(b0) {
     float u_dualSplitWeight;
     float u_splitBoundaryX;
 
-    float u_dualSplitDive;
-    float u_padSplit1;
-    float u_padSplit2;
-    float u_padSplit3;
+    float u_diveEase;
+    float u_diveEaseSq;
+    float u_diveX;
+    float u_diveSpanLeft;
+
+    float u_diveSpanRight;
+    float u_winWidthScale;
+    float u_winAlphaScale;
+    float u_winSeamScale;
+
+    float u_streamFeatherMul;
+    float u_streamHaloMix;
+    float u_trayFullSpan;
+    float u_trayFadeSpan;
 
     float3 u_wpDeep;
-    float  u_windowColorScale;
-
-    float3 u_wpBlue;
-    float  u_streamSharpness;
-
-    float3 u_wpSkyMist;
     float  u_slopeFlowFollow;
 
-    float3 u_wpLavender;
+    float3 u_wpBlue;
     float  u_shorelineMinPx;
 
-    float3 u_wpPeach;
+    float3 u_wpSkyMist;
     float  u_shorelineMaxPx;
 
-    PigmentLayerCB u_primaryLayers[kMaxPigmentLayers];
-    PigmentLayerCB u_secondaryLayers[kMaxPigmentLayers];
+    float3 u_wpLavender;
+    uint   u_primaryLayerCount;
+
+    float3 u_wpPeach;
+    uint   u_secondaryLayerCount;
+
+    PreparedPigmentLayerCB u_primaryLayers[kMaxPigmentLayers];
+    PreparedPigmentLayerCB u_secondaryLayers[kMaxPigmentLayers];
 };
 
 // 64 x 1 RGBA8 height & pigment field:
@@ -69,28 +97,10 @@ struct VSOut {
     float2 uv  : TEXCOORD0;
 };
 
-struct EvaluatedLayer {
-    float  wLow;
-    float  wMid;
-    float  wMain;
-    float  wSeam;
-    float  driftX;
-    float  endLowX;
-    float  endMidX;
-    float  endMainX;
-    float  follow;
-    float3 winRgb;
-    float3 midRgb;
-    float3 midUpperRgb;
-    float  seed;
-};
-
-// Tunable tray readability constants (logical pixels & Rec.709 relative luminance)
-static const float kTrayFullWidthLogical  = 145.0f; // Core tray + clock coverage from right edge
-static const float kTrayFadeEndLogical    = 245.0f; // Soft borderless fade-out end from right edge
-static const float kTrayWhiteTextMaxLuma  = 0.68f;  // Center-band ceiling for white taskbar text (dark system theme)
-static const float kTrayBlackTextMinLuma  = 0.52f;  // Center-band floor for dark taskbar text (light system theme)
-static const float kTraySoftKnee          = 0.07f;  // Tight C1-continuous soft-knee so normal tones stay untouched
+// Tunable tray readability constants (Rec.709 relative luminance)
+static const float kTrayWhiteTextMaxLuma  = 0.68f; // Center-band ceiling for white taskbar text (dark system theme)
+static const float kTrayBlackTextMinLuma  = 0.52f; // Center-band floor for dark taskbar text (light system theme)
+static const float kTraySoftKnee          = 0.07f; // Tight C1-continuous soft-knee so normal tones stay untouched
 
 VSOut VSMain(uint vid : SV_VertexID) {
     VSOut o;
@@ -136,146 +146,17 @@ float StreamInWeight(float progress, float startT, float endT) {
     return SafeSmoothstep(startT, endT, progress);
 }
 
-// Evaluates a single concurrent pigment stream layer with strict C0 continuity across
-// ActiveRise -> OutSwap/OutExit and ActiveSwap -> OutSwap/OutExit handoffs at outProgress == 0.
-EvaluatedLayer EvalPigmentLayer(
-    PigmentLayerCB L,
-    float x,
-    float localWinIn,
-    float tideOutMask,
-    float activeFollow,
-    float riseStartX,
-    float swapStartX,
-    float seamStartX,
-    float seamFeather,
-    float weightMul,
-    bool alwaysIncludeLiveMaskInOut
-) {
-    EvaluatedLayer ev;
-    ev.wLow = 0.0f;
-    ev.wMid = 0.0f;
-    ev.wMain = 0.0f;
-    ev.wSeam = 0.0f;
-    ev.driftX = 0.0f;
-    ev.endLowX = 1.38f;
-    ev.endMidX = 1.38f;
-    ev.endMainX = 1.38f;
-    ev.follow = activeFollow;
-    ev.winRgb = L.winRgb;
-    ev.midRgb = L.midRgb;
-    ev.midUpperRgb = lerp(L.midRgb, L.winRgb, 0.52f);
-    ev.seed = L.seed;
+float SampleLayerMask(float maskMode, float inProgressCap, float localWinIn, float tideOutMask) {
+    float rawMask = (maskMode < 0.5f)
+        ? localWinIn
+        : ((maskMode < 1.5f) ? max(localWinIn, tideOutMask) : tideOutMask);
+    return min(rawMask, inProgressCap);
+}
 
-    if (L.mode >= 0.5f && weightMul > 0.002f) {
-        if (L.mode < 1.5f) {
-            // Mode 1: ActiveRise (from pure desktop or dipped small window)
-            float localIn = min(L.inProgress, localWinIn);
-            ev.wLow  = StreamInWeight(localIn, 0.00f, 0.50f) * weightMul;
-            ev.wMid  = StreamInWeight(localIn, 0.22f, 0.76f) * weightMul;
-            ev.wMain = StreamInWeight(localIn, 0.44f, 0.94f) * weightMul;
-            ev.wSeam = StreamInWeight(localIn, 0.68f, 1.00f) * weightMul;
-
-            ev.endLowX  = lerp(riseStartX, 1.38f, StreamInWeight(L.inProgress, 0.00f, 0.50f));
-            ev.endMidX  = lerp(riseStartX, 1.38f, StreamInWeight(L.inProgress, 0.22f, 0.76f));
-            ev.endMainX = lerp(riseStartX, 1.38f, StreamInWeight(L.inProgress, 0.44f, 0.94f));
-        } else if (L.mode < 2.5f) {
-            // Mode 2: ActiveSwap (live A->B window color switch arriving from the left)
-            float inLowF  = SafeSmoothstep(0.00f, 0.56f, L.inProgress);
-            float inMidF  = SafeSmoothstep(0.06f, 0.64f, L.inProgress);
-            float inMainF = SafeSmoothstep(0.10f, 0.70f, L.inProgress);
-
-            ev.wLow  = StreamInWeight(localWinIn, 0.00f, 0.50f) * inLowF  * weightMul;
-            ev.wMid  = StreamInWeight(localWinIn, 0.22f, 0.76f) * inMidF  * weightMul;
-            ev.wMain = StreamInWeight(localWinIn, 0.44f, 0.94f) * inMainF * weightMul;
-
-            float seamFront = lerp(seamStartX, 1.22f, SafeSmoothstep(0.08f, 0.92f, L.inProgress));
-            float seamInCov = 1.0f - SafeSmoothstep(seamFront - seamFeather, seamFront + seamFeather, x);
-            ev.wSeam = StreamInWeight(localWinIn, 0.68f, 1.00f) * seamInCov * weightMul;
-
-            ev.endLowX  = lerp(swapStartX, 1.38f, inLowF);
-            ev.endMidX  = lerp(swapStartX, 1.38f, inMidF);
-            ev.endMainX = lerp(swapStartX, 1.38f, inMainF);
-        } else if (L.mode < 3.5f) {
-            // Mode 3: OutSwap (outgoing window color gliding smoothly right during live swap)
-            float outMask = max(localWinIn, tideOutMask);
-            float outDrift = SafeSmoothstep(0.18f, 1.00f, L.outProgress) * 0.52f;
-            float outLowF  = 1.0f - SafeSmoothstep(0.28f, 0.90f, L.outProgress);
-            float outMidF  = 1.0f - SafeSmoothstep(0.34f, 0.95f, L.outProgress);
-            float outMainF = 1.0f - SafeSmoothstep(0.38f, 1.00f, L.outProgress);
-
-            float outBack = lerp(seamStartX, 1.22f, SafeSmoothstep(0.08f, 0.92f, L.outProgress));
-            float seamOutRem = SafeSmoothstep(outBack - seamFeather, outBack + seamFeather, x);
-
-            if (L.enteredViaSwap > 0.5f) {
-                float peakLowF  = SafeSmoothstep(0.00f, 0.56f, L.inProgress);
-                float peakMidF  = SafeSmoothstep(0.06f, 0.64f, L.inProgress);
-                float peakMainF = SafeSmoothstep(0.10f, 0.70f, L.inProgress);
-
-                ev.wLow  = StreamInWeight(outMask, 0.00f, 0.50f) * peakLowF  * outLowF  * weightMul;
-                ev.wMid  = StreamInWeight(outMask, 0.22f, 0.76f) * peakMidF  * outMidF  * weightMul;
-                ev.wMain = StreamInWeight(outMask, 0.44f, 0.94f) * peakMainF * outMainF * weightMul;
-
-                float reachedFront = lerp(seamStartX, 1.22f, SafeSmoothstep(0.08f, 0.92f, L.inProgress)) + outDrift * 1.15f;
-                float seamInCov = 1.0f - SafeSmoothstep(reachedFront - seamFeather, reachedFront + seamFeather, x);
-                ev.wSeam = StreamInWeight(outMask, 0.68f, 1.00f) * seamInCov * seamOutRem * weightMul;
-
-                ev.endLowX  = lerp(swapStartX, 1.38f, peakLowF)  + outDrift * 0.18f;
-                ev.endMidX  = lerp(swapStartX, 1.38f, peakMidF)  + outDrift * 0.18f;
-                ev.endMainX = lerp(swapStartX, 1.38f, peakMainF) + outDrift * 0.18f;
-            } else {
-                float outBaseIn = min(L.inProgress, outMask);
-                ev.wLow  = StreamInWeight(outBaseIn, 0.00f, 0.50f) * outLowF  * weightMul;
-                ev.wMid  = StreamInWeight(outBaseIn, 0.22f, 0.76f) * outMidF  * weightMul;
-                ev.wMain = StreamInWeight(outBaseIn, 0.44f, 0.94f) * outMainF * weightMul;
-                ev.wSeam = StreamInWeight(outBaseIn, 0.68f, 1.00f) * seamOutRem * weightMul;
-
-                ev.endLowX  = lerp(riseStartX, 1.38f, StreamInWeight(L.inProgress, 0.00f, 0.50f)) + outDrift * 0.18f;
-                ev.endMidX  = lerp(riseStartX, 1.38f, StreamInWeight(L.inProgress, 0.22f, 0.76f)) + outDrift * 0.18f;
-                ev.endMainX = lerp(riseStartX, 1.38f, StreamInWeight(L.inProgress, 0.44f, 0.94f)) + outDrift * 0.18f;
-            }
-            ev.driftX = outDrift;
-        } else {
-            // Mode 4: OutExit (rapid top-down rightward wash-out decoupled from falling tide)
-            float outMask = alwaysIncludeLiveMaskInOut ? max(localWinIn, tideOutMask) : tideOutMask;
-            float outDrift = L.outProgress * 0.54f;
-            float fadeLow  = 1.0f - SafeSmoothstep(0.24f, 0.96f, L.outProgress);
-            float fadeMid  = 1.0f - SafeSmoothstep(0.12f, 0.78f, L.outProgress);
-            float fadeMain = 1.0f - SafeSmoothstep(0.00f, 0.58f, L.outProgress);
-            float fadeSeam = 1.0f - SafeSmoothstep(0.00f, 0.22f, L.outProgress);
-
-            if (L.enteredViaSwap > 0.5f) {
-                float peakLowF  = SafeSmoothstep(0.00f, 0.56f, L.inProgress);
-                float peakMidF  = SafeSmoothstep(0.06f, 0.64f, L.inProgress);
-                float peakMainF = SafeSmoothstep(0.10f, 0.70f, L.inProgress);
-
-                ev.wLow  = StreamInWeight(outMask, 0.00f, 0.50f) * peakLowF  * fadeLow  * weightMul;
-                ev.wMid  = StreamInWeight(outMask, 0.22f, 0.76f) * peakMidF  * fadeMid  * weightMul;
-                ev.wMain = StreamInWeight(outMask, 0.44f, 0.94f) * peakMainF * fadeMain * weightMul;
-
-                float reachedFront = lerp(seamStartX, 1.22f, SafeSmoothstep(0.08f, 0.92f, L.inProgress)) + outDrift * 0.50f;
-                float seamInCov = 1.0f - SafeSmoothstep(reachedFront - seamFeather, reachedFront + seamFeather, x);
-                ev.wSeam = StreamInWeight(outMask, 0.68f, 1.00f) * seamInCov * fadeSeam * weightMul;
-
-                ev.endLowX  = lerp(swapStartX, 1.38f, peakLowF)  + outDrift * 0.18f;
-                ev.endMidX  = lerp(swapStartX, 1.38f, peakMidF)  + outDrift * 0.18f;
-                ev.endMainX = lerp(swapStartX, 1.38f, peakMainF) + outDrift * 0.18f;
-            } else {
-                float outBaseIn = min(L.inProgress, outMask);
-                ev.wLow  = StreamInWeight(outBaseIn, 0.00f, 0.50f) * fadeLow  * weightMul;
-                ev.wMid  = StreamInWeight(outBaseIn, 0.22f, 0.76f) * fadeMid  * weightMul;
-                ev.wMain = StreamInWeight(outBaseIn, 0.44f, 0.94f) * fadeMain * weightMul;
-                ev.wSeam = StreamInWeight(outBaseIn, 0.68f, 1.00f) * fadeSeam * weightMul;
-
-                ev.endLowX  = lerp(riseStartX, 1.38f, StreamInWeight(L.inProgress, 0.00f, 0.50f)) + outDrift * 0.18f;
-                ev.endMidX  = lerp(riseStartX, 1.38f, StreamInWeight(L.inProgress, 0.22f, 0.76f)) + outDrift * 0.18f;
-                ev.endMainX = lerp(riseStartX, 1.38f, StreamInWeight(L.inProgress, 0.44f, 0.94f)) + outDrift * 0.18f;
-            }
-            ev.driftX = outDrift;
-            ev.follow = lerp(activeFollow, 0.14f, SafeSmoothstep(0.0f, 0.25f, L.outProgress));
-        }
-    }
-
-    return ev;
+float EvalSeamSpatialMask(PreparedPigmentLayerCB L, float x) {
+    float seamInCov  = 1.0f - SafeSmoothstep(L.seamInEdge0, L.seamInEdge1, x);
+    float seamOutRem = SafeSmoothstep(L.seamOutEdge0, L.seamOutEdge1, x);
+    return seamInCov * seamOutRem;
 }
 
 // Water-column compressed braided pigment filament with dispersed thin-out behavior:
@@ -332,15 +213,7 @@ float LongStream(
             float halfW = maxHalfW * taper * widthMod * widthSurfScale * (0.08f + 0.92f * thinFactor) * widthScale;
             if (halfW > 0.0015f) {
                 float dist = abs(uv.y - cy);
-                float sharp = saturate(u_streamSharpness);
-                float featherMul = (sharp < 0.5f)
-                    ? lerp(1.70f, 1.00f, sharp * 2.0f)
-                    : lerp(1.00f, 0.38f, (sharp - 0.5f) * 2.0f);
-                float haloMix = (sharp < 0.5f)
-                    ? lerp(0.84f, 0.56f, sharp * 2.0f)
-                    : lerp(0.56f, 0.22f, (sharp - 0.5f) * 2.0f);
-
-                float feather = (halfW * 0.90f + 0.018f * surfScale * (0.35f + 0.65f * thinFactor)) * featherMul;
+                float feather = (halfW * 0.90f + 0.018f * surfScale * (0.35f + 0.65f * thinFactor)) * u_streamFeatherMul;
                 float bodyEdge0 = max(0.0f, halfW - feather * 0.52f);
                 float bodyEdge1 = max(bodyEdge0 + 0.001f, halfW + feather);
                 float body = 1.0f - SafeSmoothstep(bodyEdge0, bodyEdge1, dist);
@@ -349,7 +222,7 @@ float LongStream(
                 float halo = exp(-(dist * dist) / max(0.0004f, haloRadius * haloRadius * 1.25f));
 
                 result = saturate(
-                    lerp(body, halo, haloMix) *
+                    lerp(body, halo, u_streamHaloMix) *
                     innerFlow *
                     taper *
                     SafeSmoothstep(0.0f, 0.30f, layerLift) *
@@ -365,27 +238,13 @@ float EvalTrayReadabilityMask(float x, float y) {
     if (u_enableTrayClamp < 0.5f) {
         return 0.0f;
     }
-    float tbWidth = max(320.0f, u_taskbarWidthLogical);
-    float distFromRight = (1.0f - x) * tbWidth;
-
-    float fullSpan = min(kTrayFullWidthLogical, tbWidth * 0.15f);
-    float fadeSpan = max(fullSpan + 48.0f, min(kTrayFadeEndLogical, tbWidth * 0.25f));
-    float hMask = 1.0f - SafeSmoothstep(fullSpan, fadeSpan, distFromRight);
+    float distFromRight = (1.0f - x) * u_taskbarWidthLogical;
+    float hMask = 1.0f - SafeSmoothstep(u_trayFullSpan, u_trayFadeSpan, distFromRight);
     // Vertical center-weighted bell curve: full protection along the middle icon/clock band (y in [0.40, 0.62]),
     // tapering smoothly to 0 toward both the bottom shoreline (y <= 0.10) and top window seam (y >= 0.92).
     float bottomRise = SafeSmoothstep(0.10f, 0.40f, y);
     float topFall    = 1.0f - SafeSmoothstep(0.62f, 0.92f, y);
     return hMask * bottomRise * topFall;
-}
-
-// Returns how strongly a pigment color conflicts with the taskbar tray text polarity (0 = harmonious, 1 = high conflict).
-float EvalTrayPigmentConflict(float3 rgb) {
-    const float3 kLumaWeights = float3(0.2126f, 0.7152f, 0.0722f);
-    float luma = dot(rgb, kLumaWeights);
-    if (u_lightTheme < 0.5f) {
-        return SafeSmoothstep(0.66f, 0.94f, luma);
-    }
-    return SafeSmoothstep(0.36f, 0.08f, luma);
 }
 
 float3 ApplyTrayLuminanceProtection(float3 col, float trayMask) {
@@ -449,11 +308,8 @@ float4 PSMain(VSOut i) : SV_Target {
     float w3 = 0.5f + 0.5f * sin(x * 2.6f - tFlow * 0.28f + 3.4f);
     float shoreRaw = saturate(0.54f * w1 + 0.28f * w2 + 0.18f * w3);
     float shoreShape = (shoreRaw > 1e-5f) ? pow(shoreRaw, 1.35f) : 0.0f;
-    float tbH = max(24.0f, u_taskbarHeightLogical);
-    float shoreMinPx = clamp(u_shorelineMinPx, 0.0f, tbH * 0.5f);
-    float shoreMaxPx = clamp(max(shoreMinPx, u_shorelineMaxPx), shoreMinPx, tbH * 0.5f);
-    float shorePx = lerp(shoreMinPx, shoreMaxPx, shoreShape);
-    float shoreH = clamp(shorePx / tbH, 0.0f, 0.50f) * u_shoreline;
+    float shorePx = lerp(u_shorelineMinPx, u_shorelineMaxPx, shoreShape);
+    float shoreH = clamp(shorePx / u_taskbarHeightLogical, 0.0f, 0.50f) * u_shoreline;
 
     float freeWave = 0.068f * sin(x * 5.2f - tFlow * 0.85f) + 0.038f * sin(x * 8.4f - tFlow * 0.55f + 1.1f);
     float attachHere = max(u_attached, localAttach * 0.92f);
@@ -461,13 +317,6 @@ float4 PSMain(VSOut i) : SV_Target {
     float tideSurfDetached = shoreH + localTide * (1.06f - shoreH) + freeWave * SafeSmoothstep(0.02f, 0.22f, localTide);
     float tideSurfAttached = shoreH + localTide * (1.20f - shoreH);
     float surfaceY = lerp(tideSurfDetached, tideSurfAttached, attachHere);
-
-    // Effective visible water column top for stream compression
-    float waterTop = clamp(
-        surfaceY - 0.06f * (1.0f - attachHere) * SafeSmoothstep(0.08f, 0.35f, localTide),
-        0.08f,
-        1.0f
-    );
 
     float motionFeather = lerp(0.28f, 0.18f, attachHere);
     float featherSpan = lerp(0.038f, motionFeather, SafeSmoothstep(0.01f, 0.20f, localTide));
@@ -480,6 +329,22 @@ float4 PSMain(VSOut i) : SV_Target {
     float detachTopFade = 1.0f - SafeSmoothstep(topFadeStart, 0.99f, y);
     surfaceMask *= lerp(detachTopFade, 1.0f, attachHere);
 
+    // Presence: allow 0~5px micro-river to fade naturally to 0 in its deepest troughs.
+    // Early-out transparent pixels (< 0.5/255 in 8-bit UNORM) before evaluating any pigment streams.
+    float shorePresence = u_shoreline * SafeSmoothstep(0.008f, 0.045f, shoreH) * 0.94f;
+    float riverPresence = max(shorePresence, SafeSmoothstep(0.0f, 0.18f, localTide));
+    float alpha = saturate(surfaceMask * riverPresence);
+    if (alpha < 0.001f) {
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    // Effective visible water column top for stream compression
+    float waterTop = clamp(
+        surfaceY - 0.06f * (1.0f - attachHere) * SafeSmoothstep(0.08f, 0.35f, localTide),
+        0.08f,
+        1.0f
+    );
+
     // Dispersed vertical thinning thresholds
     float liftWinMain  = SafeSmoothstep(0.16f, 0.52f, localTide); // #1 (baseY=0.88) Tier 3: top window guard
     float liftWpSky    = SafeSmoothstep(0.04f, 0.34f, localTide); // #2 (baseY=0.78) Tier 4: top wallpaper guard
@@ -491,27 +356,15 @@ float4 PSMain(VSOut i) : SV_Target {
     float liftWpBase1  = max(u_shoreline * 0.48f * SafeSmoothstep(0.015f, 0.09f, shoreH), SafeSmoothstep(0.00f, 0.24f, localTide)); // #8 (baseY=0.22) Tier 4
     float liftWpBase2  = max(u_shoreline * 0.36f * SafeSmoothstep(0.020f, 0.10f, shoreH), SafeSmoothstep(0.12f, 0.44f, localTide)); // #9 (baseY=0.13) Tier 3
 
-    float activeFollow = clamp(u_slopeFlowFollow, 0.20f, 1.0f);
-    float winScale = clamp(u_windowColorScale, 0.25f, 1.875f);
-    float winWidthScale = pow(winScale, 0.45f);
-    float winAlphaScale = pow(winScale, 0.70f);
-    float winSeamScale = (winScale < 1.0f)
-        ? lerp(0.50f, 1.0f, saturate((winScale - 0.25f) / 0.75f))
-        : lerp(1.0f, 1.22f, saturate((winScale - 1.0f) / 0.875f));
+    float activeFollow  = u_slopeFlowFollow;
+    float winWidthScale = u_winWidthScale;
+    float winAlphaScale = u_winAlphaScale;
+    float winSeamScale  = u_winSeamScale;
 
     // Dual split-screen choreography (Scheme A: long downstream dive-carry across splitX)
-    // Time-reversal-symmetric spatial exponential curve:
-    // - Enter split (diveT: 0 -> 1): enters at normal flow speed from off-screen right and slows down as it nears splitX
-    // - Exit  split (diveT: 1 -> 0): starts slowest at splitX and smoothly accelerates back to normal flow speed toward the right edge
-    float dw = saturate(u_dualSplitWeight);
-    float splitX = clamp(u_splitBoundaryX, 0.15f, 0.85f);
-    float diveT = saturate(u_dualSplitDive);
-    float diveEase = (1.0f - exp(-3.0f * diveT)) / (1.0f - exp(-3.0f));
-    float diveEaseSq = diveEase * diveEase;
-    float diveX = lerp(1.30f, splitX, diveEase);
-    float diveSpanLeft  = lerp(0.28f, 0.09f, diveEaseSq);
-    float diveSpanRight = lerp(0.32f, 0.14f, diveEaseSq);
-    float crossDive = SafeSmoothstep(diveX - diveSpanLeft, diveX + diveSpanRight, x);
+    float dw = u_dualSplitWeight;
+    float splitX = u_splitBoundaryX;
+    float crossDive = SafeSmoothstep(u_diveX - u_diveSpanLeft, u_diveX + u_diveSpanRight, x);
     float crossRise = SafeSmoothstep(splitX - 0.06f, splitX + 0.10f, x);
 
     float leftLowBaseY  = lerp(0.46f, 0.26f, crossDive);
@@ -522,25 +375,8 @@ float4 PSMain(VSOut i) : SV_Target {
     float leftMidWidthMul  = lerp(1.0f, 0.64f, crossDive) * lerp(1.0f, 1.0f - 0.55f * SafeSmoothstep(splitX + 0.24f, 1.02f, x), crossDive);
     float leftMainWidthMul = lerp(1.0f, 0.76f, crossDive) * lerp(1.0f, 1.0f - 0.42f * SafeSmoothstep(splitX + 0.28f, 1.04f, x), crossDive);
 
-    // Pre-evaluate all concurrent primary layers (oldest -> newest)
-    EvaluatedLayer pLayers[kMaxPigmentLayers];
-    int k = 0;
-    [unroll]
-    for (k = 0; k < kMaxPigmentLayers; ++k) {
-        pLayers[k] = EvalPigmentLayer(
-            u_primaryLayers[k],
-            x,
-            localWinIn,
-            tideOutMask,
-            activeFollow,
-            0.55f,
-            0.32f,
-            -0.22f,
-            0.22f,
-            1.0f,
-            false
-        );
-    }
+    uint primaryCount   = min(u_primaryLayerCount, kMaxPigmentLayers);
+    uint secondaryCount = min(u_secondaryLayerCount, kMaxPigmentLayers);
 
     // Right-side tray readability spatial mask (computed once for fluid pigment thinning + gentle safety backstop)
     float trayMask = EvalTrayReadabilityMask(x, y);
@@ -566,12 +402,15 @@ float4 PSMain(VSOut i) : SV_Target {
     col = lerp(col, u_wpPeach, wpWarm * 0.56f);
 
     // Layer 4: Primary window stream #1 (vanguard braided deep into lower-mid water)
-    [unroll]
-    for (k = 0; k < kMaxPigmentLayers; ++k) {
-        float w = pLayers[k].wLow * leftLowWidthMul;
+    uint k = 0;
+    [loop]
+    for (k = 0; k < primaryCount; ++k) {
+        PreparedPigmentLayerCB L = u_primaryLayers[k];
+        float m = SampleLayerMask(L.maskMode, L.inProgressCap, localWinIn, tideOutMask);
+        float w = StreamInWeight(m, 0.00f, 0.50f) * L.scaleLow * leftLowWidthMul;
         if (w > 0.004f) {
-            float s = LongStream(uv, tFlow, tDrift, -0.34f + pLayers[k].driftX * 0.78f, pLayers[k].endLowX, leftLowBaseY, 0.18f, 0.72f, 1.4f + pLayers[k].seed, 0.13f * winWidthScale, 0.64f, liftWinLow, w, waterTop, pLayers[k].follow);
-            col = lerp(col, pLayers[k].midRgb, saturate(s * 0.68f * winAlphaScale * saturate(w)));
+            float s = LongStream(uv, tFlow, tDrift, -0.34f + L.driftX * 0.78f, L.endLowX, leftLowBaseY, 0.18f, 0.72f, 1.4f + L.seed, 0.13f * winWidthScale, 0.64f, liftWinLow, w, waterTop, L.follow);
+            col = lerp(col, L.midRgb, saturate(s * 0.68f * winAlphaScale * saturate(w)));
         }
     }
 
@@ -584,12 +423,14 @@ float4 PSMain(VSOut i) : SV_Target {
     col = lerp(col, wpWeaveRCol, wpWeaveR * 0.58f);
 
     // Layer 7: Primary window stream #2 (mid-upper ribbon)
-    [unroll]
-    for (k = 0; k < kMaxPigmentLayers; ++k) {
-        float w = pLayers[k].wMid * leftMidWidthMul;
+    [loop]
+    for (k = 0; k < primaryCount; ++k) {
+        PreparedPigmentLayerCB L = u_primaryLayers[k];
+        float m = SampleLayerMask(L.maskMode, L.inProgressCap, localWinIn, tideOutMask);
+        float w = StreamInWeight(m, 0.22f, 0.76f) * L.scaleMid * leftMidWidthMul;
         if (w > 0.004f) {
-            float s = LongStream(uv, tFlow, tDrift, -0.32f + pLayers[k].driftX * 0.92f, pLayers[k].endMidX, leftMidBaseY, 0.17f, 0.66f, 2.7f + pLayers[k].seed, 0.13f * winWidthScale, 0.68f, liftWinMid, w, waterTop, pLayers[k].follow);
-            col = lerp(col, pLayers[k].midUpperRgb, saturate(s * 0.74f * winAlphaScale * saturate(w)));
+            float s = LongStream(uv, tFlow, tDrift, -0.32f + L.driftX * 0.92f, L.endMidX, leftMidBaseY, 0.17f, 0.66f, 2.7f + L.seed, 0.13f * winWidthScale, 0.68f, liftWinMid, w, waterTop, L.follow);
+            col = lerp(col, L.midUpperRgb, saturate(s * 0.74f * winAlphaScale * saturate(w)));
         }
     }
 
@@ -598,76 +439,66 @@ float4 PSMain(VSOut i) : SV_Target {
     col = lerp(col, u_wpSkyMist, wpSkyRibbon * 0.56f);
 
     // Layer 9A: Primary window stream #3 (top anchor on left/single; dives smoothly past splitX)
-    [unroll]
-    for (k = 0; k < kMaxPigmentLayers; ++k) {
-        float w = pLayers[k].wMain * leftMainWidthMul;
+    [loop]
+    for (k = 0; k < primaryCount; ++k) {
+        PreparedPigmentLayerCB L = u_primaryLayers[k];
+        float m = SampleLayerMask(L.maskMode, L.inProgressCap, localWinIn, tideOutMask);
+        float w = StreamInWeight(m, 0.44f, 0.94f) * L.scaleMain * leftMainWidthMul;
         if (w > 0.004f) {
-            float s = LongStream(uv, tFlow, tDrift, -0.35f + pLayers[k].driftX, pLayers[k].endMainX, leftMainBaseY, 0.11f, 0.58f, 4.1f + pLayers[k].seed, 0.15f * winWidthScale, 0.64f, liftWinMain, w, waterTop, pLayers[k].follow);
-            float trayThin = 1.0f - 0.24f * trayMask * EvalTrayPigmentConflict(pLayers[k].winRgb);
-            col = lerp(col, pLayers[k].winRgb, saturate(s * 0.86f * winAlphaScale * saturate(w) * trayThin));
+            float s = LongStream(uv, tFlow, tDrift, -0.35f + L.driftX, L.endMainX, leftMainBaseY, 0.11f, 0.58f, 4.1f + L.seed, 0.15f * winWidthScale, 0.64f, liftWinMain, w, waterTop, L.follow);
+            float trayThin = 1.0f - 0.24f * trayMask * L.trayConflictWin;
+            col = lerp(col, L.winRgb, saturate(s * 0.86f * winAlphaScale * saturate(w) * trayThin));
         }
     }
 
     // Layer 9B: Secondary (right split pane) ascending streams crossing OVER diving left streams at splitX
     float3 rightSeamCol = float3(0.0f, 0.0f, 0.0f);
     float  rightSeamWeightSum = 0.0f;
-    if (dw > 0.002f) {
-        EvaluatedLayer sLayers[kMaxPigmentLayers];
-        float secRiseStartX = min(0.95f, splitX + 0.28f);
-        float secSwapStartX = min(0.92f, splitX + 0.22f);
-        [unroll]
-        for (k = 0; k < kMaxPigmentLayers; ++k) {
-            sLayers[k] = EvalPigmentLayer(
-                u_secondaryLayers[k],
-                x,
-                localWinIn,
-                tideOutMask,
-                activeFollow,
-                secRiseStartX,
-                secSwapStartX,
-                splitX - 0.18f,
-                0.18f,
-                dw,
-                true
-            );
-        }
-
+    if (secondaryCount > 0) {
         float rightMidBaseY  = lerp(0.42f, 0.68f, crossRise);
         float rightMainBaseY = lerp(0.54f, 0.88f, crossRise);
 
-        [unroll]
-        for (k = 0; k < kMaxPigmentLayers; ++k) {
-            float wL = sLayers[k].wLow;
+        [loop]
+        for (k = 0; k < secondaryCount; ++k) {
+            PreparedPigmentLayerCB L = u_secondaryLayers[k];
+            float m = SampleLayerMask(L.maskMode, L.inProgressCap, localWinIn, tideOutMask);
+            float wL = StreamInWeight(m, 0.00f, 0.50f) * L.scaleLow;
             if (wL > 0.004f) {
-                float sL = LongStream(uv, tFlow, tDrift, splitX + 0.00f + sLayers[k].driftX * 0.78f, sLayers[k].endLowX, 0.46f, 0.17f, 0.74f, 1.9f + sLayers[k].seed, 0.12f * winWidthScale, 0.64f, liftWinLow, wL, waterTop, sLayers[k].follow);
-                col = lerp(col, sLayers[k].midRgb, saturate(sL * 0.68f * winAlphaScale * saturate(wL)));
+                float sL = LongStream(uv, tFlow, tDrift, splitX + 0.00f + L.driftX * 0.78f, L.endLowX, 0.46f, 0.17f, 0.74f, 1.9f + L.seed, 0.12f * winWidthScale, 0.64f, liftWinLow, wL, waterTop, L.follow);
+                col = lerp(col, L.midRgb, saturate(sL * 0.68f * winAlphaScale * saturate(wL)));
             }
         }
-        [unroll]
-        for (k = 0; k < kMaxPigmentLayers; ++k) {
-            float wM = sLayers[k].wMid;
+        [loop]
+        for (k = 0; k < secondaryCount; ++k) {
+            PreparedPigmentLayerCB L = u_secondaryLayers[k];
+            float m = SampleLayerMask(L.maskMode, L.inProgressCap, localWinIn, tideOutMask);
+            float wM = StreamInWeight(m, 0.22f, 0.76f) * L.scaleMid;
             if (wM > 0.004f) {
-                float sM = LongStream(uv, tFlow, tDrift, splitX - 0.05f + sLayers[k].driftX * 0.92f, sLayers[k].endMidX, rightMidBaseY, 0.16f, 0.68f, 3.2f + sLayers[k].seed, 0.13f * winWidthScale, 0.68f, liftWinMid, wM, waterTop, sLayers[k].follow);
-                float trayThinM = 1.0f - 0.18f * trayMask * EvalTrayPigmentConflict(sLayers[k].midUpperRgb);
-                col = lerp(col, sLayers[k].midUpperRgb, saturate(sM * 0.74f * winAlphaScale * saturate(wM) * trayThinM));
+                float sM = LongStream(uv, tFlow, tDrift, splitX - 0.05f + L.driftX * 0.92f, L.endMidX, rightMidBaseY, 0.16f, 0.68f, 3.2f + L.seed, 0.13f * winWidthScale, 0.68f, liftWinMid, wM, waterTop, L.follow);
+                float trayThinM = 1.0f - 0.18f * trayMask * L.trayConflictMidUpper;
+                col = lerp(col, L.midUpperRgb, saturate(sM * 0.74f * winAlphaScale * saturate(wM) * trayThinM));
             }
         }
-        [unroll]
-        for (k = 0; k < kMaxPigmentLayers; ++k) {
-            float wT = sLayers[k].wMain;
+        [loop]
+        for (k = 0; k < secondaryCount; ++k) {
+            PreparedPigmentLayerCB L = u_secondaryLayers[k];
+            float m = SampleLayerMask(L.maskMode, L.inProgressCap, localWinIn, tideOutMask);
+            float wT = StreamInWeight(m, 0.44f, 0.94f) * L.scaleMain;
             if (wT > 0.004f) {
-                float sT = LongStream(uv, tFlow, tDrift, splitX - 0.08f + sLayers[k].driftX, sLayers[k].endMainX, rightMainBaseY, 0.11f, 0.60f, 4.7f + sLayers[k].seed, 0.15f * winWidthScale, 0.64f, liftWinMain, wT, waterTop, sLayers[k].follow);
-                float trayThinT = 1.0f - 0.24f * trayMask * EvalTrayPigmentConflict(sLayers[k].winRgb);
-                col = lerp(col, sLayers[k].winRgb, saturate(sT * 0.86f * winAlphaScale * saturate(wT) * trayThinT));
+                float sT = LongStream(uv, tFlow, tDrift, splitX - 0.08f + L.driftX, L.endMainX, rightMainBaseY, 0.11f, 0.60f, 4.7f + L.seed, 0.15f * winWidthScale, 0.64f, liftWinMain, wT, waterTop, L.follow);
+                float trayThinT = 1.0f - 0.24f * trayMask * L.trayConflictWin;
+                col = lerp(col, L.winRgb, saturate(sT * 0.86f * winAlphaScale * saturate(wT) * trayThinT));
             }
         }
 
-        [unroll]
-        for (k = 0; k < kMaxPigmentLayers; ++k) {
-            float sw = saturate(sLayers[k].wSeam);
+        [loop]
+        for (k = 0; k < secondaryCount; ++k) {
+            PreparedPigmentLayerCB L = u_secondaryLayers[k];
+            float m = SampleLayerMask(L.maskMode, L.inProgressCap, localWinIn, tideOutMask);
+            float sw = saturate(StreamInWeight(m, 0.68f, 1.00f) * L.scaleSeam * EvalSeamSpatialMask(L, x));
             if (sw > 0.002f) {
                 float nextSum = rightSeamWeightSum + sw;
-                rightSeamCol = lerp(rightSeamCol, sLayers[k].winRgb, sw / max(nextSum, 1e-4f));
+                rightSeamCol = lerp(rightSeamCol, L.winRgb, sw / max(nextSum, 1e-4f));
                 rightSeamWeightSum = nextSum;
             }
         }
@@ -676,19 +507,21 @@ float4 PSMain(VSOut i) : SV_Target {
     // Layer 10: Independent top seam melt across all concurrent layers (C0-continuous on rapid mid-swap)
     float3 leftSeamCol = float3(0.0f, 0.0f, 0.0f);
     float  leftSeamWeightSum = 0.0f;
-    [unroll]
-    for (k = 0; k < kMaxPigmentLayers; ++k) {
-        float sw = saturate(pLayers[k].wSeam);
+    [loop]
+    for (k = 0; k < primaryCount; ++k) {
+        PreparedPigmentLayerCB L = u_primaryLayers[k];
+        float m = SampleLayerMask(L.maskMode, L.inProgressCap, localWinIn, tideOutMask);
+        float sw = saturate(StreamInWeight(m, 0.68f, 1.00f) * L.scaleSeam * EvalSeamSpatialMask(L, x));
         if (sw > 0.002f) {
             float nextSum = leftSeamWeightSum + sw;
-            leftSeamCol = lerp(leftSeamCol, pLayers[k].winRgb, sw / max(nextSum, 1e-4f));
+            leftSeamCol = lerp(leftSeamCol, L.winRgb, sw / max(nextSum, 1e-4f));
             leftSeamWeightSum = nextSum;
         }
     }
 
     if ((leftSeamWeightSum > 0.004f || rightSeamWeightSum > 0.004f) && attachHere > 0.004f) {
-        float seamHalf = lerp(0.14f, 0.028f, diveEaseSq);
-        float sideR = SafeSmoothstep(diveX - seamHalf, diveX + seamHalf, x) * dw;
+        float seamHalf = lerp(0.14f, 0.028f, u_diveEaseSq);
+        float sideR = SafeSmoothstep(u_diveX - seamHalf, u_diveX + seamHalf, x) * dw;
         float rightShare = sideR * SafeSmoothstep(0.0f, 0.25f, rightSeamWeightSum);
         float3 seamWinCol = lerp(leftSeamCol, rightSeamCol, rightShare);
         float seamStrength = lerp(
@@ -697,17 +530,18 @@ float4 PSMain(VSOut i) : SV_Target {
             sideR
         );
         float seamMelt = SafeSmoothstep(0.87f, 1.0f, y) * liftWinMain * attachHere * saturate(seamStrength);
-        float traySeamThin = 1.0f - 0.26f * trayMask * EvalTrayPigmentConflict(seamWinCol);
+        // Compute tray conflict for the blended seam color
+        const float3 kLumaWeights = float3(0.2126f, 0.7152f, 0.0722f);
+        float seamLuma = dot(seamWinCol, kLumaWeights);
+        float seamConflict = (u_lightTheme < 0.5f)
+            ? SafeSmoothstep(0.66f, 0.94f, seamLuma)
+            : SafeSmoothstep(0.36f, 0.08f, seamLuma);
+        float traySeamThin = 1.0f - 0.26f * trayMask * seamConflict;
         col = lerp(col, seamWinCol, saturate(seamMelt * 0.62f * winSeamScale * traySeamThin));
     }
 
     // Right-side system tray readability protection (fluid pigment thinning + gentle hue-preserving backstop)
     col = ApplyTrayLuminanceProtection(col, trayMask);
-
-    // Presence: allow 0~5px micro-river to fade naturally to 0 in its deepest troughs
-    float shorePresence = u_shoreline * SafeSmoothstep(0.008f, 0.045f, shoreH) * 0.94f;
-    float riverPresence = max(shorePresence, SafeSmoothstep(0.0f, 0.18f, localTide));
-    float alpha = saturate(surfaceMask * riverPresence);
 
     return float4(saturate(col) * alpha, alpha);
 }

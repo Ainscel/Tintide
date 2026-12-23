@@ -1,3 +1,4 @@
+#include "render/river_constants.hpp"
 #include "sim/pigment_sim.hpp"
 #include "sim/tide_sim.hpp"
 
@@ -1488,6 +1489,248 @@ void TestBottomEdgeTriggeredDipDepthAndPigmentInflow() {
     AssertFrameFiniteAndBounded(frame);
 }
 
+void TestRiverConstantsEquivalence() {
+    using namespace tintide::render;
+    using tintide::render::detail::Lerp;
+    using tintide::render::detail::SafeSmoothstep;
+
+    struct RefEval {
+        float wLow = 0.0f;
+        float wMid = 0.0f;
+        float wMain = 0.0f;
+        float wSeam = 0.0f;
+        float driftX = 0.0f;
+        float endLowX = 1.38f;
+        float endMidX = 1.38f;
+        float endMainX = 1.38f;
+        float follow = 0.0f;
+    };
+
+    auto evalReference = [](const tintide::PigmentLayerState& L,
+                            float x,
+                            float localWinIn,
+                            float tideOutMask,
+                            float activeFollow,
+                            float riseStartX,
+                            float swapStartX,
+                            float seamStartX,
+                            float seamFeather,
+                            float weightMul,
+                            bool alwaysIncludeLiveMaskInOut) {
+        RefEval ev{};
+        ev.follow = activeFollow;
+        if (L.mode == tintide::PigmentLayerMode::Inactive || weightMul <= 0.002f) {
+            return ev;
+        }
+        if (L.mode == tintide::PigmentLayerMode::ActiveRise) {
+            const float localIn = std::min(L.inProgress, localWinIn);
+            ev.wLow = SafeSmoothstep(0.00f, 0.50f, localIn) * weightMul;
+            ev.wMid = SafeSmoothstep(0.22f, 0.76f, localIn) * weightMul;
+            ev.wMain = SafeSmoothstep(0.44f, 0.94f, localIn) * weightMul;
+            ev.wSeam = SafeSmoothstep(0.68f, 1.00f, localIn) * weightMul;
+            ev.endLowX = Lerp(riseStartX, 1.38f, SafeSmoothstep(0.00f, 0.50f, L.inProgress));
+            ev.endMidX = Lerp(riseStartX, 1.38f, SafeSmoothstep(0.22f, 0.76f, L.inProgress));
+            ev.endMainX = Lerp(riseStartX, 1.38f, SafeSmoothstep(0.44f, 0.94f, L.inProgress));
+        } else if (L.mode == tintide::PigmentLayerMode::ActiveSwap) {
+            const float inLowF = SafeSmoothstep(0.00f, 0.56f, L.inProgress);
+            const float inMidF = SafeSmoothstep(0.06f, 0.64f, L.inProgress);
+            const float inMainF = SafeSmoothstep(0.10f, 0.70f, L.inProgress);
+            ev.wLow = SafeSmoothstep(0.00f, 0.50f, localWinIn) * inLowF * weightMul;
+            ev.wMid = SafeSmoothstep(0.22f, 0.76f, localWinIn) * inMidF * weightMul;
+            ev.wMain = SafeSmoothstep(0.44f, 0.94f, localWinIn) * inMainF * weightMul;
+            const float seamFront = Lerp(seamStartX, 1.22f, SafeSmoothstep(0.08f, 0.92f, L.inProgress));
+            const float seamInCov = 1.0f - SafeSmoothstep(seamFront - seamFeather, seamFront + seamFeather, x);
+            ev.wSeam = SafeSmoothstep(0.68f, 1.00f, localWinIn) * seamInCov * weightMul;
+            ev.endLowX = Lerp(swapStartX, 1.38f, inLowF);
+            ev.endMidX = Lerp(swapStartX, 1.38f, inMidF);
+            ev.endMainX = Lerp(swapStartX, 1.38f, inMainF);
+        } else if (L.mode == tintide::PigmentLayerMode::OutSwap) {
+            const float outMask = std::max(localWinIn, tideOutMask);
+            const float outDrift = SafeSmoothstep(0.18f, 1.00f, L.outProgress) * 0.52f;
+            const float outLowF = 1.0f - SafeSmoothstep(0.28f, 0.90f, L.outProgress);
+            const float outMidF = 1.0f - SafeSmoothstep(0.34f, 0.95f, L.outProgress);
+            const float outMainF = 1.0f - SafeSmoothstep(0.38f, 1.00f, L.outProgress);
+            const float outBack = Lerp(seamStartX, 1.22f, SafeSmoothstep(0.08f, 0.92f, L.outProgress));
+            const float seamOutRem = SafeSmoothstep(outBack - seamFeather, outBack + seamFeather, x);
+            if (L.enteredViaSwap) {
+                const float peakLowF = SafeSmoothstep(0.00f, 0.56f, L.inProgress);
+                const float peakMidF = SafeSmoothstep(0.06f, 0.64f, L.inProgress);
+                const float peakMainF = SafeSmoothstep(0.10f, 0.70f, L.inProgress);
+                ev.wLow = SafeSmoothstep(0.00f, 0.50f, outMask) * peakLowF * outLowF * weightMul;
+                ev.wMid = SafeSmoothstep(0.22f, 0.76f, outMask) * peakMidF * outMidF * weightMul;
+                ev.wMain = SafeSmoothstep(0.44f, 0.94f, outMask) * peakMainF * outMainF * weightMul;
+                const float reachedFront = Lerp(seamStartX, 1.22f, SafeSmoothstep(0.08f, 0.92f, L.inProgress)) + outDrift * 1.15f;
+                const float seamInCov = 1.0f - SafeSmoothstep(reachedFront - seamFeather, reachedFront + seamFeather, x);
+                ev.wSeam = SafeSmoothstep(0.68f, 1.00f, outMask) * seamInCov * seamOutRem * weightMul;
+                ev.endLowX = Lerp(swapStartX, 1.38f, peakLowF) + outDrift * 0.18f;
+                ev.endMidX = Lerp(swapStartX, 1.38f, peakMidF) + outDrift * 0.18f;
+                ev.endMainX = Lerp(swapStartX, 1.38f, peakMainF) + outDrift * 0.18f;
+            } else {
+                const float outBaseIn = std::min(L.inProgress, outMask);
+                ev.wLow = SafeSmoothstep(0.00f, 0.50f, outBaseIn) * outLowF * weightMul;
+                ev.wMid = SafeSmoothstep(0.22f, 0.76f, outBaseIn) * outMidF * weightMul;
+                ev.wMain = SafeSmoothstep(0.44f, 0.94f, outBaseIn) * outMainF * weightMul;
+                ev.wSeam = SafeSmoothstep(0.68f, 1.00f, outBaseIn) * seamOutRem * weightMul;
+                ev.endLowX = Lerp(riseStartX, 1.38f, SafeSmoothstep(0.00f, 0.50f, L.inProgress)) + outDrift * 0.18f;
+                ev.endMidX = Lerp(riseStartX, 1.38f, SafeSmoothstep(0.22f, 0.76f, L.inProgress)) + outDrift * 0.18f;
+                ev.endMainX = Lerp(riseStartX, 1.38f, SafeSmoothstep(0.44f, 0.94f, L.inProgress)) + outDrift * 0.18f;
+            }
+            ev.driftX = outDrift;
+        } else {
+            const float outMask = alwaysIncludeLiveMaskInOut ? std::max(localWinIn, tideOutMask) : tideOutMask;
+            const float outDrift = L.outProgress * 0.54f;
+            const float fadeLow = 1.0f - SafeSmoothstep(0.24f, 0.96f, L.outProgress);
+            const float fadeMid = 1.0f - SafeSmoothstep(0.12f, 0.78f, L.outProgress);
+            const float fadeMain = 1.0f - SafeSmoothstep(0.00f, 0.58f, L.outProgress);
+            const float fadeSeam = 1.0f - SafeSmoothstep(0.00f, 0.22f, L.outProgress);
+            if (L.enteredViaSwap) {
+                const float peakLowF = SafeSmoothstep(0.00f, 0.56f, L.inProgress);
+                const float peakMidF = SafeSmoothstep(0.06f, 0.64f, L.inProgress);
+                const float peakMainF = SafeSmoothstep(0.10f, 0.70f, L.inProgress);
+                ev.wLow = SafeSmoothstep(0.00f, 0.50f, outMask) * peakLowF * fadeLow * weightMul;
+                ev.wMid = SafeSmoothstep(0.22f, 0.76f, outMask) * peakMidF * fadeMid * weightMul;
+                ev.wMain = SafeSmoothstep(0.44f, 0.94f, outMask) * peakMainF * fadeMain * weightMul;
+                const float reachedFront = Lerp(seamStartX, 1.22f, SafeSmoothstep(0.08f, 0.92f, L.inProgress)) + outDrift * 0.50f;
+                const float seamInCov = 1.0f - SafeSmoothstep(reachedFront - seamFeather, reachedFront + seamFeather, x);
+                ev.wSeam = SafeSmoothstep(0.68f, 1.00f, outMask) * seamInCov * fadeSeam * weightMul;
+                ev.endLowX = Lerp(swapStartX, 1.38f, peakLowF) + outDrift * 0.18f;
+                ev.endMidX = Lerp(swapStartX, 1.38f, peakMidF) + outDrift * 0.18f;
+                ev.endMainX = Lerp(swapStartX, 1.38f, peakMainF) + outDrift * 0.18f;
+            } else {
+                const float outBaseIn = std::min(L.inProgress, outMask);
+                ev.wLow = SafeSmoothstep(0.00f, 0.50f, outBaseIn) * fadeLow * weightMul;
+                ev.wMid = SafeSmoothstep(0.22f, 0.76f, outBaseIn) * fadeMid * weightMul;
+                ev.wMain = SafeSmoothstep(0.44f, 0.94f, outBaseIn) * fadeMain * weightMul;
+                ev.wSeam = SafeSmoothstep(0.68f, 1.00f, outBaseIn) * fadeSeam * weightMul;
+                ev.endLowX = Lerp(riseStartX, 1.38f, SafeSmoothstep(0.00f, 0.50f, L.inProgress)) + outDrift * 0.18f;
+                ev.endMidX = Lerp(riseStartX, 1.38f, SafeSmoothstep(0.22f, 0.76f, L.inProgress)) + outDrift * 0.18f;
+                ev.endMainX = Lerp(riseStartX, 1.38f, SafeSmoothstep(0.44f, 0.94f, L.inProgress)) + outDrift * 0.18f;
+            }
+            ev.driftX = outDrift;
+            ev.follow = Lerp(activeFollow, 0.14f, SafeSmoothstep(0.0f, 0.25f, L.outProgress));
+        }
+        return ev;
+    };
+
+    auto evalPreparedOnGpu = [](const PreparedPigmentLayerCB& P, float x, float localWinIn, float tideOutMask) {
+        RefEval ev{};
+        const float rawMask = (P.maskMode < 0.5f)
+            ? localWinIn
+            : ((P.maskMode < 1.5f) ? std::max(localWinIn, tideOutMask) : tideOutMask);
+        const float m = std::min(rawMask, P.inProgressCap);
+        const float seamInCov = 1.0f - SafeSmoothstep(P.seamInEdge0, P.seamInEdge1, x);
+        const float seamOutRem = SafeSmoothstep(P.seamOutEdge0, P.seamOutEdge1, x);
+        ev.wLow = SafeSmoothstep(0.00f, 0.50f, m) * P.scaleLow;
+        ev.wMid = SafeSmoothstep(0.22f, 0.76f, m) * P.scaleMid;
+        ev.wMain = SafeSmoothstep(0.44f, 0.94f, m) * P.scaleMain;
+        ev.wSeam = SafeSmoothstep(0.68f, 1.00f, m) * P.scaleSeam * seamInCov * seamOutRem;
+        ev.driftX = P.driftX;
+        ev.endLowX = P.endLowX;
+        ev.endMidX = P.endMidX;
+        ev.endMainX = P.endMainX;
+        ev.follow = P.follow;
+        return ev;
+    };
+
+    const std::array<tintide::PigmentLayerMode, 4> modes = {
+        tintide::PigmentLayerMode::ActiveRise,
+        tintide::PigmentLayerMode::ActiveSwap,
+        tintide::PigmentLayerMode::OutSwap,
+        tintide::PigmentLayerMode::OutExit
+    };
+    const std::array<float, 4> progressSamples = {0.0f, 0.27f, 0.63f, 1.0f};
+    const std::array<float, 4> xSamples = {0.0f, 0.31f, 0.68f, 1.0f};
+    const std::array<float, 3> maskSamples = {0.0f, 0.55f, 1.0f};
+
+    for (bool isSecondary : {false, true}) {
+        const float splitX = 0.52f;
+        const float riseStartX = isSecondary ? std::min(0.95f, splitX + 0.28f) : 0.55f;
+        const float swapStartX = isSecondary ? std::min(0.92f, splitX + 0.22f) : 0.32f;
+        const float seamStartX = isSecondary ? (splitX - 0.18f) : -0.22f;
+        const float seamFeather = isSecondary ? 0.18f : 0.22f;
+        const float weightMul = isSecondary ? 0.76f : 1.0f;
+        const float activeFollow = 0.72f;
+
+        for (auto mode : modes) {
+            for (bool enteredViaSwap : {false, true}) {
+                for (float inP : progressSamples) {
+                    for (float outP : progressSamples) {
+                        tintide::PigmentLayerState layer{};
+                        layer.winRgb = {0.82f, 0.44f, 0.28f};
+                        layer.midRgb = {0.26f, 0.51f, 0.74f};
+                        layer.inProgress = inP;
+                        layer.outProgress = outP;
+                        layer.seed = 2.3f;
+                        layer.mode = mode;
+                        layer.enteredViaSwap = enteredViaSwap;
+
+                        PreparedPigmentLayerCB prepared{};
+                        const bool ok = tintide::render::detail::PreparePigmentLayer(
+                            layer,
+                            activeFollow,
+                            riseStartX,
+                            swapStartX,
+                            seamStartX,
+                            seamFeather,
+                            weightMul,
+                            isSecondary,
+                            false,
+                            prepared
+                        );
+                        TINTIDE_EXPECT(ok);
+
+                        for (float x : xSamples) {
+                            for (float localWinIn : maskSamples) {
+                                for (float tideOutMask : maskSamples) {
+                                    const RefEval ref = evalReference(
+                                        layer, x, localWinIn, tideOutMask, activeFollow,
+                                        riseStartX, swapStartX, seamStartX, seamFeather,
+                                        weightMul, isSecondary
+                                    );
+                                    const RefEval opt = evalPreparedOnGpu(prepared, x, localWinIn, tideOutMask);
+                                    TINTIDE_EXPECT(std::abs(ref.wLow - opt.wLow) < 1e-5f);
+                                    TINTIDE_EXPECT(std::abs(ref.wMid - opt.wMid) < 1e-5f);
+                                    TINTIDE_EXPECT(std::abs(ref.wMain - opt.wMain) < 1e-5f);
+                                    TINTIDE_EXPECT(std::abs(ref.wSeam - opt.wSeam) < 1e-5f);
+                                    TINTIDE_EXPECT(std::abs(ref.driftX - opt.driftX) < 1e-5f);
+                                    TINTIDE_EXPECT(std::abs(ref.endLowX - opt.endLowX) < 1e-5f);
+                                    TINTIDE_EXPECT(std::abs(ref.endMidX - opt.endMidX) < 1e-5f);
+                                    TINTIDE_EXPECT(std::abs(ref.endMainX - opt.endMainX) < 1e-5f);
+                                    TINTIDE_EXPECT(std::abs(ref.follow - opt.follow) < 1e-5f);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify sparse active-layer compaction preserves oldest->newest order and skips secondary when inactive
+    tintide::RenderFrame frame{};
+    tintide::AppConfig cfg{};
+    frame.dualSplitWeight = 0.0f;
+    frame.primaryLayers[1].mode = tintide::PigmentLayerMode::OutSwap;
+    frame.primaryLayers[1].seed = 1.1f;
+    frame.primaryLayers[1].inProgress = 0.8f;
+    frame.primaryLayers[1].outProgress = 0.2f;
+    frame.primaryLayers[4].mode = tintide::PigmentLayerMode::ActiveSwap;
+    frame.primaryLayers[4].seed = 4.4f;
+    frame.primaryLayers[4].inProgress = 0.6f;
+    frame.secondaryLayers[0].mode = tintide::PigmentLayerMode::ActiveRise;
+    frame.secondaryLayers[0].inProgress = 0.9f;
+
+    const RiverConstants cbSingle = BuildRiverConstants(frame, cfg, 1920.0f, 48.0f);
+    TINTIDE_EXPECT(cbSingle.primaryLayerCount == 2u);
+    TINTIDE_EXPECT(std::abs(cbSingle.primaryLayers[0].seed - 1.1f) < 1e-5f);
+    TINTIDE_EXPECT(std::abs(cbSingle.primaryLayers[1].seed - 4.4f) < 1e-5f);
+    TINTIDE_EXPECT(cbSingle.secondaryLayerCount == 0u);
+
+    frame.dualSplitWeight = 0.85f;
+    const RiverConstants cbSplit = BuildRiverConstants(frame, cfg, 1920.0f, 48.0f);
+    TINTIDE_EXPECT(cbSplit.secondaryLayerCount == 1u);
+}
+
 } // namespace
 
 int main() {
@@ -1513,9 +1756,10 @@ int main() {
     TestRapidMidSwapMultiLayerContinuity();
     TestUnboundedRapidColorSwapZeroPop();
     TestBottomEdgeTriggeredDipDepthAndPigmentInflow();
+    TestRiverConstantsEquivalence();
 
     if (gFailures == 0) {
-        std::cout << "[PASS] All tintide_sim unit tests passed (22 suites).\n";
+        std::cout << "[PASS] All tintide_sim unit tests passed (23 suites).\n";
         return 0;
     }
     std::cerr << "[FAIL] " << gFailures << " assertion(s) failed.\n";

@@ -3,6 +3,7 @@
 #include "core/display_recovery.hpp"
 #include "core/file_watcher.hpp"
 #include "core/logger.hpp"
+#include "render/river_constants.hpp"
 #include "shaders/river_ps_dxbc.h"
 #include "shaders/river_vs_dxbc.h"
 
@@ -22,86 +23,6 @@
 namespace tintide::render {
 
 namespace {
-
-// Strict 16-byte-aligned per-layer pigment block (3 x 16B = 48 bytes).
-struct alignas(16) PigmentLayerCB {
-    float winRgb[3];
-    float inProgress;
-
-    float midRgb[3];
-    float outProgress;
-
-    float seed;
-    float mode;           // 0=Inactive, 1=ActiveRise, 2=ActiveSwap, 3=OutSwap, 4=OutExit
-    float enteredViaSwap; // 0.0 or 1.0
-    float pad;
-};
-
-static_assert(sizeof(PigmentLayerCB) == 48, "PigmentLayerCB must be exactly 48 bytes");
-static_assert(sizeof(PigmentLayerCB) % 16 == 0, "PigmentLayerCB must be 16-byte aligned");
-
-// Strict 16-byte-aligned cbuffer contract matching shaders/river.hlsl (57 x 16B = 912 bytes).
-struct alignas(16) RiverConstants {
-    float maxTide;
-    float time;
-    float attached;
-    float shoreline;
-
-    float mouseX;
-    float mouseE;
-    float lightTheme;
-    float enableTrayClamp;
-
-    float taskbarWidthLogical;
-    float taskbarHeightLogical;
-    float dualSplitWeight;
-    float splitBoundaryX;
-
-    float dualSplitDive;
-    float padSplit[3];
-
-    float wpDeep[3];
-    float windowColorScale;
-
-    float wpBlue[3];
-    float streamSharpness;
-
-    float wpSkyMist[3];
-    float slopeFlowFollow;
-
-    float wpLavender[3];
-    float shorelineMinPx;
-
-    float wpPeach[3];
-    float shorelineMaxPx;
-
-    PigmentLayerCB primaryLayers[kMaxPigmentLayers];
-    PigmentLayerCB secondaryLayers[kMaxPigmentLayers];
-};
-
-static_assert(sizeof(RiverConstants) == 912, "RiverConstants must be exactly 912 bytes");
-static_assert(sizeof(RiverConstants) % 16 == 0, "RiverConstants must be 16-byte aligned");
-static_assert(offsetof(RiverConstants, wpDeep) == 64, "RiverConstants::wpDeep offset mismatch");
-static_assert(offsetof(RiverConstants, wpPeach) == 128, "RiverConstants::wpPeach offset mismatch");
-static_assert(offsetof(RiverConstants, primaryLayers) == 144, "RiverConstants::primaryLayers offset mismatch");
-static_assert(offsetof(RiverConstants, secondaryLayers) == 528, "RiverConstants::secondaryLayers offset mismatch");
-
-void CopyRgb(float (&dst)[3], const RgbColor& src) noexcept {
-    dst[0] = src.r;
-    dst[1] = src.g;
-    dst[2] = src.b;
-}
-
-void CopyPigmentLayer(PigmentLayerCB& dst, const PigmentLayerState& src) noexcept {
-    CopyRgb(dst.winRgb, src.winRgb);
-    dst.inProgress = src.inProgress;
-    CopyRgb(dst.midRgb, src.midRgb);
-    dst.outProgress = src.outProgress;
-    dst.seed = src.seed;
-    dst.mode = static_cast<float>(static_cast<std::uint8_t>(src.mode));
-    dst.enteredViaSwap = src.enteredViaSwap ? 1.0f : 0.0f;
-    dst.pad = 0.0f;
-}
 
 std::string ExtractBlobString(ID3DBlob* blob) {
     if (blob == nullptr || blob->GetBufferPointer() == nullptr || blob->GetBufferSize() == 0) {
@@ -348,7 +269,11 @@ bool D3DRenderer::CreatePipelineResources() {
         return false;
     }
 
-    LogInfo("D3DRenderer", "River pipeline resources ready (416B cbuffer + 64x1 RGBA8 tide texture + linear clamp sampler).");
+    LogInfo(
+        "D3DRenderer",
+        "River pipeline resources ready (" + std::to_string(sizeof(RiverConstants)) +
+            "B cbuffer + 64x1 RGBA8 tide texture + linear clamp sampler)."
+    );
     return true;
 }
 
@@ -844,7 +769,7 @@ bool D3DRenderer::RenderRiver(const RenderFrame& frame, const AppConfig& config)
     }
     context_->Unmap(tideTexture_.Get(), 0);
 
-    // 2. Upload 896B RiverConstants cbuffer (8 concurrent pigment layers per slot)
+    // 2. Upload precomputed RiverConstants cbuffer (compact active pigment layers per slot)
     D3D11_MAPPED_SUBRESOURCE mappedCb{};
     const HRESULT hrCb = context_->Map(riverConstantBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedCb);
     if (FAILED(hrCb)) {
@@ -853,46 +778,7 @@ bool D3DRenderer::RenderRiver(const RenderFrame& frame, const AppConfig& config)
         return false;
     }
 
-    RiverConstants cb{};
-    cb.maxTide = frame.maxTide;
-    cb.time = frame.simTime;
-    cb.attached = frame.attached;
-    cb.shoreline = frame.shorelineSmooth;
-
-    cb.mouseX = frame.mouseX;
-    cb.mouseE = frame.mouseEnergy;
-    cb.lightTheme = frame.systemUsesLightTheme ? 1.0f : 0.0f;
-    cb.enableTrayClamp = (config.trayReadabilityMode == "fluid") ? 1.0f : 0.0f;
-
-    cb.taskbarWidthLogical = logicalWidth_;
-    cb.taskbarHeightLogical = logicalHeight_;
-    cb.dualSplitWeight = frame.dualSplitWeight;
-    cb.splitBoundaryX = frame.splitBoundaryX;
-    cb.dualSplitDive = frame.dualSplitDive;
-
-    CopyRgb(cb.wpDeep, frame.wallpaper.deep);
-    cb.windowColorScale = std::clamp(static_cast<float>(config.windowColorPercent) / 40.0f, 0.25f, 1.875f);
-
-    CopyRgb(cb.wpBlue, frame.wallpaper.blue);
-    cb.streamSharpness = std::clamp(config.streamSharpness, 0.0f, 1.0f);
-
-    CopyRgb(cb.wpSkyMist, frame.wallpaper.skyMist);
-    cb.slopeFlowFollow = std::clamp(config.slopeFlowFollow, 0.20f, 1.0f);
-
-    const int clampedShoreMin = std::clamp(config.shorelineMinPx, 0, 20);
-    const int clampedShoreMax = std::clamp(std::max(clampedShoreMin, config.shorelineMaxPx), 0, 20);
-
-    CopyRgb(cb.wpLavender, frame.wallpaper.lavender);
-    cb.shorelineMinPx = static_cast<float>(clampedShoreMin);
-
-    CopyRgb(cb.wpPeach, frame.wallpaper.peach);
-    cb.shorelineMaxPx = static_cast<float>(clampedShoreMax);
-
-    for (std::size_t i = 0; i < kMaxPigmentLayers; ++i) {
-        CopyPigmentLayer(cb.primaryLayers[i], frame.primaryLayers[i]);
-        CopyPigmentLayer(cb.secondaryLayers[i], frame.secondaryLayers[i]);
-    }
-
+    const RiverConstants cb = BuildRiverConstants(frame, config, logicalWidth_, logicalHeight_);
     std::memcpy(mappedCb.pData, &cb, sizeof(cb));
     context_->Unmap(riverConstantBuffer_.Get(), 0);
 
