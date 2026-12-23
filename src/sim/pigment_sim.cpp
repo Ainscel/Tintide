@@ -551,18 +551,20 @@ void PigmentSim::StepSecondary(
         dualSplitWeight_ = std::max(0.0f, dualSplitWeight_ - safeDt * weightRate);
     }
 
-    // Symmetric S-curve inflection glide (independent of hasLiveOutgoing so exit starts flowing
+    // Exponentially damped inflection glide (independent of hasLiveOutgoing so exit starts flowing
     // back to row 1 immediately alongside right-pane wash-out instead of waiting and snapping):
-    // - Enter split (0 -> 1): inflection glides smoothly right-to-left from screen right edge to splitBoundaryX.
-    // - Exit  split (1 -> 0): inflection glides smoothly left-to-right from splitBoundaryX off the right edge.
+    // - Enter split (0 -> 1): glides right-to-left from screen right edge to splitBoundaryX,
+    //   continuously decelerating as it nears the split boundary to match the rest of the water flow.
+    // - Exit  split (1 -> 0): glides left-to-right from splitBoundaryX off the right edge smoothly.
     const float targetDive = dualSplitActive ? 1.0f : 0.0f;
-    const float diveRate = dualSplitActive
-        ? ((0.58f + flowSpeed * 0.36f) / laziness)
-        : ((0.68f + flowSpeed * 0.42f) / laziness);
-    if (targetDive > dualSplitDive_) {
-        dualSplitDive_ = std::min(1.0f, dualSplitDive_ + safeDt * diveRate);
-    } else if (targetDive < dualSplitDive_) {
-        dualSplitDive_ = std::max(0.0f, dualSplitDive_ - safeDt * diveRate);
+    if (safeDt > 0.0f) {
+        const float diveSpeedFactor = (0.72f + flowSpeed) / laziness;
+        const float diveTau = (dualSplitActive ? 1.05f : 0.68f) / diveSpeedFactor;
+        const float diveAlpha = 1.0f - std::exp(-safeDt / diveTau);
+        dualSplitDive_ += (targetDive - dualSplitDive_) * diveAlpha;
+        if (std::abs(targetDive - dualSplitDive_) <= 0.003f) {
+            dualSplitDive_ = targetDive;
+        }
     }
 
     outFrame.secondaryLayers = layers_;

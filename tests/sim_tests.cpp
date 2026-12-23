@@ -1041,7 +1041,30 @@ void TestDualSplitSecondaryPigmentSlotIndependenceAndTransitions() {
     TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Active60Fps);
     AssertFrameFiniteAndBounded(frame);
 
-    for (int i = 0; i < 180; ++i) {
+    // Verify exponential deceleration: inflection glides slower and slower as it nears splitX
+    const float diveStart = frame.dualSplitDive;
+    for (int i = 0; i < 60; ++i) {
+        primary.Step(1.0f / 60.0f, cfg, frame);
+        secondary.StepSecondary(1.0f / 60.0f, cfg, true, 0.60f, frame);
+    }
+    const float dive1s = frame.dualSplitDive;
+    for (int i = 0; i < 60; ++i) {
+        primary.Step(1.0f / 60.0f, cfg, frame);
+        secondary.StepSecondary(1.0f / 60.0f, cfg, true, 0.60f, frame);
+    }
+    const float dive2s = frame.dualSplitDive;
+    for (int i = 0; i < 60; ++i) {
+        primary.Step(1.0f / 60.0f, cfg, frame);
+        secondary.StepSecondary(1.0f / 60.0f, cfg, true, 0.60f, frame);
+    }
+    const float dive3s = frame.dualSplitDive;
+    const float step1 = dive1s - diveStart;
+    const float step2 = dive2s - dive1s;
+    const float step3 = dive3s - dive2s;
+    TINTIDE_EXPECT(step1 > step2 && step2 > step3 && step3 > 0.01f);
+    TINTIDE_EXPECT(dive3s > 0.90f && dive3s < 0.99f);
+
+    for (int i = 0; i < 240; ++i) {
         frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
         primary.Step(1.0f / 60.0f, cfg, frame);
         secondary.StepSecondary(1.0f / 60.0f, cfg, true, 0.60f, frame);
@@ -1090,7 +1113,7 @@ void TestDualSplitSecondaryPigmentSlotIndependenceAndTransitions() {
     TINTIDE_EXPECT(frame.dualSplitWeight > 0.90f);
     TINTIDE_EXPECT(frame.dualSplitDive > 0.15f && frame.dualSplitDive < 0.90f);
 
-    for (int i = 0; i < 180; ++i) {
+    for (int i = 0; i < 300; ++i) {
         frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
         primary.Step(1.0f / 60.0f, cfg, frame);
         secondary.StepSecondary(1.0f / 60.0f, cfg, false, 0.40f, frame);

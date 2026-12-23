@@ -500,17 +500,16 @@ float4 PSMain(VSOut i) : SV_Target {
         : lerp(1.0f, 1.22f, saturate((winScale - 1.0f) / 0.875f));
 
     // Dual split-screen choreography (Scheme A: long downstream dive-carry across splitX)
-    // Symmetric sliding wide-ramp inflection:
-    // - Enter split (diveT: 0 -> 1): wide gentle ramp glides right-to-left from off-screen right -> splitX
+    // Exponentially damped wide-ramp inflection (eased in PigmentSim so velocity decays naturally toward splitX):
+    // - Enter split (diveT: 0 -> 1): wide gentle ramp glides right-to-left from off-screen right -> splitX, slowing near splitX
     // - Exit  split (diveT: 1 -> 0): ramp widens and glides left-to-right from splitX -> off-screen right
     float dw = saturate(u_dualSplitWeight);
     float splitX = clamp(u_splitBoundaryX, 0.15f, 0.85f);
     float diveT = saturate(u_dualSplitDive);
-    float diveEase = diveT * diveT * diveT * (diveT * (diveT * 6.0f - 15.0f) + 10.0f);
-    float diveEaseSq = diveEase * diveEase;
-    float diveX = lerp(1.32f, splitX, diveEase);
-    float diveSpanLeft  = lerp(0.28f, 0.09f, diveEaseSq);
-    float diveSpanRight = lerp(0.32f, 0.14f, diveEaseSq);
+    float diveTSq = diveT * diveT;
+    float diveX = lerp(1.30f, splitX, diveT);
+    float diveSpanLeft  = lerp(0.28f, 0.09f, diveTSq);
+    float diveSpanRight = lerp(0.32f, 0.14f, diveTSq);
     float crossDive = SafeSmoothstep(diveX - diveSpanLeft, diveX + diveSpanRight, x);
     float crossRise = SafeSmoothstep(splitX - 0.06f, splitX + 0.10f, x);
 
@@ -687,7 +686,7 @@ float4 PSMain(VSOut i) : SV_Target {
     }
 
     if ((leftSeamWeightSum > 0.004f || rightSeamWeightSum > 0.004f) && attachHere > 0.004f) {
-        float seamHalf = lerp(0.14f, 0.028f, diveEaseSq);
+        float seamHalf = lerp(0.14f, 0.028f, diveTSq);
         float sideR = SafeSmoothstep(diveX - seamHalf, diveX + seamHalf, x) * dw;
         float rightShare = sideR * SafeSmoothstep(0.0f, 0.25f, rightSeamWeightSum);
         float3 seamWinCol = lerp(leftSeamCol, rightSeamCol, rightShare);
