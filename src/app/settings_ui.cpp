@@ -268,6 +268,16 @@ std::wstring FormatBytesMb(std::uint64_t bytes) {
     return oss.str();
 }
 
+std::wstring FormatPerformanceModeSubtitle(const std::string& mode) {
+    if (mode == "eco") {
+        return L"交互 30 / 静息 20 fps，兼顾流畅与功耗";
+    }
+    if (mode == "ultra_eco") {
+        return L"全程 15 fps，最低 GPU 占用";
+    }
+    return L"交互 60 / 静息 30 fps，动画最丝滑";
+}
+
 std::wstring FormatUpdateSubtitle(const UpdateStatus& status) {
     const std::wstring tagW = Logger::Utf8ToWide(status.availableTagName);
     switch (status.phase) {
@@ -662,7 +672,7 @@ void SettingsWindow::BuildRowDescriptors() {
     // 4. 系统设置
     addToggle(NavTab::System, L"常规", SettingId::AutoStart, L"开机自动启动", L"登录 Windows 时自动在后台启动");
     addToggle(NavTab::System, L"", SettingId::EnableRendering, L"启用河流渲染", L"关闭后停止颜料河渲染与取色，仅保持任务栏全透明（0% GPU 占用）");
-    addSeg(NavTab::System, L"", SettingId::PerformanceMode, L"性能与帧率模式", L"流畅：交互 60 / 静息 30 fps；节能：交互 30 / 静息 20 fps；超级节能：15 fps", {L"流畅", L"节能", L"超级节能"});
+    addSeg(NavTab::System, L"", SettingId::PerformanceMode, L"性能与帧率模式", L"", {L"流畅", L"节能", L"超级节能"});
     addAction(NavTab::System, L"配置与日志", SettingId::OpenConfig, L"配置文件", L"直接编辑 config.json，保存后立即生效", L"打开文件");
     addAction(NavTab::System, L"", SettingId::OpenLogs, L"运行日志", L"查看程序运行与排错日志所在文件夹", L"打开目录");
     addToggle(NavTab::System, L"", SettingId::EnableVerboseLogs, L"详细诊断日志", L"记录更详细的取色与窗口状态日志，仅排查问题时开启");
@@ -2042,9 +2052,12 @@ void SettingsWindow::Render() {
 
         const bool dimmedResetAll = (row.id == SettingId::ResetAll && !AnySettingModified());
         const bool isUpdateRow = (row.id == SettingId::CheckUpdate);
+        const bool isPerfRow = (row.id == SettingId::PerformanceMode);
         const bool mutedRow = row.isPlaceholder;
 
-        const std::wstring effectiveSubtitle = isUpdateRow ? FormatUpdateSubtitle(updateStatus_) : row.subtitle;
+        const std::wstring effectiveSubtitle = isUpdateRow
+            ? FormatUpdateSubtitle(updateStatus_)
+            : (isPerfRow ? FormatPerformanceModeSubtitle(config_.performanceMode) : row.subtitle);
         const std::wstring effectiveBadge = (isUpdateRow && updateStatus_.hasAvailableUpdate && !updateStatus_.availableTagName.empty())
             ? Logger::Utf8ToWide(updateStatus_.availableTagName)
             : row.badgeLabel;
