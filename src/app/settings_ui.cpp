@@ -679,7 +679,7 @@ void SettingsWindow::BuildRowDescriptors() {
     addAction(NavTab::System, L"重置", SettingId::ResetAll, L"恢复默认设置", L"将所有外观、流动与交互参数还原为初始值", L"全部恢复默认");
 
     // 5. 关于
-    addAction(NavTab::About, L"项目与更新", SettingId::OpenProjectUrl, L"项目地址", L"https://github.com/Ainscel/Tintide", L"打开 GitHub", false, L"", true);
+    addAction(NavTab::About, L"项目与更新", SettingId::OpenProjectUrl, L"项目地址", L"https://github.com/Ainscel/Tintide · 喜欢的话欢迎点个 Star", L"打开 GitHub", false, L"", true);
     addAction(NavTab::About, L"", SettingId::CheckUpdate, L"检查更新", L"", L"检查更新");
     addToggle(NavTab::About, L"", SettingId::AutoCheckUpdate, L"自动检查更新", L"后台静默检查新版本，仅检测是否有更新，不会自动执行更新");
     addSeg(NavTab::About, L"", SettingId::UpdateNotifyMode, L"新版本系统通知", L"检测到新版本时是否发送 Win11 系统通知（默认不提示）", {L"不提示", L"提示一次", L"每次启动"});
