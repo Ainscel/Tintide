@@ -55,6 +55,7 @@ public:
     void SetLightTheme(bool lightTheme);
     void SyncExternalConfig(const AppConfig& config);
     void SyncUpdateStatus(const UpdateStatus& status);
+    void SelectAboutTab();
 
     [[nodiscard]] bool IsOpen() const noexcept { return hwnd_ != nullptr; }
 
@@ -121,7 +122,8 @@ private:
         // 关于
         OpenProjectUrl,
         CheckUpdate,
-        AutoCheckUpdate
+        AutoCheckUpdate,
+        UpdateNotifyMode
     };
 
     struct RowLayout {

@@ -11,9 +11,10 @@
 namespace tintide {
 
 struct TrayCallbacks {
-    std::function<void()> onOpenSettings; // Left-click tray icon & "设置" menu item
-    std::function<void()> onTogglePause;  // "暂停渲染 / 恢复渲染"
-    std::function<void()> onExit;         // "退出"
+    std::function<void()> onOpenSettings;       // Left-click tray icon & "设置" menu item
+    std::function<void()> onOpenUpdateSettings; // Clicking update toast notification
+    std::function<void()> onTogglePause;        // "暂停渲染 / 恢复渲染"
+    std::function<void()> onExit;               // "退出"
 };
 
 // Minimal native Win32 system tray icon (NOTIFYICON_VERSION_4) with DPI-aware
@@ -33,6 +34,7 @@ public:
     bool Rebuild();
     void SetPaused(bool paused);
     void SetAvailableUpdateVersion(const std::wstring& versionTag);
+    bool ShowUpdateNotification(const std::wstring& versionTag);
     void SetLightTheme(bool lightTheme);
     void UpdateDpi(UINT dpi);
 

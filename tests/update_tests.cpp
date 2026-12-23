@@ -201,6 +201,26 @@ void TestFailClosedReleaseRejections() {
     }
 }
 
+void TestUpdateNotificationPolicy() {
+    // No update or empty tag never notifies
+    Check(!tintide::ShouldShowUpdateNotification("once", false, "v0.2.0", "", false), "Notify: no update must not notify.");
+    Check(!tintide::ShouldShowUpdateNotification("every_launch", false, "v0.2.0", "", false), "Notify: no update must not notify.");
+    Check(!tintide::ShouldShowUpdateNotification("once", true, "", "", false), "Notify: empty tag must not notify.");
+
+    // "off" or unknown never notifies
+    Check(!tintide::ShouldShowUpdateNotification("off", true, "v0.2.0", "", false), "Notify: off mode must not notify.");
+    Check(!tintide::ShouldShowUpdateNotification("invalid", true, "v0.2.0", "", false), "Notify: invalid mode must not notify.");
+
+    // "once" notifies once per unique tag
+    Check(tintide::ShouldShowUpdateNotification("once", true, "v0.2.0", "", false), "Notify: once notifies for new tag.");
+    Check(!tintide::ShouldShowUpdateNotification("once", true, "v0.2.0", "v0.2.0", false), "Notify: once suppresses same tag.");
+    Check(tintide::ShouldShowUpdateNotification("once", true, "v0.3.0", "v0.2.0", true), "Notify: once notifies again for newer tag.");
+
+    // "every_launch" notifies once per process launch regardless of lastNotifiedTag
+    Check(tintide::ShouldShowUpdateNotification("every_launch", true, "v0.2.0", "v0.2.0", false), "Notify: every_launch notifies on new launch.");
+    Check(!tintide::ShouldShowUpdateNotification("every_launch", true, "v0.2.0", "", true), "Notify: every_launch suppresses duplicate in same launch.");
+}
+
 } // namespace
 
 int main() {
@@ -209,9 +229,10 @@ int main() {
     TestAllowedUrlsAndDigest();
     TestValidReleaseJsonParsing();
     TestFailClosedReleaseRejections();
+    TestUpdateNotificationPolicy();
 
     if (gFailures == 0) {
-        std::cout << "[PASS] All update_tests passed (5 suites).\n";
+        std::cout << "[PASS] All update_tests passed (6 suites).\n";
         return 0;
     }
     std::cerr << "[FAIL] update_tests failed with " << gFailures << " failure(s).\n";

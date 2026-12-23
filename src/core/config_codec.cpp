@@ -438,6 +438,8 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
     bool seenEnableRendering = false;
     bool seenPerformanceMode = false;
     bool seenAutoCheckUpdate = false;
+    bool seenUpdateNotifyMode = false;
+    bool seenLastNotifiedUpdateTag = false;
     bool seenEnableVerboseLogs = false;
 
     reader.SkipWhitespace();
@@ -704,6 +706,29 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
                     return result;
                 }
                 result.config.autoCheckUpdate = val;
+            } else if (key == "updateNotifyMode") {
+                seenUpdateNotifyMode = true;
+                std::string val;
+                if (!reader.ParseString(val)) {
+                    result.error = reader.Error();
+                    return result;
+                }
+                if (val == "off" || val == "once" || val == "every_launch") {
+                    result.config.updateNotifyMode = val;
+                } else {
+                    result.warnings.push_back(
+                        "Unknown updateNotifyMode '" + val + "', falling back to '" +
+                        result.config.updateNotifyMode + "'."
+                    );
+                }
+            } else if (key == "lastNotifiedUpdateTag") {
+                seenLastNotifiedUpdateTag = true;
+                std::string val;
+                if (!reader.ParseString(val)) {
+                    result.error = reader.Error();
+                    return result;
+                }
+                result.config.lastNotifiedUpdateTag = val;
             } else if (key == "enableVerboseLogs") {
                 seenEnableVerboseLogs = true;
                 bool val = false;
@@ -786,6 +811,8 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
         seenEnableRendering &&
         seenPerformanceMode &&
         seenAutoCheckUpdate &&
+        seenUpdateNotifyMode &&
+        seenLastNotifiedUpdateTag &&
         seenEnableVerboseLogs
     );
     result.ok = true;
@@ -821,6 +848,8 @@ std::string SerializeConfigJson(const AppConfig& config) {
     oss << "  \"enableRendering\": " << (config.enableRendering ? "true" : "false") << ",\n";
     oss << "  \"performanceMode\": " << EscapeJsonString(config.performanceMode) << ",\n";
     oss << "  \"autoCheckUpdate\": " << (config.autoCheckUpdate ? "true" : "false") << ",\n";
+    oss << "  \"updateNotifyMode\": " << EscapeJsonString(config.updateNotifyMode) << ",\n";
+    oss << "  \"lastNotifiedUpdateTag\": " << EscapeJsonString(config.lastNotifiedUpdateTag) << ",\n";
     oss << "  \"enableVerboseLogs\": " << (config.enableVerboseLogs ? "true" : "false") << "\n";
     oss << "}\n";
     return oss.str();

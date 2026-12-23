@@ -67,7 +67,7 @@ constexpr UINT_PTR kTimerAutoUpdateCheck = 8;
 constexpr int kMaxRemountAttempts = 25;
 constexpr UINT kQunsRecheckIntervalMs = 400;
 constexpr UINT kStartupAutoUpdateDelayMs = 15000;
-constexpr UINT kPeriodicAutoUpdateIntervalMs = 24u * 60u * 60u * 1000u;
+constexpr UINT kPeriodicAutoUpdateIntervalMs = 12u * 60u * 60u * 1000u;
 
 // Official Windows SDK GUID_CONSOLE_DISPLAY_STATE {6fe69556-704a-47a0-8f24-c28d936fda47}
 constexpr GUID kGuidConsoleDisplayState = {
@@ -278,6 +278,7 @@ struct HostContext {
     bool autoUpdateTimerArmed = false;
     bool autoUpdateInitialCheckDone = false;
     bool deferredAutoUpdateCheck = false;
+    bool updateNotifiedThisLaunch = false;
     int remountAttemptsRemaining = 0;
     bool shutdownTapOnExit = false;
     std::atomic<bool> renderRecoveryPending{false};
@@ -748,12 +749,37 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
     if (msg == kMsgUpdateStatusChanged) {
         ctx->latestUpdateStatus = ctx->updater.CurrentStatus();
-        ctx->trayIcon.SetAvailableUpdateVersion(
-            ctx->latestUpdateStatus.hasAvailableUpdate
-                ? tintide::Logger::Utf8ToWide(ctx->latestUpdateStatus.availableTagName)
-                : L""
-        );
+        const std::wstring updateTagW = ctx->latestUpdateStatus.hasAvailableUpdate
+            ? tintide::Logger::Utf8ToWide(ctx->latestUpdateStatus.availableTagName)
+            : L"";
+        ctx->trayIcon.SetAvailableUpdateVersion(updateTagW);
         ctx->settingsWindow.SyncUpdateStatus(ctx->latestUpdateStatus);
+
+        if (ctx->latestUpdateStatus.phase == tintide::UpdatePhase::UpdateAvailable &&
+            ctx->latestUpdateStatus.hasAvailableUpdate &&
+            !ctx->latestUpdateStatus.availableTagName.empty()) {
+            tintide::AppConfig cfg = (ctx->configStore != nullptr)
+                ? ctx->configStore->CurrentConfig()
+                : ctx->lastConfig;
+            if (tintide::ShouldShowUpdateNotification(
+                    cfg.updateNotifyMode,
+                    ctx->latestUpdateStatus.hasAvailableUpdate,
+                    ctx->latestUpdateStatus.availableTagName,
+                    cfg.lastNotifiedUpdateTag,
+                    ctx->updateNotifiedThisLaunch)) {
+                if (ctx->trayIcon.ShowUpdateNotification(updateTagW)) {
+                    ctx->updateNotifiedThisLaunch = true;
+                    if (cfg.updateNotifyMode == "once" &&
+                        cfg.lastNotifiedUpdateTag != ctx->latestUpdateStatus.availableTagName &&
+                        ctx->configStore != nullptr) {
+                        cfg.lastNotifiedUpdateTag = ctx->latestUpdateStatus.availableTagName;
+                        ctx->configStore->SaveToDisk(cfg);
+                        ctx->settingsWindow.SyncExternalConfig(cfg);
+                    }
+                }
+            }
+        }
+
         if (ctx->updater.ConsumeAutoLaunchPending()) {
             ctx->updater.LaunchVerifiedInstaller();
         }
@@ -1646,6 +1672,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
 
     tintide::TrayCallbacks trayCallbacks{};
     trayCallbacks.onOpenSettings = openSettingsUi;
+    trayCallbacks.onOpenUpdateSettings = [&ctx, openSettingsUi]() {
+        openSettingsUi();
+        ctx.settingsWindow.SelectAboutTab();
+    };
     trayCallbacks.onTogglePause = [hostHwnd, &ctx, &configStore]() {
         tintide::SuppressionFlags next = ctx.suppression;
         if (next.IsUserPaused()) {

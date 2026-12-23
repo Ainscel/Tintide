@@ -32,7 +32,8 @@ std::string SummarizeConfig(const AppConfig& cfg) {
         << ", fullDepth=" << cfg.submergedFullDepth
         << ", startTide=" << cfg.windowPigmentStartTide
         << ", follow=" << cfg.slopeFlowFollow
-        << ", autoUpdate=" << (cfg.autoCheckUpdate ? "on" : "off");
+        << ", autoUpdate=" << (cfg.autoCheckUpdate ? "on" : "off")
+        << ", updateNotify=" << cfg.updateNotifyMode;
     return oss.str();
 }
 

@@ -871,4 +871,23 @@ ReleaseParseResult ParseGitHubLatestReleaseJson(std::string_view jsonText) {
     return result;
 }
 
+bool ShouldShowUpdateNotification(
+    std::string_view notifyMode,
+    bool hasAvailableUpdate,
+    std::string_view availableTag,
+    std::string_view lastNotifiedTag,
+    bool notifiedThisLaunch
+) noexcept {
+    if (!hasAvailableUpdate || availableTag.empty()) {
+        return false;
+    }
+    if (notifyMode == "once") {
+        return availableTag != lastNotifiedTag;
+    }
+    if (notifyMode == "every_launch") {
+        return !notifiedThisLaunch;
+    }
+    return false;
+}
+
 } // namespace tintide

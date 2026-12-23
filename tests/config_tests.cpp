@@ -54,6 +54,8 @@ void TestDefaultRoundTrip() {
     Check(Near(res.config.windowPigmentStartTide, defaults.windowPigmentStartTide), "RoundTrip: windowPigmentStartTide mismatch.");
     Check(Near(res.config.slopeFlowFollow, defaults.slopeFlowFollow), "RoundTrip: slopeFlowFollow mismatch.");
     Check(res.config.autoCheckUpdate == defaults.autoCheckUpdate, "RoundTrip: autoCheckUpdate mismatch.");
+    Check(res.config.updateNotifyMode == defaults.updateNotifyMode, "RoundTrip: updateNotifyMode mismatch.");
+    Check(res.config.lastNotifiedUpdateTag == defaults.lastNotifiedUpdateTag, "RoundTrip: lastNotifiedUpdateTag mismatch.");
     Check(res.config.enableVerboseLogs == defaults.enableVerboseLogs, "RoundTrip: enableVerboseLogs mismatch.");
 }
 
@@ -86,6 +88,8 @@ void TestBomPartialAndLegacyPreviewIgnored() {
     Check(res.config.enableWindowDipTide, "LegacyPreview: omitted enableWindowDipTide should keep default true.");
     Check(res.config.windowDipTriggerMode == "top", "LegacyPreview: omitted windowDipTriggerMode should keep default 'top'.");
     Check(res.config.autoCheckUpdate, "LegacyPreview: omitted autoCheckUpdate should keep default true.");
+    Check(res.config.updateNotifyMode == "off", "LegacyPreview: omitted updateNotifyMode should keep default 'off'.");
+    Check(res.config.lastNotifiedUpdateTag.empty(), "LegacyPreview: omitted lastNotifiedUpdateTag should default to empty.");
     Check(!res.config.enableVerboseLogs, "LegacyPreview: omitted enableVerboseLogs should keep default false.");
 }
 
@@ -225,6 +229,32 @@ void TestMalformedAndTypeErrorsRejected() {
               "enableRendering=false round-trip failed.");
         const auto badType = tintide::ParseConfigJson(R"JSON({"enableRendering": "off"})JSON");
         Check(!badType.ok && !badType.error.empty(), "TypeError: string for enableRendering must fail.");
+    }
+    // UpdateNotifyMode & LastNotifiedUpdateTag round-trip, fallback & type check
+    {
+        for (const char* mode : {"off", "once", "every_launch"}) {
+            tintide::AppConfig cfg{};
+            cfg.updateNotifyMode = mode;
+            cfg.lastNotifiedUpdateTag = "v0.3.1";
+            const std::string json = tintide::SerializeConfigJson(cfg);
+            const auto parsed = tintide::ParseConfigJson(json);
+            Check(
+                parsed.ok &&
+                    parsed.config.updateNotifyMode == mode &&
+                    parsed.config.lastNotifiedUpdateTag == "v0.3.1" &&
+                    !parsed.hasMissingCanonicalFields,
+                "UpdateNotifyMode/lastNotifiedUpdateTag round-trip failed."
+            );
+        }
+        const auto unknownRes = tintide::ParseConfigJson(R"JSON({"updateNotifyMode": "always"})JSON");
+        Check(
+            unknownRes.ok && unknownRes.config.updateNotifyMode == "off" && !unknownRes.warnings.empty(),
+            "Unknown updateNotifyMode must fall back to 'off' with warning."
+        );
+        const auto badTypeNotify = tintide::ParseConfigJson(R"JSON({"updateNotifyMode": 1})JSON");
+        Check(!badTypeNotify.ok && !badTypeNotify.error.empty(), "TypeError: int for updateNotifyMode must fail.");
+        const auto badTypeTag = tintide::ParseConfigJson(R"JSON({"lastNotifiedUpdateTag": true})JSON");
+        Check(!badTypeTag.ok && !badTypeTag.error.empty(), "TypeError: bool for lastNotifiedUpdateTag must fail.");
     }
 }
 

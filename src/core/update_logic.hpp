@@ -66,4 +66,14 @@ struct ReleaseParseResult {
 // Strict fail-closed parser for GET /repos/Ainscel/Tintide/releases/latest JSON.
 [[nodiscard]] ReleaseParseResult ParseGitHubLatestReleaseJson(std::string_view jsonText);
 
+// Determines whether a system update notification should be displayed.
+// notifyMode: "off" (never), "once" (once per unique availableTag), or "every_launch" (once per process launch).
+[[nodiscard]] bool ShouldShowUpdateNotification(
+    std::string_view notifyMode,
+    bool hasAvailableUpdate,
+    std::string_view availableTag,
+    std::string_view lastNotifiedTag,
+    bool notifiedThisLaunch
+) noexcept;
+
 } // namespace tintide

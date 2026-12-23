@@ -517,6 +517,20 @@ void SettingsWindow::SyncUpdateStatus(const UpdateStatus& status) {
     }
 }
 
+void SettingsWindow::SelectAboutTab() {
+    if (activeTab_ == NavTab::About) {
+        return;
+    }
+    activeTab_ = NavTab::About;
+    scrollY_ = 0.0f;
+    hovered_ = {};
+    hoveredRowIndex_ = -1;
+    if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
+        RecomputeLayout();
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
 void SettingsWindow::BuildRowDescriptors() {
     rows_.clear();
     rows_.reserve(32);
@@ -658,6 +672,7 @@ void SettingsWindow::BuildRowDescriptors() {
     addAction(NavTab::About, L"项目与更新", SettingId::OpenProjectUrl, L"项目地址", L"https://github.com/Ainscel/Tintide", L"打开 GitHub", false, L"", true);
     addAction(NavTab::About, L"", SettingId::CheckUpdate, L"检查更新", L"", L"检查更新");
     addToggle(NavTab::About, L"", SettingId::AutoCheckUpdate, L"自动检查更新", L"后台静默检查新版本，仅检测是否有更新，不会自动执行更新");
+    addSeg(NavTab::About, L"", SettingId::UpdateNotifyMode, L"新版本系统通知", L"检测到新版本时是否发送 Win11 系统通知（默认不提示）", {L"不提示", L"提示一次", L"每次启动"});
 }
 
 void SettingsWindow::RecomputeLayout() {
@@ -896,6 +911,9 @@ bool SettingsWindow::IsRowVisible(const RowLayout& row) const noexcept {
         !config_.enableSnapTide && !config_.enableWindowDipTide) {
         return false;
     }
+    if (row.id == SettingId::UpdateNotifyMode && !config_.autoCheckUpdate) {
+        return false;
+    }
     return true;
 }
 
@@ -953,6 +971,7 @@ bool SettingsWindow::IsRowModified(SettingId id) const noexcept {
         case SettingId::WindowPigmentStartTide: return !NearlyEqual(config_.windowPigmentStartTide, def.windowPigmentStartTide);
         case SettingId::SlopeFlowFollow: return !NearlyEqual(config_.slopeFlowFollow, def.slopeFlowFollow);
         case SettingId::AutoCheckUpdate: return config_.autoCheckUpdate != def.autoCheckUpdate;
+        case SettingId::UpdateNotifyMode: return config_.updateNotifyMode != def.updateNotifyMode;
         default: return false;
     }
 }
@@ -1040,6 +1059,10 @@ int SettingsWindow::GetRowSegmentIndex(SettingId id) const noexcept {
         case SettingId::PerformanceMode:
             if (config_.performanceMode == "eco") return 1;
             if (config_.performanceMode == "ultra_eco") return 2;
+            return 0;
+        case SettingId::UpdateNotifyMode:
+            if (config_.updateNotifyMode == "once") return 1;
+            if (config_.updateNotifyMode == "every_launch") return 2;
             return 0;
         default:
             return 0;
@@ -1245,6 +1268,13 @@ void SettingsWindow::ApplySegmentClick(int rowIndex, int segmentIndex) {
             config_.performanceMode = target;
             break;
         }
+        case SettingId::UpdateNotifyMode: {
+            static constexpr const char* kNotifyModes[3] = {"off", "once", "every_launch"};
+            const std::string target = kNotifyModes[std::clamp(segmentIndex, 0, 2)];
+            changed = (config_.updateNotifyMode != target);
+            config_.updateNotifyMode = target;
+            break;
+        }
         default:
             return;
     }
@@ -1300,6 +1330,7 @@ void SettingsWindow::ApplyToggleClick(int rowIndex) {
             break;
         case SettingId::AutoCheckUpdate:
             config_.autoCheckUpdate = !config_.autoCheckUpdate;
+            RecomputeLayout();
             break;
         default:
             return;
@@ -1396,12 +1427,14 @@ void SettingsWindow::ResetSingleSetting(SettingId id) {
         case SettingId::PerformanceMode: config_.performanceMode = def.performanceMode; break;
         case SettingId::EnableVerboseLogs: config_.enableVerboseLogs = def.enableVerboseLogs; break;
         case SettingId::AutoCheckUpdate: config_.autoCheckUpdate = def.autoCheckUpdate; break;
+        case SettingId::UpdateNotifyMode: config_.updateNotifyMode = def.updateNotifyMode; break;
         default: break;
     }
     if (id == SettingId::ColorMode ||
         id == SettingId::EnableShoreline ||
         id == SettingId::EnableSnapTide ||
-        id == SettingId::EnableWindowDipTide) {
+        id == SettingId::EnableWindowDipTide ||
+        id == SettingId::AutoCheckUpdate) {
         RecomputeLayout();
     }
     NotifyPreviewAndScheduleSave(true);
@@ -1409,7 +1442,9 @@ void SettingsWindow::ResetSingleSetting(SettingId id) {
 }
 
 void SettingsWindow::ResetAllSettings() {
+    const std::string preservedNotifiedTag = config_.lastNotifiedUpdateTag;
     config_ = AppConfig{};
+    config_.lastNotifiedUpdateTag = preservedNotifiedTag;
     if (autoStartEnabled_ && callbacks_.onSetAutoStart) {
         if (callbacks_.onSetAutoStart(false)) {
             autoStartEnabled_ = false;

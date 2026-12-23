@@ -281,6 +281,20 @@ void CopyTipText(NOTIFYICONDATAW& nid, const wchar_t* text) noexcept {
     nid.szTip[i] = L'\0';
 }
 
+template <std::size_t N>
+void CopyWideText(wchar_t (&dst)[N], const wchar_t* src) noexcept {
+    if (src == nullptr) {
+        dst[0] = L'\0';
+        return;
+    }
+    std::size_t i = 0;
+    while (i + 1 < N && src[i] != L'\0') {
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = L'\0';
+}
+
 } // namespace
 
 bool TrayIcon::Initialize(HWND hostHwnd, UINT callbackMsg, UINT dpi, bool lightTheme, TrayCallbacks callbacks) {
@@ -438,6 +452,40 @@ void TrayIcon::SetAvailableUpdateVersion(const std::wstring& versionTag) {
     UpdateShellIconAndTip();
 }
 
+bool TrayIcon::ShowUpdateNotification(const std::wstring& versionTag) {
+    if (!installed_ || hostHwnd_ == nullptr || versionTag.empty()) {
+        return false;
+    }
+
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hostHwnd_;
+    nid.uID = kTrayIconId;
+    nid.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP | NIF_INFO;
+    nid.hIcon = paused_
+        ? (pausedIcon_ ? pausedIcon_.Get() : ::LoadIconW(nullptr, IDI_APPLICATION))
+        : (activeIcon_ ? activeIcon_.Get() : ::LoadIconW(nullptr, IDI_APPLICATION));
+    const std::wstring tipText = BuildTooltipText();
+    CopyTipText(nid, tipText.c_str());
+
+    const std::wstring title = L"Tintide 发现新版本";
+    const std::wstring body = L"新版本 " + versionTag + L" 已发布，点击前往「关于」页面一键更新。";
+    CopyWideText(nid.szInfoTitle, title.c_str());
+    CopyWideText(nid.szInfo, body.c_str());
+    nid.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+
+    if (!::Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+        LogWarn(
+            "Tray",
+            "Shell_NotifyIconW(NIM_MODIFY, NIF_INFO) failed for update notification " +
+                Logger::WideToUtf8(versionTag) + ": " + Logger::FormatWin32Error(::GetLastError())
+        );
+        return false;
+    }
+    LogInfo("Tray", "Displayed system update notification for " + Logger::WideToUtf8(versionTag) + ".");
+    return true;
+}
+
 void TrayIcon::SetLightTheme(bool lightTheme) {
     lightTheme_ = lightTheme;
 }
@@ -465,6 +513,15 @@ bool TrayIcon::HandleCallbackMessage(WPARAM wParam, LPARAM lParam) {
         case NIN_KEYSELECT: {
             popupMenu_.Dismiss();
             if (callbacks_.onOpenSettings) {
+                callbacks_.onOpenSettings();
+            }
+            return true;
+        }
+        case NIN_BALLOONUSERCLICK: {
+            popupMenu_.Dismiss();
+            if (callbacks_.onOpenUpdateSettings) {
+                callbacks_.onOpenUpdateSettings();
+            } else if (callbacks_.onOpenSettings) {
                 callbacks_.onOpenSettings();
             }
             return true;

@@ -29,7 +29,9 @@ struct AppConfig {
     float slopeFlowFollow = 0.96f;            // [0.20, 1.00] stream compression/bending conformance along water contour
     bool enableRendering = true;              // Master toggle: false => pure transparent taskbar mode (0 fps sleep)
     std::string performanceMode = "smooth";   // "smooth" (60/30 fps) | "eco" (30/20 fps) | "ultra_eco" (15/15 fps)
-    bool autoCheckUpdate = true;              // Startup (15s) + every 24h silent GitHub Releases check
+    bool autoCheckUpdate = true;              // Startup (15s) + every 12h silent GitHub Releases check
+    std::string updateNotifyMode = "off";     // "off" | "once" | "every_launch"
+    std::string lastNotifiedUpdateTag;        // Last tag notified when updateNotifyMode == "once"
     bool enableVerboseLogs = false;           // Record high-frequency DEBUG diagnostics when enabled
 };
 
