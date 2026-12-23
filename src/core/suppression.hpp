@@ -15,13 +15,14 @@ struct SuppressionFlags {
     bool displayOff = false;
     bool systemSuspended = false;
     bool userPaused = false;
+    bool renderingDisabled = false;
 
     [[nodiscard]] bool IsDisplayFrozen() const noexcept {
         return fullscreenOrQuns || sessionLocked || displayOff || systemSuspended;
     }
 
     [[nodiscard]] bool IsUserPaused() const noexcept {
-        return userPaused;
+        return userPaused || renderingDisabled;
     }
 
     [[nodiscard]] bool Any() const noexcept {
@@ -29,7 +30,7 @@ struct SuppressionFlags {
     }
 
     [[nodiscard]] bool NeedsQunsRecheck() const noexcept {
-        return fullscreenOrQuns && !sessionLocked && !displayOff && !systemSuspended && !userPaused;
+        return fullscreenOrQuns && !sessionLocked && !displayOff && !systemSuspended && !IsUserPaused();
     }
 
     [[nodiscard]] bool operator==(const SuppressionFlags&) const noexcept = default;
@@ -65,6 +66,9 @@ struct SuppressionFlags {
             }
             out += tag;
         };
+        if (renderingDisabled) {
+            append("renderingDisabled");
+        }
         if (userPaused) {
             append("userPaused");
         }

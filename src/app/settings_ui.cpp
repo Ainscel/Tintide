@@ -647,6 +647,7 @@ void SettingsWindow::BuildRowDescriptors() {
 
     // 4. 系统设置
     addToggle(NavTab::System, L"常规", SettingId::AutoStart, L"开机自动启动", L"登录 Windows 时自动在后台启动");
+    addToggle(NavTab::System, L"", SettingId::EnableRendering, L"启用河流渲染", L"关闭后停止颜料河渲染与取色，仅保持任务栏全透明（0% GPU 占用）");
     addSeg(NavTab::System, L"", SettingId::PerformanceMode, L"性能与帧率模式", L"流畅：交互 60 / 静息 30 fps；节能：交互 30 / 静息 20 fps；超级节能：15 fps", {L"流畅", L"节能", L"超级节能"});
     addAction(NavTab::System, L"配置与日志", SettingId::OpenConfig, L"配置文件", L"直接编辑 config.json，保存后立即生效", L"打开文件");
     addAction(NavTab::System, L"", SettingId::OpenLogs, L"运行日志", L"查看程序运行与排错日志所在文件夹", L"打开目录");
@@ -942,6 +943,7 @@ bool SettingsWindow::IsRowModified(SettingId id) const noexcept {
         case SettingId::EnableBowWave: return config_.enableBowWave != def.enableBowWave;
         case SettingId::TrayReadabilityMode: return config_.trayReadabilityMode != def.trayReadabilityMode;
         case SettingId::AutoStart: return autoStartEnabled_ != false;
+        case SettingId::EnableRendering: return config_.enableRendering != def.enableRendering;
         case SettingId::PerformanceMode: return config_.performanceMode != def.performanceMode;
         case SettingId::EnableVerboseLogs: return config_.enableVerboseLogs != def.enableVerboseLogs;
         case SettingId::WallpaperSampleAboveTaskbar: return config_.wallpaperSampleAboveTaskbar != def.wallpaperSampleAboveTaskbar;
@@ -1051,6 +1053,7 @@ bool SettingsWindow::GetRowToggleValue(SettingId id) const noexcept {
         case SettingId::EnableWindowDipTide: return config_.enableWindowDipTide;
         case SettingId::EnableBowWave: return config_.enableBowWave;
         case SettingId::AutoStart: return autoStartEnabled_;
+        case SettingId::EnableRendering: return config_.enableRendering;
         case SettingId::EnableVerboseLogs: return config_.enableVerboseLogs;
         case SettingId::AutoCheckUpdate: return config_.autoCheckUpdate;
         default: return false;
@@ -1289,6 +1292,9 @@ void SettingsWindow::ApplyToggleClick(int rowIndex) {
         case SettingId::EnableBowWave:
             config_.enableBowWave = !config_.enableBowWave;
             break;
+        case SettingId::EnableRendering:
+            config_.enableRendering = !config_.enableRendering;
+            break;
         case SettingId::EnableVerboseLogs:
             config_.enableVerboseLogs = !config_.enableVerboseLogs;
             break;
@@ -1386,6 +1392,7 @@ void SettingsWindow::ResetSingleSetting(SettingId id) {
         case SettingId::SubmergedFullDepth: config_.submergedFullDepth = def.submergedFullDepth; break;
         case SettingId::WindowPigmentStartTide: config_.windowPigmentStartTide = def.windowPigmentStartTide; break;
         case SettingId::SlopeFlowFollow: config_.slopeFlowFollow = def.slopeFlowFollow; break;
+        case SettingId::EnableRendering: config_.enableRendering = def.enableRendering; break;
         case SettingId::PerformanceMode: config_.performanceMode = def.performanceMode; break;
         case SettingId::EnableVerboseLogs: config_.enableVerboseLogs = def.enableVerboseLogs; break;
         case SettingId::AutoCheckUpdate: config_.autoCheckUpdate = def.autoCheckUpdate; break;

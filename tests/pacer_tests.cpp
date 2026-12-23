@@ -231,6 +231,15 @@ void TestSuppressionFlagsAggregation() {
     EXPECT_TRUE(flags.IsDisplayFrozen());
     EXPECT_TRUE(flags.DescribeReasons() == "systemSuspended");
     EXPECT_TRUE(flags.DescribeFrozenReasons() == "systemSuspended");
+
+    // Permanent renderingDisabled behaves like user-pause (smooth drain + 0 fps transparent sleep)
+    flags.systemSuspended = false;
+    flags.renderingDisabled = true;
+    EXPECT_TRUE(flags.Any());
+    EXPECT_TRUE(!flags.IsDisplayFrozen());
+    EXPECT_TRUE(flags.IsUserPaused());
+    EXPECT_TRUE(!flags.NeedsQunsRecheck());
+    EXPECT_TRUE(flags.DescribeReasons() == "renderingDisabled");
 }
 
 void TestPerformanceModesMultiVBlankPacing() {

@@ -112,6 +112,7 @@ private:
         SubmergedFullDepth,
         // 系统设置
         AutoStart,
+        EnableRendering,
         PerformanceMode,
         OpenConfig,
         OpenLogs,

@@ -215,6 +215,17 @@ void TestMalformedAndTypeErrorsRejected() {
         Check(unknownRes.ok && unknownRes.config.performanceMode == "smooth" && !unknownRes.warnings.empty(),
               "Unknown performanceMode must fall back to smooth with warning.");
     }
+    // EnableRendering round-trip & type check
+    {
+        tintide::AppConfig cfg{};
+        cfg.enableRendering = false;
+        const std::string json = tintide::SerializeConfigJson(cfg);
+        const auto parsed = tintide::ParseConfigJson(json);
+        Check(parsed.ok && !parsed.config.enableRendering && !parsed.hasMissingCanonicalFields,
+              "enableRendering=false round-trip failed.");
+        const auto badType = tintide::ParseConfigJson(R"JSON({"enableRendering": "off"})JSON");
+        Check(!badType.ok && !badType.error.empty(), "TypeError: string for enableRendering must fail.");
+    }
 }
 
 } // namespace

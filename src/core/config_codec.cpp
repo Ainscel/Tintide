@@ -435,6 +435,7 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
     bool seenSubmergedFullDepth = false;
     bool seenWindowPigmentStartTide = false;
     bool seenSlopeFlowFollow = false;
+    bool seenEnableRendering = false;
     bool seenPerformanceMode = false;
     bool seenAutoCheckUpdate = false;
     bool seenEnableVerboseLogs = false;
@@ -672,6 +673,14 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
                     return result;
                 }
                 result.config.slopeFlowFollow = ClampWithWarning(val, 0.20f, 1.00f, "slopeFlowFollow", result.warnings);
+            } else if (key == "enableRendering") {
+                seenEnableRendering = true;
+                bool val = true;
+                if (!reader.ParseBool(val)) {
+                    result.error = reader.Error();
+                    return result;
+                }
+                result.config.enableRendering = val;
             } else if (key == "performanceMode") {
                 seenPerformanceMode = true;
                 std::string val;
@@ -774,6 +783,7 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
         seenSubmergedFullDepth &&
         seenWindowPigmentStartTide &&
         seenSlopeFlowFollow &&
+        seenEnableRendering &&
         seenPerformanceMode &&
         seenAutoCheckUpdate &&
         seenEnableVerboseLogs
@@ -808,6 +818,7 @@ std::string SerializeConfigJson(const AppConfig& config) {
     oss << "  \"submergedFullDepth\": " << config.submergedFullDepth << ",\n";
     oss << "  \"windowPigmentStartTide\": " << config.windowPigmentStartTide << ",\n";
     oss << "  \"slopeFlowFollow\": " << config.slopeFlowFollow << ",\n";
+    oss << "  \"enableRendering\": " << (config.enableRendering ? "true" : "false") << ",\n";
     oss << "  \"performanceMode\": " << EscapeJsonString(config.performanceMode) << ",\n";
     oss << "  \"autoCheckUpdate\": " << (config.autoCheckUpdate ? "true" : "false") << ",\n";
     oss << "  \"enableVerboseLogs\": " << (config.enableVerboseLogs ? "true" : "false") << "\n";

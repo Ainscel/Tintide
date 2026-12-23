@@ -725,6 +725,23 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             ctx->settingsWindow.SyncExternalConfig(latestCfg);
             SyncTrayShadow(*ctx);
             SyncAutoUpdateTimer(hwnd, *ctx, latestCfg.autoCheckUpdate);
+
+            const bool wantDisabled = !latestCfg.enableRendering;
+            if (wantDisabled != ctx->suppression.renderingDisabled) {
+                tintide::SuppressionFlags next = ctx->suppression;
+                next.renderingDisabled = wantDisabled;
+                if (!wantDisabled) {
+                    next.userPaused = false;
+                }
+                ctx->trayIcon.SetPaused(next.IsUserPaused());
+                tintide::LogInfo(
+                    "Main",
+                    wantDisabled
+                        ? "Master rendering disabled from settings (pure transparent taskbar mode)."
+                        : "Master rendering re-enabled from settings."
+                );
+                ApplySuppressionUpdate(hwnd, *ctx, next, !next.IsUserPaused());
+            }
         }
         return 0;
     }
@@ -1557,6 +1574,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         SyncTrayShadow(ctx);
     }
 
+    // Apply persisted master rendering switch before starting color sampler & render loop
+    ctx.suppression.renderingDisabled = !configStore.CurrentConfig().enableRendering;
+    if (ctx.suppression.renderingDisabled) {
+        tintide::LogInfo("Main", "Starting in pure transparent taskbar mode (enableRendering=false).");
+    }
+
     // Start live MTA color sampler (WIC static wallpaper + borderless WGC dynamic wallpaper & active window)
     ctx.colorSampler.Start([hostHwnd, &ctx](const tintide::sensors::LiveColorUpdate& update) {
         {
@@ -1623,12 +1646,28 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
 
     tintide::TrayCallbacks trayCallbacks{};
     trayCallbacks.onOpenSettings = openSettingsUi;
-    trayCallbacks.onTogglePause = [hostHwnd, &ctx]() {
+    trayCallbacks.onTogglePause = [hostHwnd, &ctx, &configStore]() {
         tintide::SuppressionFlags next = ctx.suppression;
-        next.userPaused = !next.userPaused;
-        ctx.trayIcon.SetPaused(next.userPaused);
-        tintide::LogInfo("Main", next.userPaused ? "User paused Tintide from tray menu." : "User resumed Tintide from tray menu.");
-        ApplySuppressionUpdate(hostHwnd, ctx, next, !next.userPaused);
+        if (next.IsUserPaused()) {
+            next.userPaused = false;
+            if (next.renderingDisabled) {
+                next.renderingDisabled = false;
+                tintide::AppConfig cfg = configStore.CurrentConfig();
+                if (!cfg.enableRendering) {
+                    cfg.enableRendering = true;
+                    configStore.SaveToDisk(cfg);
+                    ctx.settingsWindow.SyncExternalConfig(cfg);
+                }
+            }
+            ctx.trayIcon.SetPaused(false);
+            tintide::LogInfo("Main", "User resumed Tintide from tray menu.");
+            ApplySuppressionUpdate(hostHwnd, ctx, next, true);
+        } else {
+            next.userPaused = true;
+            ctx.trayIcon.SetPaused(true);
+            tintide::LogInfo("Main", "User paused Tintide from tray menu.");
+            ApplySuppressionUpdate(hostHwnd, ctx, next, false);
+        }
     };
     trayCallbacks.onExit = []() {
         tintide::LogInfo("Main", "User clicked Exit from tray menu.");
@@ -1641,6 +1680,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         ctx.themeSensor.IsLightTheme(),
         std::move(trayCallbacks)
     );
+    if (ctx.suppression.IsUserPaused()) {
+        ctx.trayIcon.SetPaused(true);
+    }
 
     ctx.updater.Start(hostHwnd, kMsgUpdateStatusChanged);
     SyncAutoUpdateTimer(hostHwnd, ctx, initialConfig.autoCheckUpdate);
