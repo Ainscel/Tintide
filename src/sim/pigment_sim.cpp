@@ -551,19 +551,17 @@ void PigmentSim::StepSecondary(
         dualSplitWeight_ = std::max(0.0f, dualSplitWeight_ - safeDt * weightRate);
     }
 
-    // Symmetric exponentially damped inflection glide (independent of hasLiveOutgoing so exit starts
+    // Strictly time-reversal-symmetric inflection progress (independent of hasLiveOutgoing so exit starts
     // flowing back to row 1 immediately alongside right-pane wash-out instead of waiting and snapping):
-    // - Enter split (0 -> 1): glides right-to-left from screen right edge to splitBoundaryX.
-    // - Exit  split (1 -> 0): glides left-to-right from splitBoundaryX off the right edge at the exact same pace.
+    // - Enter split (0 -> 1) and Exit split (1 -> 0) advance at the exact same linear rate.
+    // - river.hlsl maps dualSplitDive through a spatial exponential curve so both directions are slowest
+    //   near splitBoundaryX and return to normal flow speed toward the right edge.
     const float targetDive = dualSplitActive ? 1.0f : 0.0f;
-    if (safeDt > 0.0f) {
-        const float diveSpeedFactor = (0.72f + flowSpeed) / laziness;
-        const float diveTau = 1.05f / diveSpeedFactor;
-        const float diveAlpha = 1.0f - std::exp(-safeDt / diveTau);
-        dualSplitDive_ += (targetDive - dualSplitDive_) * diveAlpha;
-        if (std::abs(targetDive - dualSplitDive_) <= 0.003f) {
-            dualSplitDive_ = targetDive;
-        }
+    const float diveRate = ((0.72f + flowSpeed) / laziness) / 3.0f;
+    if (targetDive > dualSplitDive_) {
+        dualSplitDive_ = std::min(1.0f, dualSplitDive_ + safeDt * diveRate);
+    } else if (targetDive < dualSplitDive_) {
+        dualSplitDive_ = std::max(0.0f, dualSplitDive_ - safeDt * diveRate);
     }
 
     outFrame.secondaryLayers = layers_;

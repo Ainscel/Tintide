@@ -1041,30 +1041,15 @@ void TestDualSplitSecondaryPigmentSlotIndependenceAndTransitions() {
     TINTIDE_EXPECT(frame.targetFpsTier == tintide::FrameRateTier::Active60Fps);
     AssertFrameFiniteAndBounded(frame);
 
-    // Verify exponential deceleration: inflection glides slower and slower as it nears splitX
-    const float diveStart = frame.dualSplitDive;
+    // Verify linear symmetric progress (shader applies spatial exponential curve so both directions are slowest near splitX)
+    const float diveAfter1FrameEnter = frame.dualSplitDive;
     for (int i = 0; i < 60; ++i) {
         primary.Step(1.0f / 60.0f, cfg, frame);
         secondary.StepSecondary(1.0f / 60.0f, cfg, true, 0.60f, frame);
     }
-    const float dive1s = frame.dualSplitDive;
-    for (int i = 0; i < 60; ++i) {
-        primary.Step(1.0f / 60.0f, cfg, frame);
-        secondary.StepSecondary(1.0f / 60.0f, cfg, true, 0.60f, frame);
-    }
-    const float dive2s = frame.dualSplitDive;
-    for (int i = 0; i < 60; ++i) {
-        primary.Step(1.0f / 60.0f, cfg, frame);
-        secondary.StepSecondary(1.0f / 60.0f, cfg, true, 0.60f, frame);
-    }
-    const float dive3s = frame.dualSplitDive;
-    const float step1 = dive1s - diveStart;
-    const float step2 = dive2s - dive1s;
-    const float step3 = dive3s - dive2s;
-    TINTIDE_EXPECT(step1 > step2 && step2 > step3 && step3 > 0.01f);
-    TINTIDE_EXPECT(dive3s > 0.90f && dive3s < 0.99f);
+    TINTIDE_EXPECT(frame.dualSplitDive > 0.25f && frame.dualSplitDive < 0.45f);
 
-    for (int i = 0; i < 240; ++i) {
+    for (int i = 0; i < 150; ++i) {
         frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
         primary.Step(1.0f / 60.0f, cfg, frame);
         secondary.StepSecondary(1.0f / 60.0f, cfg, true, 0.60f, frame);
@@ -1098,22 +1083,22 @@ void TestDualSplitSecondaryPigmentSlotIndependenceAndTransitions() {
     TINTIDE_EXPECT(frame.splitBoundaryX < 0.60f && frame.splitBoundaryX > 0.45f);
 
     // 4. Exit dual split while primary remains maximized: secondary washes out cleanly while holding dualSplitWeight > 0,
-    //    and dualSplitDive immediately begins gliding back toward 0 in sync with wash-out (no post-washout snap).
+    //    and dualSplitDive immediately begins gliding back toward 0 at the exact same symmetric rate as enter.
     secondary.StepSecondary(1.0f / 60.0f, cfg, false, 0.40f, frame);
     TINTIDE_EXPECT(frame.secPigmentInT == 0.0f);
     TINTIDE_EXPECT(frame.secPigmentOutPeak >= 0.99f);
     TINTIDE_EXPECT(!frame.secPigmentOutUseLiveMask);
     TINTIDE_EXPECT(frame.dualSplitWeight > 0.90f);
-    TINTIDE_EXPECT(frame.dualSplitDive < 0.995f);
+    TINTIDE_EXPECT(std::abs((1.0f - frame.dualSplitDive) - diveAfter1FrameEnter) < 1e-4f);
 
     for (int i = 0; i < 15; ++i) {
         primary.Step(1.0f / 60.0f, cfg, frame);
         secondary.StepSecondary(1.0f / 60.0f, cfg, false, 0.40f, frame);
     }
     TINTIDE_EXPECT(frame.dualSplitWeight > 0.90f);
-    TINTIDE_EXPECT(frame.dualSplitDive > 0.15f && frame.dualSplitDive < 0.90f);
+    TINTIDE_EXPECT(frame.dualSplitDive > 0.80f && frame.dualSplitDive < 0.96f);
 
-    for (int i = 0; i < 420; ++i) {
+    for (int i = 0; i < 210; ++i) {
         frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
         primary.Step(1.0f / 60.0f, cfg, frame);
         secondary.StepSecondary(1.0f / 60.0f, cfg, false, 0.40f, frame);
