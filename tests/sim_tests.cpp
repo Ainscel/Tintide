@@ -1113,7 +1113,7 @@ void TestDualSplitSecondaryPigmentSlotIndependenceAndTransitions() {
     TINTIDE_EXPECT(frame.dualSplitWeight > 0.90f);
     TINTIDE_EXPECT(frame.dualSplitDive > 0.15f && frame.dualSplitDive < 0.90f);
 
-    for (int i = 0; i < 300; ++i) {
+    for (int i = 0; i < 420; ++i) {
         frame.targetFpsTier = tintide::FrameRateTier::Calm30Fps;
         primary.Step(1.0f / 60.0f, cfg, frame);
         secondary.StepSecondary(1.0f / 60.0f, cfg, false, 0.40f, frame);
