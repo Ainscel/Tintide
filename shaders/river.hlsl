@@ -193,7 +193,9 @@ float LongStream(
             float taper = taperIn * taperOut;
 
             float md = abs(uv.x - u_mouseX);
-            float stir = exp(-md * md * 20.0f) * u_mouseE * 0.045f * sin(uv.x * 8.0f - tFlow + wavePhase);
+            float stir = (u_mouseE > 0.0001f)
+                ? (exp(-md * md * 20.0f) * u_mouseE * 0.045f * sin(uv.x * 8.0f - tFlow + wavePhase))
+                : 0.0f;
 
             float xRad = uv.x * 6.28318f;
             float undul = 0.66f * sin(xRad * waveFreq - tFlow * flowRate + wavePhase)
@@ -205,7 +207,6 @@ float LongStream(
 
             float cy = baseY * surfScale + ampY * ampScale * undul + stir;
 
-            float innerFlow = 0.78f + 0.22f * ValueNoise(float2(uv.x * 5.6f - tFlow * flowRate * 0.65f, uv.y * 2.2f + wavePhase));
             float widthMod  = 0.72f + 0.28f * sin(xRad * (waveFreq * 0.85f) - tFlow * flowRate * 0.9f + wavePhase + 1.2f);
 
             // Narrow filament width super-linearly before fading opacity so thinning streams dissolve gracefully.
@@ -216,18 +217,21 @@ float LongStream(
                 float feather = (halfW * 0.90f + 0.018f * surfScale * (0.35f + 0.65f * thinFactor)) * u_streamFeatherMul;
                 float bodyEdge0 = max(0.0f, halfW - feather * 0.52f);
                 float bodyEdge1 = max(bodyEdge0 + 0.001f, halfW + feather);
-                float body = 1.0f - SafeSmoothstep(bodyEdge0, bodyEdge1, dist);
-
                 float haloRadius = halfW + feather * 0.46f;
-                float halo = exp(-(dist * dist) / max(0.0004f, haloRadius * haloRadius * 1.25f));
+                float maxReach = max(bodyEdge1, haloRadius * 3.0f);
+                if (dist < maxReach) {
+                    float innerFlow = 0.78f + 0.22f * ValueNoise(float2(uv.x * 5.6f - tFlow * flowRate * 0.65f, uv.y * 2.2f + wavePhase));
+                    float body = 1.0f - SafeSmoothstep(bodyEdge0, bodyEdge1, dist);
+                    float halo = exp(-(dist * dist) / max(0.0004f, haloRadius * haloRadius * 1.25f));
 
-                result = saturate(
-                    lerp(body, halo, u_streamHaloMix) *
-                    innerFlow *
-                    taper *
-                    SafeSmoothstep(0.0f, 0.30f, layerLift) *
-                    SafeSmoothstep(0.0f, 0.20f, widthScale)
-                );
+                    result = saturate(
+                        lerp(body, halo, u_streamHaloMix) *
+                        innerFlow *
+                        taper *
+                        SafeSmoothstep(0.0f, 0.30f, layerLift) *
+                        SafeSmoothstep(0.0f, 0.20f, widthScale)
+                    );
+                }
             }
         }
     }
