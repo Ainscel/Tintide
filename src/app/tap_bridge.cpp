@@ -477,7 +477,12 @@ bool TapBridge::EnsureAllApplicationPackagesRxAcl(
     return true;
 }
 
-ProbeResult TapBridge::RunReadOnlyProbe(const std::filesystem::path& exeDir) {
+ProbeResult TapBridge::RunReadOnlyProbe(
+    const std::filesystem::path& exeDir,
+    const wchar_t* initData
+) {
+    const wchar_t* effectiveInitData =
+        (initData != nullptr && initData[0] != L'\0') ? initData : tap::kProbeInitPrefix;
     ProbeResult result{};
     result.tapDllPath = exeDir / tap::kTapDllFileName;
     result.tapLogPath = GetTapLogPath();
@@ -505,7 +510,7 @@ ProbeResult TapBridge::RunReadOnlyProbe(const std::filesystem::path& exeDir) {
     result.aclVerified = stagedAclOk;
     HRESULT hr = E_FAIL;
     std::string endpoint;
-    result.injected = InjectTapDll(metrics.explorerPid, stagedDll, tap::kProbeInitPrefix, hr, endpoint);
+    result.injected = InjectTapDll(metrics.explorerPid, stagedDll, effectiveInitData, hr, endpoint);
     result.hresult = hr;
     result.endpointUsed = endpoint;
     return result;

@@ -18,6 +18,7 @@ inline constexpr CLSID kTintideTapClsid = {
 inline constexpr wchar_t kTapDllFileName[] = L"Tintide.TaskbarTap.dll";
 inline constexpr wchar_t kTapLogFileName[] = L"tintide_tap.log";
 inline constexpr wchar_t kProbeInitPrefix[] = L"probe";
+inline constexpr wchar_t kProbeRescanInitPrefix[] = L"probe-rescan";
 inline constexpr wchar_t kServeInitPrefix[] = L"serve:";
 inline constexpr wchar_t kLegacyTapServerPipePrefix[] = L"\\\\.\\pipe\\TintideTapServer_";
 inline constexpr wchar_t kTapServerPipePrefix[] = L"\\\\.\\pipe\\TintideTapServerV2_";

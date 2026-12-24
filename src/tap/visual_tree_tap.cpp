@@ -232,6 +232,9 @@ HRESULT STDMETHODCALLTYPE VisualTreeTap::SetSite(IUnknown* pUnkSite) noexcept {
             std::ostringstream oss;
             oss << "TAP mode = PersistentServe (dllHash=0x" << std::hex << dllHash_ << ").";
             log.Info(oss.str());
+        } else if (initDataStr == "probe-rescan") {
+            mode_ = Mode::ReadOnlyRescanProbe;
+            log.Info("TAP mode = ReadOnlyRescanProbe (same-UI-thread repeated Advise/Unadvise verification).");
         } else {
             mode_ = Mode::ReadOnlyProbe;
             log.Info("TAP mode = ReadOnlyProbe.");
@@ -239,6 +242,64 @@ HRESULT STDMETHODCALLTYPE VisualTreeTap::SetSite(IUnknown* pUnkSite) noexcept {
 
         stopRequested_.store(false);
         shutdownRequested_.store(false);
+
+        if (mode_ == Mode::ReadOnlyRescanProbe) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                xamlDiagnostics_ = diag;
+                visualTreeService_ = vts3;
+                taskbarDispatcher_ = nullptr;
+            }
+
+            // Pass 1 on SetSite (XAML UI) thread.
+            RunRescanProbePassOnUiThread(1);
+
+            winrt::Windows::UI::Core::CoreDispatcher dispatcher{nullptr};
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                dispatcher = taskbarDispatcher_;
+            }
+            if (!dispatcher) {
+                log.Warn("[RescanProbe] No CoreDispatcher resolved in Pass 1; cleaning up immediately.");
+                xamlDiagnostics_ = nullptr;
+                visualTreeService_ = nullptr;
+                return S_OK;
+            }
+
+            // Schedule Pass 2 (+1000ms) and Pass 3 (+2000ms) back onto the EXACT same UI thread,
+            // then release vts3/diag on UI thread after Pass 3.
+            winrt::com_ptr<VisualTreeTap> selfKeepAlive;
+            selfKeepAlive.copy_from(this);
+            std::thread([selfKeepAlive, dispatcher]() {
+                for (int pass = 2; pass <= 3; ++pass) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+                    if (selfKeepAlive->stopRequested_.load()) {
+                        return;
+                    }
+                    dispatcher.RunAsync(
+                        winrt::Windows::UI::Core::CoreDispatcherPriority::Normal,
+                        winrt::Windows::UI::Core::DispatchedHandler([selfKeepAlive, pass]() {
+                            selfKeepAlive->RunRescanProbePassOnUiThread(pass);
+                            if (pass == 3) {
+                                selfKeepAlive->visualTreeService_ = nullptr;
+                                selfKeepAlive->xamlDiagnostics_ = nullptr;
+                                selfKeepAlive->slots_.clear();
+                                {
+                                    std::lock_guard<std::mutex> lock(selfKeepAlive->mutex_);
+                                    selfKeepAlive->taskbarDispatcher_ = nullptr;
+                                    selfKeepAlive->readySlotKeys_.clear();
+                                }
+                                TapLogger::Instance().Info(
+                                    "[RescanProbe] Pass 3 complete; released vts3/diag cleanly on UI thread."
+                                );
+                            }
+                        })
+                    );
+                }
+            }).detach();
+
+            return S_OK;
+        }
 
         if (mode_ == Mode::PersistentServe) {
             {
@@ -365,8 +426,11 @@ HRESULT STDMETHODCALLTYPE VisualTreeTap::OnVisualTreeChange(
     VisualMutationType mutationType
 ) noexcept {
     try {
-        if (mode_ == Mode::PersistentServe) {
+        if (mode_ == Mode::PersistentServe || mode_ == Mode::ReadOnlyRescanProbe) {
             // HARD SAFETY: Pure C++ handle bookkeeping ONLY — ZERO COM/WinRT calls inside callback.
+            if (mode_ == Mode::ReadOnlyRescanProbe) {
+                rescanEventCount_.fetch_add(1, std::memory_order_relaxed);
+            }
             if (mutationType == VisualMutationType::Remove) {
                 return S_OK;
             }
@@ -620,6 +684,69 @@ bool VisualTreeTap::ResolveCapturedTargetsAfterScan(IXamlDiagnostics* diag) noex
     } catch (...) {
         TapLogger::Instance().Error("ResolveCapturedTargetsAfterScan unknown exception.");
         return false;
+    }
+}
+
+void VisualTreeTap::RunRescanProbePassOnUiThread(int passIndex) noexcept {
+    try {
+        auto& log = TapLogger::Instance();
+        LARGE_INTEGER startQpc{};
+        ::QueryPerformanceCounter(&startQpc);
+
+        if (!visualTreeService_ || !xamlDiagnostics_) {
+            log.Warn("[RescanProbe] Pass " + std::to_string(passIndex) + ": vts3 or diag is null.");
+            return;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            parentMap_.clear();
+            scannedBackgroundControls_.clear();
+            scannedBackgroundFills_.clear();
+            scannedBackgroundStrokes_.clear();
+            scannedSystemTrayFrames_.clear();
+        }
+        rescanEventCount_.store(0, std::memory_order_relaxed);
+
+        const HRESULT hrAdvise = visualTreeService_->AdviseVisualTreeChange(this);
+        const std::uint32_t events = rescanEventCount_.load(std::memory_order_relaxed);
+        const bool resolvedOk = SUCCEEDED(hrAdvise) && ResolveCapturedTargetsAfterScan(xamlDiagnostics_.get());
+        const HRESULT hrUnadvise = SUCCEEDED(hrAdvise)
+            ? visualTreeService_->UnadviseVisualTreeChange(this)
+            : S_OK;
+
+        const double elapsedMs = ElapsedMsSinceQpc(startQpc.QuadPart);
+        std::size_t slotCount = slots_.size();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            parentMap_.clear();
+            scannedBackgroundControls_.clear();
+            scannedBackgroundFills_.clear();
+            scannedBackgroundStrokes_.clear();
+            scannedSystemTrayFrames_.clear();
+        }
+        // Release UIElement refs immediately after read-only inspection so nothing stays pinned.
+        slots_.clear();
+
+        std::ostringstream oss;
+        oss << "[RescanProbe] Pass " << passIndex
+            << " (TID=" << ::GetCurrentThreadId() << ")"
+            << ": Advise=" << TapLogger::FormatHResult(hrAdvise)
+            << ", events=" << events
+            << ", resolvedOk=" << (resolvedOk ? "true" : "false")
+            << ", pairedSlots=" << slotCount
+            << ", Unadvise=" << TapLogger::FormatHResult(hrUnadvise)
+            << ", elapsed=" << std::fixed << std::setprecision(2) << elapsedMs << " ms";
+        log.Info(oss.str());
+    } catch (const winrt::hresult_error& ex) {
+        TapLogger::Instance().Error(
+            "[RescanProbe] Pass " + std::to_string(passIndex) + " winrt exception: " +
+            TapLogger::FormatHResult(ex.code())
+        );
+    } catch (...) {
+        TapLogger::Instance().Error(
+            "[RescanProbe] Pass " + std::to_string(passIndex) + " unknown exception."
+        );
     }
 }
 

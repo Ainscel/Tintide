@@ -58,7 +58,8 @@ public:
 private:
     enum class Mode : std::uint8_t {
         ReadOnlyProbe = 0,
-        PersistentServe = 1
+        PersistentServe = 1,
+        ReadOnlyRescanProbe = 2
     };
 
     // UI-thread-owned per-taskbar slot (ONLY mutated/released on taskbarDispatcher_ UI thread
@@ -120,6 +121,7 @@ private:
     // Zero-Reentrancy Multi-Monitor Scan & Persistent Dormant Server helpers
     InstanceHandle FindRootHandleLocked(InstanceHandle node) const;
     bool ResolveCapturedTargetsAfterScan(IXamlDiagnostics* diag) noexcept;
+    void RunRescanProbePassOnUiThread(int passIndex) noexcept;
     void StartPersistentPipeServerThread() noexcept;
     void DispatchMountOnUiThread(std::uint64_t sessionGen, std::uint64_t targetHwnd) noexcept;
     void MountSurfaceOnUiThread(std::uint64_t sessionGen, std::uint64_t targetHwnd) noexcept;
@@ -168,6 +170,7 @@ private:
     std::atomic<std::uint32_t> addedCount_{0};
     std::atomic<std::uint32_t> removedCount_{0};
     std::atomic<std::uint32_t> candidateInspectCount_{0};
+    std::atomic<std::uint32_t> rescanEventCount_{0};
     std::string detectedCompositor_ = "Unknown";
     std::vector<std::string> candidateNodes_;
 

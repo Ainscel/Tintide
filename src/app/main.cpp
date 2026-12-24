@@ -1172,7 +1172,8 @@ enum class LaunchMode {
     Quit = 3,
     EnableStartup = 4,
     DisableStartup = 5,
-    CleanupAllStartups = 6
+    CleanupAllStartups = 6,
+    ProbeRescan = 7
 };
 
 struct LaunchOptions {
@@ -1195,6 +1196,8 @@ LaunchOptions ParseLaunchOptions() {
         const std::wstring_view arg(argv[i]);
         if (arg == L"--probe-wallpaper") {
             opts.mode = LaunchMode::ProbeWallpaper;
+        } else if (arg == L"--probe-rescan") {
+            opts.mode = LaunchMode::ProbeRescan;
         } else if (arg == L"--probe") {
             opts.mode = LaunchMode::ProbeTap;
         } else if (arg == L"--quit") {
@@ -1319,7 +1322,9 @@ bool WaitForValidPrimaryTaskbar(tintide::TaskbarTracker& tracker, std::chrono::m
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lpCmdLine*/, int /*nCmdShow*/) {
     const LaunchOptions launchOpts = ParseLaunchOptions();
     const bool isProbeMode =
-        (launchOpts.mode == LaunchMode::ProbeTap || launchOpts.mode == LaunchMode::ProbeWallpaper);
+        (launchOpts.mode == LaunchMode::ProbeTap ||
+         launchOpts.mode == LaunchMode::ProbeWallpaper ||
+         launchOpts.mode == LaunchMode::ProbeRescan);
 
     if (isProbeMode && ::AttachConsole(ATTACH_PARENT_PROCESS)) {
         FILE* dummyOut = nullptr;
@@ -1338,6 +1343,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     switch (launchOpts.mode) {
         case LaunchMode::ProbeTap:
             tintide::LogInfo("Main", versionTag + " started in --probe mode.");
+            break;
+        case LaunchMode::ProbeRescan:
+            tintide::LogInfo("Main", versionTag + " started in --probe-rescan mode.");
             break;
         case LaunchMode::ProbeWallpaper:
             tintide::LogInfo("Main", versionTag + " started in --probe-wallpaper mode.");
@@ -1399,6 +1407,26 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         const auto summary = tintide::sensors::RunWallpaperAndWgcProbe();
         tintide::Logger::Instance().Shutdown();
         return summary.wgcSupported ? 0 : 1;
+    }
+
+    if (launchOpts.mode == LaunchMode::ProbeRescan) {
+        tintide::TaskbarMetrics beforeMetrics{};
+        tintide::TapBridge::QueryPrimaryTaskbar(beforeMetrics);
+        const tintide::ProbeResult res =
+            tintide::TapBridge::RunReadOnlyProbe(exeDir, tintide::tap::kProbeRescanInitPrefix);
+        std::cout << "[Tintide - TAP Same-Thread Repeated Advise/Unadvise Rescan Probe]\n";
+        std::cout << "  Explorer PID (before): " << beforeMetrics.explorerPid << "\n";
+        std::cout << "  TAP  Log : " << tintide::Logger::WideToUtf8(res.tapLogPath.wstring()) << "\n";
+        std::cout << "  Result   : " << (res.injected ? "INJECTED (" + res.endpointUsed + ")" : "FAILED (" + tintide::Logger::FormatHResult(res.hresult) + ")") << "\n";
+        if (res.injected) {
+            std::this_thread::sleep_for(std::chrono::seconds(4));
+            tintide::TaskbarMetrics afterMetrics{};
+            tintide::TapBridge::QueryPrimaryTaskbar(afterMetrics);
+            std::cout << "  Explorer PID (after) : " << afterMetrics.explorerPid
+                      << ((afterMetrics.explorerPid == beforeMetrics.explorerPid) ? " (UNCHANGED / NO CRASH)\n" : " (CHANGED!)\n");
+        }
+        tintide::Logger::Instance().Shutdown();
+        return res.injected ? 0 : 1;
     }
 
     if (launchOpts.mode == LaunchMode::ProbeTap) {

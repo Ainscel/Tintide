@@ -34,7 +34,10 @@ public:
     TapBridge& operator=(const TapBridge&) = delete;
 
     static bool QueryPrimaryTaskbar(TaskbarMetrics& outMetrics);
-    static ProbeResult RunReadOnlyProbe(const std::filesystem::path& exeDir);
+    static ProbeResult RunReadOnlyProbe(
+        const std::filesystem::path& exeDir,
+        const wchar_t* initData = nullptr
+    );
     static bool CheckAllApplicationPackagesRxAcl(const std::filesystem::path& path);
     static bool EnsureAllApplicationPackagesRxAcl(
         const std::filesystem::path& path,
