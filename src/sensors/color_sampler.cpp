@@ -615,9 +615,17 @@ public:
         const UINT stepY = std::max<UINT>(1u, roiH / 16u);
         outPixels.reserve(1024);
 
+        struct RawSample {
+            std::uint32_t bgra = 0;
+            float weight = 1.0f;
+        };
+        std::vector<RawSample> rawSamples;
+        rawSamples.reserve(1024);
+
         std::uint64_t totalSamples = 0;
         std::uint64_t sentinelSamples = 0;
         std::uint64_t zeroBgraSamples = 0;
+        std::uint64_t opaqueAlphaSamples = 0;
         const auto* basePixels = static_cast<const std::uint32_t*>(dibBits_);
 
         for (UINT y = 0; y < roiH; y += stepY) {
@@ -639,16 +647,29 @@ public:
                 if (bgra == 0u) {
                     ++zeroBgraSamples;
                 }
-                const std::uint8_t b = static_cast<std::uint8_t>(bgra & 0xFFu);
-                const std::uint8_t g = static_cast<std::uint8_t>((bgra >> 8u) & 0xFFu);
-                const std::uint8_t r = static_cast<std::uint8_t>((bgra >> 16u) & 0xFFu);
-                outPixels.push_back(SamplePixel{
-                    static_cast<float>(r) / 255.0f,
-                    static_cast<float>(g) / 255.0f,
-                    static_cast<float>(b) / 255.0f,
-                    weight
-                });
+                if ((bgra >> 24u) >= 32u) {
+                    ++opaqueAlphaSamples;
+                }
+                rawSamples.push_back(RawSample{bgra, weight});
             }
+        }
+
+        // If the captured window writes a real alpha channel (WinUI/UWP/Chromium/DWM), discard
+        // transparent outer frame/shadow margin pixels (alpha < 32) so they are never read as black.
+        const bool filterTransparentAlpha = (opaqueAlphaSamples > 0u);
+        for (const auto& s : rawSamples) {
+            if (filterTransparentAlpha && (s.bgra >> 24u) < 32u) {
+                continue;
+            }
+            const std::uint8_t b = static_cast<std::uint8_t>(s.bgra & 0xFFu);
+            const std::uint8_t g = static_cast<std::uint8_t>((s.bgra >> 8u) & 0xFFu);
+            const std::uint8_t r = static_cast<std::uint8_t>((s.bgra >> 16u) & 0xFFu);
+            outPixels.push_back(SamplePixel{
+                static_cast<float>(r) / 255.0f,
+                static_cast<float>(g) / 255.0f,
+                static_cast<float>(b) / 255.0f,
+                s.weight
+            });
         }
 
         if (totalSamples == 0 || outPixels.empty() || sentinelSamples == totalSamples || zeroBgraSamples == totalSamples) {
@@ -678,12 +699,20 @@ public:
         const UINT stepX = std::max<UINT>(1u, roiW / 48u);
         outRows.reserve(roiH);
 
+        struct RawRow {
+            UINT rawDist = 0;
+            std::vector<std::uint32_t> bgraSamples;
+        };
+        std::vector<RawRow> rawRows;
+        rawRows.reserve(roiH);
+
         std::uint64_t totalSamples = 0;
         std::uint64_t sentinelSamples = 0;
         std::uint64_t zeroBgraSamples = 0;
+        std::uint64_t opaqueAlphaSamples = 0;
         const auto* basePixels = static_cast<const std::uint32_t*>(dibBits_);
 
-        // Iterate bottom-up so distFromBottomPx = 0 is the physical bottommost visible window row.
+        // Pass 1: collect non-sentinel pixels bottom-up and detect whether window writes an alpha channel.
         for (UINT dist = 0; dist < roiH; ++dist) {
             if (static_cast<int>(dist) > denseBottomRows && (dist % 2u) != 0u) {
                 continue;
@@ -692,9 +721,9 @@ public:
             const UINT dibY = prep.cropTop + visibleY;
             const std::uint32_t* rowPtr = basePixels + static_cast<std::size_t>(dibY) * static_cast<std::size_t>(dibW_);
 
-            WindowStripRow rowOut{};
-            rowOut.distFromBottomPx = static_cast<int>(dist);
-            rowOut.pixels.reserve(52);
+            RawRow rawRow{};
+            rawRow.rawDist = dist;
+            rawRow.bgraSamples.reserve(52);
 
             for (UINT x = 0; x < roiW; x += stepX) {
                 const UINT dibX = prep.cropLeft + prep.roi.left + x;
@@ -707,6 +736,31 @@ public:
                 if (bgra == 0u) {
                     ++zeroBgraSamples;
                 }
+                if ((bgra >> 24u) >= 32u) {
+                    ++opaqueAlphaSamples;
+                }
+                rawRow.bgraSamples.push_back(bgra);
+            }
+
+            if (!rawRow.bgraSamples.empty()) {
+                rawRows.push_back(std::move(rawRow));
+            }
+        }
+
+        // Pass 2: if the window writes alpha (WinUI/UWP/Chromium/DWM), filter out transparent
+        // DWM frame/shadow margin pixels (alpha < 32) and rebase distFromBottomPx from the first
+        // real opaque row so outer transparent margins are never misread as a black border.
+        const bool filterTransparentAlpha = (opaqueAlphaSamples > 0u);
+        bool foundFirstOpaqueRow = false;
+        UINT firstOpaqueDist = 0;
+
+        for (const auto& rawRow : rawRows) {
+            WindowStripRow rowOut{};
+            rowOut.pixels.reserve(rawRow.bgraSamples.size());
+            for (std::uint32_t bgra : rawRow.bgraSamples) {
+                if (filterTransparentAlpha && (bgra >> 24u) < 32u) {
+                    continue;
+                }
                 const std::uint8_t b = static_cast<std::uint8_t>(bgra & 0xFFu);
                 const std::uint8_t g = static_cast<std::uint8_t>((bgra >> 8u) & 0xFFu);
                 const std::uint8_t r = static_cast<std::uint8_t>((bgra >> 16u) & 0xFFu);
@@ -717,8 +771,12 @@ public:
                     1.0f
                 });
             }
-
             if (!rowOut.pixels.empty()) {
+                if (!foundFirstOpaqueRow) {
+                    firstOpaqueDist = rawRow.rawDist;
+                    foundFirstOpaqueRow = true;
+                }
+                rowOut.distFromBottomPx = static_cast<int>(rawRow.rawDist - firstOpaqueDist);
                 outRows.push_back(std::move(rowOut));
             }
         }
@@ -1587,7 +1645,10 @@ private:
         std::uint64_t zeroAlphaAndZeroRgb = 0;
         const auto* basePtr = static_cast<const std::uint8_t*>(mapped.pData);
 
-        // Iterate bottom-up so distFromBottomPx = 0 is the physical bottommost window row.
+        // Iterate bottom-up, skipping transparent outer margin pixels (alpha < 32) and rebasing
+        // distFromBottomPx = 0 to the first real opaque bottom row.
+        bool foundFirstOpaqueRow = false;
+        UINT firstOpaqueDist = 0;
         for (UINT dist = 0; dist < roiH; ++dist) {
             if (static_cast<int>(dist) > denseBottomRows && (dist % 2u) != 0u) {
                 continue;
@@ -1596,7 +1657,6 @@ private:
             const auto* rowPtr = basePtr + static_cast<std::size_t>(y) * mapped.RowPitch;
 
             WindowStripRow rowOut{};
-            rowOut.distFromBottomPx = static_cast<int>(dist);
             rowOut.pixels.reserve(52);
 
             for (UINT x = 0; x < roiW; x += stepX) {
@@ -1609,6 +1669,9 @@ private:
                     ++zeroAlphaAndZeroRgb;
                     continue;
                 }
+                if (a < 32u) {
+                    continue;
+                }
                 rowOut.pixels.push_back(SamplePixel{
                     static_cast<float>(r) / 255.0f,
                     static_cast<float>(g) / 255.0f,
@@ -1618,6 +1681,11 @@ private:
             }
 
             if (!rowOut.pixels.empty()) {
+                if (!foundFirstOpaqueRow) {
+                    firstOpaqueDist = dist;
+                    foundFirstOpaqueRow = true;
+                }
+                rowOut.distFromBottomPx = static_cast<int>(dist - firstOpaqueDist);
                 outRows.push_back(std::move(rowOut));
             }
         }
@@ -2438,12 +2506,16 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                     return st;
                 }
 
+                const int scaledBorderStartPx = ScaleWindowBorderStartPx(
+                    req.windowBorderStartPx,
+                    s.taskbarGeom.dpiScale
+                );
                 const int maxBorderScanPx = std::clamp(
                     static_cast<int>(std::lround(10.0f * std::max(1.0f, s.taskbarGeom.dpiScale))),
                     10,
                     20
                 );
-                const int denseRows = req.windowBorderStartPx + maxBorderScanPx + 2;
+                const int denseRows = scaledBorderStartPx + maxBorderScanPx + 6;
                 const CaptureStatus st = printWinCapturer.CaptureWindowRows(
                     targetHwnd,
                     [&s](UINT fw, UINT fh) {
@@ -2458,18 +2530,18 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                         rowScratch,
                         rt.currentWallpaper,
                         req.windowSampleMode,
-                        req.windowBorderStartPx,
+                        scaledBorderStartPx,
                         maxBorderScanPx
                     );
                     candidate = adaptive.palette;
                     const char* modeName = (req.windowSampleMode == WindowSampleMode::EdgeOnly) ? "edge" : "hybrid";
                     if (adaptive.detectedDistinctBorder) {
                         modeTag = " [adaptive:" + std::string(modeName) +
-                                  " start=" + std::to_string(req.windowBorderStartPx) +
+                                  " start=" + std::to_string(scaledBorderStartPx) +
                                   "px border=" + std::to_string(adaptive.detectedBorderHeightPx) + "px]";
                     } else {
                         modeTag = " [adaptive:" + std::string(modeName) +
-                                  " start=" + std::to_string(req.windowBorderStartPx) + "px uniform]";
+                                  " start=" + std::to_string(scaledBorderStartPx) + "px uniform]";
                     }
                     backendTag = "PW";
                 }
@@ -2499,12 +2571,16 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                     return st;
                 }
 
+                const int scaledBorderStartPx = ScaleWindowBorderStartPx(
+                    req.windowBorderStartPx,
+                    s.taskbarGeom.dpiScale
+                );
                 const int maxBorderScanPx = std::clamp(
                     static_cast<int>(std::lround(10.0f * std::max(1.0f, s.taskbarGeom.dpiScale))),
                     10,
                     20
                 );
-                const int denseRows = req.windowBorderStartPx + maxBorderScanPx + 2;
+                const int denseRows = scaledBorderStartPx + maxBorderScanPx + 6;
                 const CaptureStatus st = wgc.CaptureWindowRows(
                     wgcKey,
                     fullTag.c_str(),
@@ -2521,18 +2597,18 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                         rowScratch,
                         rt.currentWallpaper,
                         req.windowSampleMode,
-                        req.windowBorderStartPx,
+                        scaledBorderStartPx,
                         maxBorderScanPx
                     );
                     candidate = adaptive.palette;
                     const char* modeName = (req.windowSampleMode == WindowSampleMode::EdgeOnly) ? "edge" : "hybrid";
                     if (adaptive.detectedDistinctBorder) {
                         modeTag = " [adaptive:" + std::string(modeName) +
-                                  " start=" + std::to_string(req.windowBorderStartPx) +
+                                  " start=" + std::to_string(scaledBorderStartPx) +
                                   "px border=" + std::to_string(adaptive.detectedBorderHeightPx) + "px]";
                     } else {
                         modeTag = " [adaptive:" + std::string(modeName) +
-                                  " start=" + std::to_string(req.windowBorderStartPx) + "px uniform]";
+                                  " start=" + std::to_string(scaledBorderStartPx) + "px uniform]";
                     }
                     backendTag = "WGC-Persistent";
                 }

@@ -114,6 +114,20 @@ struct AdaptiveWindowExtractionResult {
     const WallpaperPalette& currentWallpaper
 );
 
+// Scales the user-configured logical bottom border skip (0 or 1 DIP) into physical pixels for the
+// target monitor's DPI scale (e.g., 1 DIP -> 1px at 100%/125%, 2px at 150%/175%/200%).
+[[nodiscard]] inline int ScaleWindowBorderStartPx(int borderStartPx, float dpiScale) noexcept {
+    if (borderStartPx <= 0) {
+        return 0;
+    }
+    const float safeScale = (dpiScale > 0.5f) ? dpiScale : 1.0f;
+    const int scaled = static_cast<int>(static_cast<float>(borderStartPx) * safeScale + 0.5f);
+    if (scaled < 1) {
+        return 1;
+    }
+    return (scaled > 4) ? 4 : scaled;
+}
+
 // Row-by-row upward adaptive border-height detector for maximized & snapped windows:
 // - Starts at borderStartPx (0 or 1) and scans upward up to maxBorderScanPx (~10px logical).
 // - Rows matching the bottom anchor color form the border band; the first sharp jump (or 2 consecutive

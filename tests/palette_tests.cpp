@@ -417,6 +417,51 @@ void TestIndependentMultiScreenWindowDebouncers() {
 
 } // namespace
 
+void TestScaledBorderStartPxForHighDpiSnappedWindows() {
+    using namespace tintide::sensors;
+
+    Check(ScaleWindowBorderStartPx(0, 1.0f) == 0, "0px border skip must stay 0 at 100% DPI");
+    Check(ScaleWindowBorderStartPx(0, 1.5f) == 0, "0px border skip must stay 0 at 150% DPI");
+    Check(ScaleWindowBorderStartPx(1, 1.0f) == 1, "1 DIP border skip should be 1px at 100% DPI");
+    Check(ScaleWindowBorderStartPx(1, 1.25f) == 1, "1 DIP border skip should be 1px at 125% DPI");
+    Check(ScaleWindowBorderStartPx(1, 1.5f) == 2, "1 DIP border skip should be 2px at 150% DPI");
+    Check(ScaleWindowBorderStartPx(1, 2.0f) == 2, "1 DIP border skip should be 2px at 200% DPI");
+
+    // Simulate a white WinUI/UWP window snapped on a 150% DPI display whose bottom 2 physical rows
+    // (dist=0, 1) are dark/unpainted frame margin and dist>=2 is crisp white content.
+    std::vector<WindowStripRow> rows;
+    auto pushSolidRow = [&](int dist, const tintide::RgbColor& c) {
+        WindowStripRow r{};
+        r.distFromBottomPx = dist;
+        for (int i = 0; i < 20; ++i) {
+            r.pixels.push_back(SamplePixel{c.r, c.g, c.b, 1.0f});
+        }
+        rows.push_back(std::move(r));
+    };
+
+    const tintide::RgbColor black{0.0f, 0.0f, 0.0f};
+    const tintide::RgbColor white{0.96f, 0.96f, 0.97f};
+    pushSolidRow(0, black);
+    pushSolidRow(1, black);
+    for (int d = 2; d < 28; ++d) {
+        pushSolidRow(d, white);
+    }
+
+    const int scaledStart = ScaleWindowBorderStartPx(1, 1.5f);
+    const auto res = ExtractWindowPaletteAdaptive(
+        rows,
+        tintide::WallpaperPalette{},
+        WindowSampleMode::Hybrid,
+        scaledStart,
+        15
+    );
+    Check(!res.detectedDistinctBorder, "150% DPI scaled start (2px) should skip 2px dark margin and read uniform white");
+    Check(
+        res.palette.winRgb.r > 0.90f && res.palette.winRgb.g > 0.90f && res.palette.winRgb.b > 0.90f,
+        "150% DPI snapped white window must sample white instead of black"
+    );
+}
+
 int main() {
     TestOklabRoundTripAndPerceptualDistance();
     TestWallpaper80BluePlusFour5PercentNoiseFiltered();
@@ -430,9 +475,10 @@ int main() {
     TestStaticWallpaperSpanVsFillCropRoi();
     TestDynamicWallpaperMonitorCoverageDetection();
     TestIndependentMultiScreenWindowDebouncers();
+    TestScaledBorderStartPxForHighDpiSnappedWindows();
 
     if (gFailures == 0) {
-        std::cout << "[PASS] All palette_tests passed (12 suites).\n";
+        std::cout << "[PASS] All palette_tests passed (13 suites).\n";
         return 0;
     }
     std::cerr << "[FAIL] palette_tests failed with " << gFailures << " failure(s).\n";
