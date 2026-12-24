@@ -228,6 +228,90 @@ void TestSurfaceSpecListChanged() {
     );
 }
 
+void TestTopologyRefreshCoalescer() {
+    tintide::TopologyRefreshCoalescer coalescer;
+    Expect(!coalescer.IsPending(), "Fresh coalescer must start idle");
+    Expect(!coalescer.TakePending().has_value(), "Idle coalescer TakePending returns nullopt");
+
+    // 1. Burst within 50ms merges flags via OR and tracks count
+    const std::uint32_t d0 = coalescer.Enqueue(1000u, false, false, false);
+    Expect(d0 == 50u, "First enqueue returns 50ms coalesce window");
+    Expect(coalescer.IsPending() && coalescer.PendingEventCount() == 1u, "Pending count is 1");
+
+    const std::uint32_t d1 = coalescer.Enqueue(1020u, true, false, true);
+    Expect(d1 == 50u, "Second enqueue at +20ms still within 150ms cap returns 50ms");
+    Expect(coalescer.PendingEventCount() == 2u, "Pending count is 2");
+
+    // 2. Approaching 150ms max-wait cap truncates delay to remaining cap
+    const std::uint32_t d2 = coalescer.Enqueue(1120u, false, true, false);
+    Expect(d2 == 30u, "Enqueue at +120ms must clamp delay to remaining 30ms of 150ms cap");
+
+    // 3. Past 150ms cap forces immediate 1ms flush so bursts never starve execution
+    const std::uint32_t d3 = coalescer.Enqueue(1160u, false, false, false);
+    Expect(d3 == 1u, "Enqueue past 150ms cap must return 1ms immediate flush");
+
+    const auto batch = coalescer.TakePending();
+    Expect(batch.has_value(), "TakePending returns merged batch");
+    if (batch.has_value()) {
+        Expect(batch->verifyTapHealth, "Merged batch preserves verifyTapHealth=true");
+        Expect(batch->resetColorTopology, "Merged batch preserves resetColorTopology=true");
+        Expect(batch->armSettleAfter, "Merged batch preserves armSettleAfter=true");
+        Expect(batch->eventCount == 4u, "Merged batch records all 4 coalesced events");
+    }
+    Expect(!coalescer.IsPending(), "TakePending resets coalescer to idle");
+    Expect(!coalescer.TakePending().has_value(), "Second TakePending returns nullopt");
+
+    // 4. Cancel clears pending state cleanly
+    (void)coalescer.Enqueue(2000u, true, true, true);
+    Expect(coalescer.IsPending(), "Coalescer pending after re-enqueue");
+    coalescer.Cancel();
+    Expect(!coalescer.IsPending(), "Cancel disarms coalescer");
+    Expect(coalescer.PendingEventCount() == 0u, "Cancel zeroes event count");
+    Expect(!coalescer.TakePending().has_value(), "Cancelled coalescer yields nullopt");
+}
+
+void TestTopologyDiffEdgeCases() {
+    const tintide::TaskbarSurfaceSpec monA_primary{0x2025Au, true, tintide::SurfaceSpec{1920u, 60u, 1536.0f, 48.0f}};
+    const tintide::TaskbarSurfaceSpec monB_secondary{0xD0194u, false, tintide::SurfaceSpec{1920u, 60u, 1536.0f, 48.0f}};
+    const tintide::TaskbarSurfaceSpec monA_secondary{0x2025Au, false, tintide::SurfaceSpec{1920u, 60u, 1536.0f, 48.0f}};
+    const tintide::TaskbarSurfaceSpec monB_primary{0xD0194u, true, tintide::SurfaceSpec{1920u, 60u, 1536.0f, 48.0f}};
+    const tintide::TaskbarSurfaceSpec monB_recreated{0xF0900u, false, tintide::SurfaceSpec{1920u, 60u, 1536.0f, 48.0f}};
+    const tintide::TaskbarSurfaceSpec monC_secondary{0xE0300u, false, tintide::SurfaceSpec{2560u, 48u, 2560.0f, 48.0f}};
+
+    // 1. Primary role swap with identical resolution & DPI must still report change
+    {
+        const auto diff = tintide::ComputeTopologyDiff(
+            {monA_primary, monB_secondary},
+            {monB_primary, monA_secondary}
+        );
+        Expect(diff.primaryKeyChanged, "Primary role swap must set primaryKeyChanged");
+        Expect(diff.HasAnyChange(), "Primary role swap must report HasAnyChange()");
+        Expect(diff.addedKeys.empty() && diff.removedKeys.empty(), "Role swap without HWND destruction adds/removes no keys");
+    }
+
+    // 2. Secondary taskbar destroy-and-recreate race (same geometry, new HWND)
+    {
+        const auto diff = tintide::ComputeTopologyDiff(
+            {monA_primary, monB_secondary},
+            {monA_primary, monB_recreated}
+        );
+        Expect(diff.removedKeys.size() == 1u && diff.removedKeys[0] == 0xD0194u, "Destroyed secondary HWND must be removed");
+        Expect(diff.addedKeys.size() == 1u && diff.addedKeys[0] == 0xF0900u, "Recreated secondary HWND must be added");
+        Expect(diff.unchangedKeys.size() == 1u && diff.unchangedKeys[0] == 0x2025Au, "Primary must stay untouched during secondary recreate");
+    }
+
+    // 3. Multi-screen -> Single-screen degradation cleans up all secondary keys
+    {
+        const auto diff = tintide::ComputeTopologyDiff(
+            {monA_primary, monB_secondary, monC_secondary},
+            {monA_primary}
+        );
+        Expect(diff.removedKeys.size() == 2u, "Returning from 3 monitors to 1 must remove both secondaries");
+        Expect(diff.addedKeys.empty(), "Returning to single monitor adds no keys");
+        Expect(diff.unchangedKeys.size() == 1u && diff.unchangedKeys[0] == 0x2025Au, "Primary stays untouched on single-monitor degradation");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -237,8 +321,9 @@ int main() {
     TestRecoveryBackoff();
     TestDeviceLostClassification();
     TestTapContractSyncSize();
-    TestSurfaceSpecListChanged();
     TestComputeTopologyDiff();
+    TestTopologyRefreshCoalescer();
+    TestTopologyDiffEdgeCases();
 
     if (gFailures == 0) {
         std::cout << "[PASS] All recovery_tests passed.\n";

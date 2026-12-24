@@ -652,14 +652,64 @@ bool VisualTreeTap::ResolveCapturedTargetsAfterScan(
             discoveredKeys.insert(taskbarKey);
 
             // In incremental mode, never disturb existing healthy slots with the same XAML BackgroundControl.
+            // However, if SystemTrayFrame was rebuilt (e.g., primary monitor swap), refresh its binding
+            // and rebuild tray shadows without detaching the mounted river SpriteVisual.
             if (incremental) {
                 auto existingIt = slots_.find(taskbarKey);
                 if (existingIt != slots_.end() &&
                     !existingIt->second.unloaded &&
                     existingIt->second.backgroundControl == bgControl) {
-                    existingIt->second.isPrimary = isPrimary;
+                    TaskbarSlot& existingSlot = existingIt->second;
+                    existingSlot.isPrimary = isPrimary;
                     if (!sharedDispatcher) {
                         sharedDispatcher = bgControl.Dispatcher();
+                    }
+
+                    auto nextTrayFrame = (sub.trayFrameHandle != 0)
+                        ? TryResolveUiElement(diag, sub.trayFrameHandle, "SystemTrayFrame")
+                        : winrt::Windows::UI::Xaml::UIElement{nullptr};
+                    if (nextTrayFrame != existingSlot.systemTrayFrame) {
+                        if (existingSlot.systemTrayFrame && existingSlot.hasTrayLayoutUpdatedToken) {
+                            if (auto oldTrayFe = existingSlot.systemTrayFrame.try_as<winrt::Windows::UI::Xaml::FrameworkElement>()) {
+                                oldTrayFe.LayoutUpdated(existingSlot.trayLayoutUpdatedToken);
+                            }
+                            existingSlot.hasTrayLayoutUpdatedToken = false;
+                        }
+                        existingSlot.systemTrayFrame = std::move(nextTrayFrame);
+                        existingSlot.lastTrayShadowSignature = 0;
+
+                        if (existingSlot.systemTrayFrame) {
+                            if (auto newTrayFe = existingSlot.systemTrayFrame.try_as<winrt::Windows::UI::Xaml::FrameworkElement>()) {
+                                winrt::com_ptr<VisualTreeTap> selfKeepAlive;
+                                selfKeepAlive.copy_from(this);
+                                existingSlot.trayLayoutUpdatedToken = newTrayFe.LayoutUpdated(
+                                    [selfKeepAlive, taskbarKey](
+                                        const winrt::Windows::Foundation::IInspectable&,
+                                        const winrt::Windows::Foundation::IInspectable&
+                                    ) {
+                                        auto it = selfKeepAlive->slots_.find(taskbarKey);
+                                        if (it != selfKeepAlive->slots_.end() &&
+                                            !it->second.unloaded &&
+                                            it->second.isMounted &&
+                                            it->second.trayShadowEnabled) {
+                                            selfKeepAlive->RebuildTrayShadowsForSlotOnUiThread(it->second, false);
+                                        }
+                                    }
+                                );
+                                existingSlot.hasTrayLayoutUpdatedToken = true;
+                            }
+                        }
+
+                        if (existingSlot.isMounted && existingSlot.trayShadowEnabled) {
+                            RebuildTrayShadowsForSlotOnUiThread(existingSlot, true);
+                        } else if (!existingSlot.systemTrayFrame && existingSlot.isMounted) {
+                            ClearTrayShadowsForSlotOnUiThread(existingSlot);
+                        }
+
+                        std::ostringstream trayMsg;
+                        trayMsg << "Incremental rescan refreshed SystemTrayFrame binding for taskbar=0x"
+                                << std::hex << taskbarKey;
+                        log.Info(trayMsg.str());
                     }
                     continue;
                 }
@@ -1317,6 +1367,24 @@ void VisualTreeTap::MountSurfaceOnUiThread(std::uint64_t sessionGen, std::uint64
         }
 
         auto slotIt = slots_.find(targetHwnd);
+        const HWND targetWin = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(targetHwnd));
+        if (targetWin == nullptr || ::IsWindow(targetWin) == FALSE) {
+            std::ostringstream warnMsg;
+            warnMsg << "MountSurfaceOnUiThread: taskbar HWND=0x" << std::hex << targetHwnd
+                    << " was destroyed before mount dispatched; pruning stale slot.";
+            log.Warn(warnMsg.str());
+            if (slotIt != slots_.end()) {
+                slotIt->second.unloaded = true;
+                RestoreSlotOnUiThread(slotIt->second, true);
+                slots_.erase(slotIt);
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                readySlotKeys_.erase(targetHwnd);
+                pendingMounts_.erase(targetHwnd);
+            }
+            return;
+        }
         if (slotIt == slots_.end() || slotIt->second.unloaded || !slotIt->second.backgroundControl || !pm.surfaceHandle) {
             std::ostringstream warnMsg;
             warnMsg << "MountSurfaceOnUiThread: missing/unloaded slot or surface handle for taskbar=0x"

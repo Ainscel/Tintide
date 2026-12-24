@@ -171,6 +171,77 @@ private:
     std::size_t completedSteps_ = 0;
 };
 
+// Pure C++20 burst coalescer for display/device/setting topology notifications.
+// Windows often emits 5-15 rapid notifications within 50-300 ms during hot-plug,
+// Extend/Duplicate toggling, or primary monitor swap. Coalescing merges them into
+// a single reconciliation pass while enforcing a bounded max wait so continuous
+// bursts never starve execution.
+class TopologyRefreshCoalescer {
+public:
+    static constexpr std::uint32_t kCoalesceWindowMs = 50u;
+    static constexpr std::uint32_t kMaxCoalesceWaitMs = 150u;
+
+    struct PendingBatch {
+        bool verifyTapHealth = false;
+        bool resetColorTopology = false;
+        bool armSettleAfter = false;
+        std::size_t eventCount = 0;
+    };
+
+    // Records an incoming topology notification at monotonic timestamp `nowMs` and
+    // returns the delay (in ms) to arm/re-arm the one-shot coalescing timer.
+    [[nodiscard]] std::uint32_t Enqueue(
+        std::uint64_t nowMs,
+        bool verifyTapHealth,
+        bool resetColorTopology,
+        bool armSettleAfter
+    ) noexcept {
+        if (!pending_) {
+            pending_ = true;
+            firstEnqueuedMs_ = nowMs;
+            batch_ = PendingBatch{};
+        }
+        batch_.verifyTapHealth = batch_.verifyTapHealth || verifyTapHealth;
+        batch_.resetColorTopology = batch_.resetColorTopology || resetColorTopology;
+        batch_.armSettleAfter = batch_.armSettleAfter || armSettleAfter;
+        ++batch_.eventCount;
+
+        const std::uint64_t elapsedMs = (nowMs >= firstEnqueuedMs_) ? (nowMs - firstEnqueuedMs_) : 0u;
+        if (elapsedMs >= kMaxCoalesceWaitMs) {
+            return 1u;
+        }
+        const std::uint64_t remainingCapMs = kMaxCoalesceWaitMs - elapsedMs;
+        return static_cast<std::uint32_t>(
+            remainingCapMs < kCoalesceWindowMs ? remainingCapMs : kCoalesceWindowMs
+        );
+    }
+
+    [[nodiscard]] std::optional<PendingBatch> TakePending() noexcept {
+        if (!pending_) {
+            return std::nullopt;
+        }
+        const PendingBatch out = batch_;
+        pending_ = false;
+        firstEnqueuedMs_ = 0;
+        batch_ = PendingBatch{};
+        return out;
+    }
+
+    void Cancel() noexcept {
+        pending_ = false;
+        firstEnqueuedMs_ = 0;
+        batch_ = PendingBatch{};
+    }
+
+    [[nodiscard]] bool IsPending() const noexcept { return pending_; }
+    [[nodiscard]] std::size_t PendingEventCount() const noexcept { return batch_.eventCount; }
+
+private:
+    bool pending_ = false;
+    std::uint64_t firstEnqueuedMs_ = 0;
+    PendingBatch batch_{};
+};
+
 // Bounded exponential backoff controller for GPU device-loss / surface recovery.
 class RecoveryBackoff {
 public:

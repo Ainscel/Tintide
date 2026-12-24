@@ -68,6 +68,7 @@ constexpr UINT_PTR kTimerGeometrySettle = 6;
 constexpr UINT_PTR kTimerRenderRecovery = 7;
 constexpr UINT_PTR kTimerAutoUpdateCheck = 8;
 constexpr UINT_PTR kTimerIncrementalMount = 9;
+constexpr UINT_PTR kTimerTopologyCoalesce = 10;
 
 constexpr int kMaxRemountAttempts = 25;
 constexpr int kMaxIncrementalMountAttempts = 15;
@@ -296,6 +297,7 @@ struct HostContext {
     tintide::SuppressionFlags suppression{};
     bool anyScreenFullscreenOrQuns = false;
     tintide::GeometrySettleScheduler geometrySettle{};
+    tintide::TopologyRefreshCoalescer topologyCoalescer{};
     tintide::RecoveryBackoff recoveryBackoff{};
     bool qunsRecheckTimerArmed = false;
     bool renderRecoveryTimerArmed = false;
@@ -307,6 +309,8 @@ struct HostContext {
     std::unordered_set<std::uint64_t> pendingIncrementalMountKeys;
     int incrementalMountAttemptsRemaining = 0;
     bool incrementalMountTimerArmed = false;
+    bool topologyCoalesceTimerArmed = false;
+    std::string coalescedTopologyReason;
     bool shutdownTapOnExit = false;
     std::atomic<bool> renderRecoveryPending{false};
 
@@ -744,6 +748,81 @@ void CancelIncrementalMountRetry(HWND hwnd, HostContext& ctx) {
     ctx.pendingIncrementalMountKeys.clear();
 }
 
+void CancelTopologyCoalesce(HWND hwnd, HostContext& ctx) {
+    if (hwnd != nullptr && ctx.topologyCoalesceTimerArmed) {
+        ::KillTimer(hwnd, kTimerTopologyCoalesce);
+        ctx.topologyCoalesceTimerArmed = false;
+    }
+    ctx.topologyCoalescer.Cancel();
+    ctx.coalescedTopologyReason.clear();
+}
+
+void ScheduleCoalescedTopologyRefresh(
+    HWND hwnd,
+    HostContext& ctx,
+    const char* reason,
+    bool verifyTapHealth,
+    bool resetColorTopology,
+    bool armSettleAfter
+) {
+    if (hwnd == nullptr) {
+        return;
+    }
+    const std::uint64_t nowMs = static_cast<std::uint64_t>(::GetTickCount64());
+    const std::uint32_t delayMs = ctx.topologyCoalescer.Enqueue(
+        nowMs,
+        verifyTapHealth,
+        resetColorTopology,
+        armSettleAfter
+    );
+    if (reason != nullptr && reason[0] != '\0') {
+        ctx.coalescedTopologyReason = reason;
+    }
+    if (::SetTimer(hwnd, kTimerTopologyCoalesce, delayMs, nullptr) != 0) {
+        ctx.topologyCoalesceTimerArmed = true;
+    } else {
+        tintide::LogWarn(
+            "Main",
+            std::string("Failed to arm topology coalesce timer (") + (reason != nullptr ? reason : "unknown") +
+                "); falling back to immediate refresh."
+        );
+        ctx.topologyCoalescer.Cancel();
+        ctx.topologyCoalesceTimerArmed = false;
+        HandleTaskbarGeometryRefresh(hwnd, ctx, reason, verifyTapHealth, resetColorTopology);
+        if (armSettleAfter) {
+            ArmGeometrySettle(hwnd, ctx, reason);
+        }
+    }
+}
+
+void PruneStaleScreenState(HostContext& ctx, const std::vector<tintide::TaskbarMetrics>& allMetrics) {
+    std::unordered_set<std::uint64_t> activeKeys;
+    activeKeys.reserve(allMetrics.size());
+    for (const auto& m : allMetrics) {
+        activeKeys.insert(m.TaskbarKey());
+    }
+    {
+        std::lock_guard<std::mutex> lock(ctx.liveColorMutex);
+        for (auto it = ctx.liveColorsByScreen.begin(); it != ctx.liveColorsByScreen.end();) {
+            if (!activeKeys.contains(it->first)) {
+                it = ctx.liveColorsByScreen.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(ctx.renderMutex);
+        for (auto it = ctx.lastFrames.begin(); it != ctx.lastFrames.end();) {
+            if (!activeKeys.contains(it->first)) {
+                it = ctx.lastFrames.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+}
+
 void ArmIncrementalMountRetry(HWND hwnd, HostContext& ctx, bool resetAttempts) {
     if (hwnd == nullptr || ctx.pendingIncrementalMountKeys.empty()) {
         return;
@@ -758,7 +837,33 @@ void ArmIncrementalMountRetry(HWND hwnd, HostContext& ctx, bool resetAttempts) {
     }
 }
 
+void QueueNotReadyMounts(
+    HWND hwnd,
+    HostContext& ctx,
+    const std::vector<std::uint64_t>& notReadyKeys,
+    const char* reason
+) {
+    if (notReadyKeys.empty()) {
+        return;
+    }
+    bool anyInserted = false;
+    for (std::uint64_t key : notReadyKeys) {
+        if (key != 0 && ctx.pendingIncrementalMountKeys.insert(key).second) {
+            anyInserted = true;
+        }
+    }
+    if (!ctx.pendingIncrementalMountKeys.empty()) {
+        tintide::LogInfo(
+            "Main",
+            std::string("Queued ") + std::to_string(notReadyKeys.size()) +
+                " NotReady taskbar slot(s) after " + reason + " for incremental mount retry."
+        );
+        ArmIncrementalMountRetry(hwnd, ctx, anyInserted);
+    }
+}
+
 void ScheduleNonBlockingRemount(HWND hwnd, HostContext& ctx, UINT initialDelayMs) {
+    CancelTopologyCoalesce(hwnd, ctx);
     CancelIncrementalMountRetry(hwnd, ctx);
     ctx.remountAttemptsRemaining = kMaxRemountAttempts;
     ::SetTimer(hwnd, kTimerRemount, initialDelayMs, nullptr);
@@ -880,6 +985,7 @@ void AttemptRenderDeviceRecovery(HWND hwnd, HostContext& ctx) {
         ::KillTimer(hwnd, kTimerRenderRecovery);
         ctx.renderRecoveryTimerArmed = false;
     }
+    CancelTopologyCoalesce(hwnd, ctx);
     CancelIncrementalMountRetry(hwnd, ctx);
 
     bool sizeOrDpiChanged = false;
@@ -910,25 +1016,29 @@ void AttemptRenderDeviceRecovery(HWND hwnd, HostContext& ctx) {
     ctx.snapshotChannel.PublishSurfaceSpecs(allSpecs);
 
     bool recovered = false;
+    std::vector<std::uint64_t> notReadyKeys;
     {
         std::lock_guard<std::mutex> lock(ctx.renderMutex);
         ctx.bridge.Detach();
         if (ctx.renderer.RecoverDevice(allSpecs)) {
             RepaintSavedFramesLocked(ctx, allSpecs);
             const auto mountReqs = BuildMountRequests(allMetrics, ctx.renderer);
-            recovered = ctx.bridge.MountAll(ctx.exeDir, mountReqs, true);
+            recovered = ctx.bridge.MountAll(ctx.exeDir, mountReqs, true, &notReadyKeys);
         }
     }
 
     if (recovered) {
         ctx.recoveryBackoff.Reset();
         ctx.renderRecoveryPending.store(false, std::memory_order_release);
+        PruneStaleScreenState(ctx, allMetrics);
+        QueueNotReadyMounts(hwnd, ctx, notReadyKeys, "GPU_RECOVERY");
         ctx.windowSensor.UpdateTaskbars(allMetrics);
         ctx.colorSampler.NotifyDisplayTopologyChanged();
         SyncColorSamplerRequest(ctx, true, true);
         SyncTrayShadow(ctx);
         PublishCurrentSnapshot(ctx);
         ctx.framePacer.Wake();
+        ArmGeometrySettle(hwnd, ctx, "GPU_RECOVERY_SETTLE");
         tintide::LogInfo("Main", "GPU device & cross-process surface automatic recovery SUCCEEDED.");
         return;
     }
@@ -966,7 +1076,13 @@ void HandleTaskbarGeometryRefresh(
     bool explorerChanged = false;
     bool topologyChanged = false;
     bool rectChanged = false;
-    if (!ctx.taskbarTracker.Refresh(sizeOrDpiChanged, explorerChanged, topologyChanged, &rectChanged)) {
+    bool monitorSwapped = false;
+    if (!ctx.taskbarTracker.Refresh(
+            sizeOrDpiChanged,
+            explorerChanged,
+            topologyChanged,
+            &rectChanged,
+            &monitorSwapped)) {
         return;
     }
 
@@ -1091,10 +1207,12 @@ void HandleTaskbarGeometryRefresh(
         }
     }
 
-    // 4. Real-time hot sync for resized/DPI-changed screens & optional per-slot health verification.
+    // 4. Real-time hot sync for resized/DPI-changed screens, primary monitor swap, & optional per-slot health verification.
+    const bool primaryOrMonitorSwapped = monitorSwapped || diff.primaryKeyChanged;
     const std::uint64_t primaryKey = metrics.TaskbarKey();
     const bool primarySizeOrDpiChanged =
         sizeOrDpiChanged ||
+        primaryOrMonitorSwapped ||
         std::find(
             diff.resizedOrDpiChangedKeys.begin(),
             diff.resizedOrDpiChangedKeys.end(),
@@ -1104,9 +1222,28 @@ void HandleTaskbarGeometryRefresh(
         ctx.trayIcon.UpdateDpi(metrics.dpi);
     }
 
+    // On primary/monitor swap, SystemTrayFrame may migrate/rebuild on surviving taskbars even when
+    // BackgroundControl stays the same object; run a lightweight RescanSlots if we haven't already.
+    if (primaryOrMonitorSwapped && toMountKeys.empty()) {
+        tintide::LogInfo(
+            "Main",
+            std::string("Primary/monitor assignment swap detected (") + reason +
+                ") — refreshing TAP tray bindings, shadows, and per-screen colors."
+        );
+        const tintide::TapOpStatus rescanStatus = ctx.bridge.RescanSlots();
+        if (rescanStatus == tintide::TapOpStatus::PipeDisconnected) {
+            tintide::LogWarn(
+                "Main",
+                std::string("TAP pipe disconnected during swap RescanSlots (") + reason + ") — scheduling full re-mount."
+            );
+            ScheduleNonBlockingRemount(hwnd, ctx, 150);
+            return;
+        }
+    }
+
     std::unordered_set<std::uint64_t> justMountedSet(toMountKeys.begin(), toMountKeys.end());
     std::vector<std::uint64_t> keysToSync;
-    if (verifyTapHealth) {
+    if (verifyTapHealth || primaryOrMonitorSwapped) {
         keysToSync.reserve(allMetrics.size());
         for (const auto& m : allMetrics) {
             const std::uint64_t k = m.TaskbarKey();
@@ -1153,16 +1290,20 @@ void HandleTaskbarGeometryRefresh(
         }
     }
 
+    if (primaryOrMonitorSwapped) {
+        SyncTrayShadow(ctx);
+    }
+
     // 5. Incrementally update sensors, color sampler, snapshots & wake render thread.
     const bool anyGeometryOrTopologyChange =
-        diff.HasAnyChange() || topologyChanged || sizeOrDpiChanged || rectChanged;
+        diff.HasAnyChange() || topologyChanged || sizeOrDpiChanged || rectChanged || primaryOrMonitorSwapped;
     if (anyGeometryOrTopologyChange) {
         ctx.windowSensor.UpdateTaskbars(allMetrics);
     }
 
-    if (resetColorTopology) {
+    if (resetColorTopology || primaryOrMonitorSwapped) {
         ctx.colorSampler.NotifyDisplayTopologyChanged();
-        SyncColorSamplerRequest(ctx, false, true);
+        SyncColorSamplerRequest(ctx, primaryOrMonitorSwapped, true);
     } else if (anyGeometryOrTopologyChange) {
         ctx.colorSampler.NotifyVirtualDesktopChanged();
         SyncColorSamplerRequest(ctx, false, true);
@@ -1296,6 +1437,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
     if (msg == kMsgRenderRecoveryNeeded) {
         tintide::LogWarn("Main", "Received kMsgRenderRecoveryNeeded from render thread; starting GPU recovery.");
+        ctx->recoveryBackoff.Reset();
         AttemptRenderDeviceRecovery(hwnd, *ctx);
         return 0;
     }
@@ -1372,13 +1514,11 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 const char* evtLabel = (wParam == DBT_DEVICEARRIVAL)
                     ? "WM_DEVICECHANGE(ARRIVAL)"
                     : "WM_DEVICECHANGE(REMOVE)";
-                tintide::LogInfo(
+                tintide::LogDebug(
                     "Main",
-                    std::string("Received display ") + evtLabel +
-                        " — running incremental topology check & arming settle schedule."
+                    std::string("Queued display ") + evtLabel + " for coalesced topology reconciliation."
                 );
-                HandleTaskbarGeometryRefresh(hwnd, *ctx, evtLabel, true, false);
-                ArmGeometrySettle(hwnd, *ctx, evtLabel);
+                ScheduleCoalescedTopologyRefresh(hwnd, *ctx, evtLabel, true, false, true);
             }
         }
         return TRUE;
@@ -1386,8 +1526,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
     if (msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED) {
         const char* reason = (msg == WM_DISPLAYCHANGE) ? "WM_DISPLAYCHANGE" : "WM_DPICHANGED";
-        HandleTaskbarGeometryRefresh(hwnd, *ctx, reason, true, false);
-        ArmGeometrySettle(hwnd, *ctx, reason);
+        ScheduleCoalescedTopologyRefresh(hwnd, *ctx, reason, true, false, true);
         return 0;
     }
 
@@ -1406,8 +1545,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
         if (wParam == SPI_SETWORKAREA || isTraySettingsChange) {
             const char* reason = isTraySettingsChange ? "WM_SETTINGCHANGE(TraySettings)" : "SPI_SETWORKAREA";
-            HandleTaskbarGeometryRefresh(hwnd, *ctx, reason, true, false);
-            ArmGeometrySettle(hwnd, *ctx, reason);
+            ScheduleCoalescedTopologyRefresh(hwnd, *ctx, reason, true, false, true);
         }
         if (wParam == SPI_SETDESKWALLPAPER) {
             tintide::LogInfo("Main", "Received SPI_SETDESKWALLPAPER; refreshing static wallpaper sample.");
@@ -1436,6 +1574,38 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
         if (wParam == kTimerQunsRecheck) {
             ctx->windowSensor.ScanNow("QUNS_RECHECK");
+            return 0;
+        }
+        if (wParam == kTimerTopologyCoalesce) {
+            ::KillTimer(hwnd, kTimerTopologyCoalesce);
+            ctx->topologyCoalesceTimerArmed = false;
+            const auto batchOpt = ctx->topologyCoalescer.TakePending();
+            if (!batchOpt.has_value()) {
+                return 0;
+            }
+            const std::string reason = ctx->coalescedTopologyReason.empty()
+                ? std::string("COALESCED_TOPOLOGY")
+                : ctx->coalescedTopologyReason;
+            ctx->coalescedTopologyReason.clear();
+            if (batchOpt->eventCount > 1u) {
+                tintide::LogInfo(
+                    "Main",
+                    "Coalesced " + std::to_string(batchOpt->eventCount) +
+                        " burst display/taskbar events (last=" + reason + ") into a single topology pass."
+                );
+            }
+            HandleTaskbarGeometryRefresh(
+                hwnd,
+                *ctx,
+                reason.c_str(),
+                batchOpt->verifyTapHealth,
+                batchOpt->resetColorTopology
+            );
+            if (batchOpt->armSettleAfter &&
+                ctx->remountAttemptsRemaining <= 0 &&
+                !ctx->renderRecoveryPending.load(std::memory_order_acquire)) {
+                ArmGeometrySettle(hwnd, *ctx, reason.c_str());
+            }
             return 0;
         }
         if (wParam == kTimerGeometrySettle) {
@@ -1538,18 +1708,33 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             ctx->snapshotChannel.PublishSurfaceSpecs(allSpecs);
 
             bool mounted = false;
+            bool deviceLostDuringRemount = false;
+            std::vector<std::uint64_t> notReadyKeys;
             {
                 std::lock_guard<std::mutex> lock(ctx->renderMutex);
                 ctx->bridge.Detach();
                 if (ctx->renderer.RecreateAllSurfaces(allSpecs)) {
                     RepaintSavedFramesLocked(*ctx, allSpecs);
                     const auto mountReqs = BuildMountRequests(allMetrics, ctx->renderer);
-                    mounted = ctx->bridge.MountAll(ctx->exeDir, mountReqs, true);
+                    mounted = ctx->bridge.MountAll(ctx->exeDir, mountReqs, true, &notReadyKeys);
+                } else {
+                    deviceLostDuringRemount = ctx->renderer.IsDeviceLost();
                 }
+            }
+
+            if (deviceLostDuringRemount) {
+                ctx->remountAttemptsRemaining = 0;
+                tintide::LogWarn("Main", "Remount detected GPU device loss during RecreateAllSurfaces; escalating to GPU recovery.");
+                if (!ctx->renderRecoveryPending.exchange(true, std::memory_order_acq_rel)) {
+                    ::PostMessageW(hwnd, kMsgRenderRecoveryNeeded, 0, 0);
+                }
+                return 0;
             }
 
             if (mounted) {
                 ctx->remountAttemptsRemaining = 0;
+                PruneStaleScreenState(*ctx, allMetrics);
+                QueueNotReadyMounts(hwnd, *ctx, notReadyKeys, "REMOUNT");
                 ctx->trayIcon.UpdateDpi(metrics.dpi);
                 ctx->trayIcon.Rebuild();
                 ctx->windowSensor.UpdateTaskbars(allMetrics);
@@ -1558,6 +1743,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 SyncTrayShadow(*ctx);
                 PublishCurrentSnapshot(*ctx);
                 ctx->framePacer.Wake();
+                ArmGeometrySettle(hwnd, *ctx, "REMOUNT_SETTLE");
                 tintide::LogInfo("Main", "Automatic non-blocking re-mount SUCCEEDED.");
             } else {
                 --ctx->remountAttemptsRemaining;
@@ -2134,11 +2320,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
             }
         },
         [hostHwnd, &ctx]() {
-            const std::size_t prevCount = ctx.taskbarTracker.AllMetrics().size();
-            HandleTaskbarGeometryRefresh(hostHwnd, ctx, "Taskbar WinEvent");
-            if (ctx.taskbarTracker.AllMetrics().size() != prevCount) {
-                ArmGeometrySettle(hostHwnd, ctx, "Taskbar WinEvent");
-            }
+            ScheduleCoalescedTopologyRefresh(hostHwnd, ctx, "Taskbar WinEvent", false, false, true);
         }
     );
 
@@ -2281,8 +2463,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     // Cold-start Stage B: fatal exit only on explicit ACL/permission error; transient mount failures
     // (e.g., Explorer XAML visual tree still booting at logon) proceed into the message pump and retry.
     bool needsInitialRemount = false;
+    std::vector<std::uint64_t> initialNotReadyKeys;
     const auto initialMountReqs = BuildMountRequests(initialAllMetrics, ctx.renderer);
-    if (!ctx.bridge.MountAll(exeDir, initialMountReqs, true)) {
+    if (!ctx.bridge.MountAll(exeDir, initialMountReqs, true, &initialNotReadyKeys)) {
         const long mountHr = ctx.bridge.LastMountHResult();
         const bool aclIssue = (mountHr == E_ACCESSDENIED) || ctx.bridge.LastAclFixFailed();
         if (aclIssue) {
@@ -2745,6 +2928,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
 
     if (needsInitialRemount) {
         ScheduleNonBlockingRemount(hostHwnd, ctx, 150);
+    } else if (!initialNotReadyKeys.empty()) {
+        QueueNotReadyMounts(hostHwnd, ctx, initialNotReadyKeys, "INITIAL_MOUNT");
+        ArmGeometrySettle(hostHwnd, ctx, "INITIAL_MOUNT_SETTLE");
     }
 
     // Main UI / sensor / tray message pump
@@ -2765,6 +2951,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     }
     ctx.geometrySettle.Cancel();
     ::KillTimer(hostHwnd, kTimerGeometrySettle);
+    CancelTopologyCoalesce(hostHwnd, ctx);
     CancelIncrementalMountRetry(hostHwnd, ctx);
     SyncAutoUpdateTimer(hostHwnd, ctx, false);
     ctx.updater.Stop();

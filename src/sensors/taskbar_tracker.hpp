@@ -46,7 +46,8 @@ public:
         bool& outSizeOrDpiChanged,
         bool& outExplorerChanged,
         bool& outTopologyChanged,
-        bool* outRectChanged = nullptr
+        bool* outRectChanged = nullptr,
+        bool* outMonitorSwapped = nullptr
     );
 
     [[nodiscard]] const TaskbarMetrics& CurrentMetrics() const noexcept { return metrics_; }

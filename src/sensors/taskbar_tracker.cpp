@@ -235,13 +235,17 @@ bool TaskbarTracker::Refresh(
     bool& outSizeOrDpiChanged,
     bool& outExplorerChanged,
     bool& outTopologyChanged,
-    bool* outRectChanged
+    bool* outRectChanged,
+    bool* outMonitorSwapped
 ) {
     outSizeOrDpiChanged = false;
     outExplorerChanged = false;
     outTopologyChanged = false;
     if (outRectChanged != nullptr) {
         *outRectChanged = false;
+    }
+    if (outMonitorSwapped != nullptr) {
+        *outMonitorSwapped = false;
     }
 
     std::vector<TaskbarMetrics> queried;
@@ -273,6 +277,24 @@ bool TaskbarTracker::Refresh(
     bool topologyChanged = (queried.size() != allMetrics_.size());
     bool sizeOrDpiChanged = false;
     bool rectChanged = false;
+    bool monitorSwapped = (!explorerChanged && nextPrimary.monitor != metrics_.monitor);
+
+    // Detect if any surviving taskbar HWND moved to a different physical HMONITOR (e.g., primary swap).
+    if (!monitorSwapped) {
+        for (const auto& nxt : queried) {
+            for (const auto& cur : allMetrics_) {
+                if (cur.TaskbarKey() == nxt.TaskbarKey()) {
+                    if (cur.monitor != nxt.monitor) {
+                        monitorSwapped = true;
+                    }
+                    break;
+                }
+            }
+            if (monitorSwapped) {
+                break;
+            }
+        }
+    }
 
     if (!topologyChanged) {
         for (std::size_t i = 0; i < queried.size(); ++i) {
@@ -304,14 +326,18 @@ bool TaskbarTracker::Refresh(
     if (outRectChanged != nullptr) {
         *outRectChanged = rectChanged;
     }
+    if (outMonitorSwapped != nullptr) {
+        *outMonitorSwapped = monitorSwapped;
+    }
 
-    if (explorerChanged || topologyChanged || sizeOrDpiChanged || rectChanged) {
+    if (explorerChanged || topologyChanged || sizeOrDpiChanged || rectChanged || monitorSwapped) {
         LogInfo(
             "TaskbarTracker",
             "Taskbar topology/metrics updated (count=" + std::to_string(allMetrics_.size()) +
                 ", explorerChanged=" + (explorerChanged ? "true" : "false") +
                 ", topologyChanged=" + (topologyChanged ? "true" : "false") +
-                ", sizeOrDpiChanged=" + (sizeOrDpiChanged ? "true" : "false") + ")."
+                ", sizeOrDpiChanged=" + (sizeOrDpiChanged ? "true" : "false") +
+                ", monitorSwapped=" + (monitorSwapped ? "true" : "false") + ")."
         );
         for (const auto& m : allMetrics_) {
             LogMetrics("Taskbar active:", m);

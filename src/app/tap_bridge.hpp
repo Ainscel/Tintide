@@ -56,7 +56,8 @@ public:
     bool MountAll(
         const std::filesystem::path& exeDir,
         const std::vector<TaskbarMountRequest>& requests,
-        bool initialVisible = true
+        bool initialVisible = true,
+        std::vector<std::uint64_t>* outNotReadyKeys = nullptr
     );
     TapOpStatus RescanSlots();
     TapOpStatus MountSingleSurface(

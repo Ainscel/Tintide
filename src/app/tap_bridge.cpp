@@ -519,11 +519,15 @@ ProbeResult TapBridge::RunReadOnlyProbe(
 bool TapBridge::MountAll(
     const std::filesystem::path& exeDir,
     const std::vector<TaskbarMountRequest>& requests,
-    bool initialVisible
+    bool initialVisible,
+    std::vector<std::uint64_t>* outNotReadyKeys
 ) {
     Detach();
     lastMountHResult_ = S_OK;
     lastAclFixFailed_ = false;
+    if (outNotReadyKeys != nullptr) {
+        outNotReadyKeys->clear();
+    }
 
     if (requests.empty()) {
         LogError("TapBridge", "MountAll called with empty taskbar request list.");
@@ -662,7 +666,10 @@ bool TapBridge::MountAll(
     std::size_t mountedCount = 0;
     std::vector<const TaskbarMountRequest*> notReadyRequests;
 
-    auto sendMountRequest = [&](const TaskbarMountRequest& req, bool recordNotReady) -> bool {
+    auto sendMountRequest = [&](
+        const TaskbarMountRequest& req,
+        std::vector<const TaskbarMountRequest*>* notReadySink
+    ) -> bool {
         if (req.sharedSurfaceHandle == nullptr || req.metrics.hwnd == nullptr) {
             return true;
         }
@@ -724,8 +731,8 @@ bool TapBridge::MountAll(
                 << " logical=" << req.metrics.logicalWidth << "x" << req.metrics.logicalHeight;
             LogInfo("TapBridge", oss.str());
         } else if (mountReply.status == tap::TapStatus::NotReady) {
-            if (recordNotReady) {
-                notReadyRequests.push_back(&req);
+            if (notReadySink != nullptr) {
+                notReadySink->push_back(&req);
             }
             std::ostringstream oss;
             oss << "TAP reported NotReady for taskbar=0x" << std::hex << req.metrics.TaskbarKey()
@@ -742,13 +749,14 @@ bool TapBridge::MountAll(
     };
 
     for (const auto& req : requests) {
-        if (!sendMountRequest(req, true)) {
+        if (!sendMountRequest(req, &notReadyRequests)) {
             return false;
         }
     }
 
     // If we reused an existing dormant TAP V2 server that missed newly attached monitor(s),
     // trigger an in-place same-UI-thread RescanSlots without shutting down or re-injecting explorer.exe.
+    std::vector<const TaskbarMountRequest*> remainingNotReady;
     if (wasReused && !notReadyRequests.empty()) {
         LogInfo(
             "TapBridge",
@@ -765,22 +773,32 @@ bool TapBridge::MountAll(
         }
         if (rescanReply.status == tap::TapStatus::Ok) {
             for (const TaskbarMountRequest* req : notReadyRequests) {
-                if (!sendMountRequest(*req, false)) {
+                if (!sendMountRequest(*req, &remainingNotReady)) {
                     return false;
                 }
             }
         } else {
+            remainingNotReady = notReadyRequests;
             LogWarn(
                 "TapBridge",
                 "RescanSlots during MountAll returned status=" +
                     std::to_string(static_cast<std::uint32_t>(rescanReply.status))
             );
         }
+    } else {
+        remainingNotReady = notReadyRequests;
     }
 
     if (!primaryMounted && mountedCount == 0) {
         LogError("TapBridge", "MountAll failed: zero taskbar surfaces mounted.");
         return false;
+    }
+
+    if (outNotReadyKeys != nullptr) {
+        outNotReadyKeys->reserve(remainingNotReady.size());
+        for (const TaskbarMountRequest* req : remainingNotReady) {
+            outNotReadyKeys->push_back(req->metrics.TaskbarKey());
+        }
     }
 
     pipeHandle_ = std::move(pipe);
