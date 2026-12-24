@@ -40,6 +40,7 @@
 #include <stop_token>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 namespace {
 
@@ -269,8 +270,9 @@ struct HostContext {
     tintide::Updater updater;
     tintide::UpdateStatus latestUpdateStatus{};
     std::function<void()> onShowSettings;
-    tintide::sensors::DesktopClassification latestClassification{};
+    std::vector<tintide::sensors::ScreenClassification> latestClassifications;
     tintide::SuppressionFlags suppression{};
+    bool anyScreenFullscreenOrQuns = false;
     tintide::GeometrySettleScheduler geometrySettle{};
     tintide::RecoveryBackoff recoveryBackoff{};
     bool qunsRecheckTimerArmed = false;
@@ -301,8 +303,12 @@ struct HostContext {
     std::string activeSleepReason = "none";
 
     // Render / mount lifecycle state (locked only for GPU draw & rare remount/resize)
+    struct SavedSurfaceFrame {
+        tintide::RenderFrame frame{};
+        bool clearedForSleep = false;
+    };
     std::mutex renderMutex;
-    tintide::RenderFrame lastFrame{};
+    std::unordered_map<std::uint64_t, SavedSurfaceFrame> lastFrames;
     tintide::AppConfig lastConfig{};
     tintide::render::D3DRenderer renderer;
     tintide::TapBridge bridge;
@@ -318,11 +324,86 @@ struct HostContext {
     }
 };
 
+const tintide::sensors::DesktopClassification* FindScreenClassification(
+    const HostContext& ctx,
+    std::uint64_t taskbarKey
+) noexcept {
+    for (const auto& sc : ctx.latestClassifications) {
+        if (sc.taskbarKey == taskbarKey) {
+            return &sc.classification;
+        }
+    }
+    return nullptr;
+}
+
+const tintide::sensors::DesktopClassification& PrimaryScreenClassification(const HostContext& ctx) noexcept {
+    static const tintide::sensors::DesktopClassification kEmpty{};
+    for (const auto& sc : ctx.latestClassifications) {
+        if (sc.isPrimary) {
+            return sc.classification;
+        }
+    }
+    if (!ctx.latestClassifications.empty()) {
+        return ctx.latestClassifications.front().classification;
+    }
+    return kEmpty;
+}
+
+bool RepaintSavedFramesLocked(
+    HostContext& ctx,
+    const std::vector<tintide::TaskbarSurfaceSpec>& specs
+) {
+    std::vector<tintide::render::SurfaceDrawCommand> cmds;
+    cmds.reserve(specs.size());
+    const bool allowClearOnZero =
+        ctx.suppression.IsUserPaused() ||
+        !ctx.lastConfig.enableShoreline ||
+        ctx.lastConfig.shorelineMaxPx <= 0;
+
+    for (const auto& s : specs) {
+        const auto it = ctx.lastFrames.find(s.taskbarKey);
+        if (it == ctx.lastFrames.end()) {
+            cmds.push_back(tintide::render::SurfaceDrawCommand{
+                s.taskbarKey,
+                tintide::render::SurfaceDrawAction::ClearTransparent,
+                nullptr
+            });
+            continue;
+        }
+        const auto& saved = it->second;
+        const bool shouldShowClear =
+            saved.clearedForSleep ||
+            (allowClearOnZero &&
+             saved.frame.targetFpsTier == tintide::FrameRateTier::Sleep0Fps &&
+             saved.frame.maxTide < 0.001f &&
+             saved.frame.shorelineSmooth < 0.001f);
+        if (shouldShowClear) {
+            cmds.push_back(tintide::render::SurfaceDrawCommand{
+                s.taskbarKey,
+                tintide::render::SurfaceDrawAction::ClearTransparent,
+                nullptr
+            });
+        } else {
+            cmds.push_back(tintide::render::SurfaceDrawCommand{
+                s.taskbarKey,
+                tintide::render::SurfaceDrawAction::RenderRiver,
+                &saved.frame
+            });
+        }
+    }
+    return ctx.renderer.RenderFrameBatch(cmds, ctx.lastConfig);
+}
+
 void UpdateQunsRecheckTimer(HWND hwnd, HostContext& ctx) {
     if (hwnd == nullptr) {
         return;
     }
-    const bool needed = ctx.suppression.NeedsQunsRecheck();
+    const bool needed =
+        (ctx.suppression.fullscreenOrQuns || ctx.anyScreenFullscreenOrQuns) &&
+        !ctx.suppression.sessionLocked &&
+        !ctx.suppression.displayOff &&
+        !ctx.suppression.systemSuspended &&
+        !ctx.suppression.IsUserPaused();
     if (needed && !ctx.qunsRecheckTimerArmed) {
         if (::SetTimer(hwnd, kTimerQunsRecheck, kQunsRecheckIntervalMs, nullptr) != 0) {
             ctx.qunsRecheckTimerArmed = true;
@@ -390,8 +471,15 @@ void SyncColorSamplerRequest(HostContext& ctx, bool forceImmediateWindow = false
     const tintide::AppConfig cfg = (ctx.configStore != nullptr)
         ? ctx.configStore->CurrentConfig()
         : ctx.lastConfig;
+    const auto& primaryCls = PrimaryScreenClassification(ctx);
+    const bool globalFrozen =
+        ctx.suppression.sessionLocked ||
+        ctx.suppression.displayOff ||
+        ctx.suppression.systemSuspended;
+    const bool primaryFrozen = globalFrozen || primaryCls.isSuppressed;
+
     req.liveEnabled = (cfg.colorMode == "live");
-    req.isSleeping = ctx.suppression.IsDisplayFrozen() || ctx.suppression.IsUserPaused();
+    req.isSleeping = primaryFrozen || ctx.suppression.IsUserPaused();
     req.sampleAboveTaskbar = cfg.wallpaperSampleAboveTaskbar;
     req.windowSampleMode = (cfg.windowSampleMode == "edge")
         ? tintide::sensors::WindowSampleMode::EdgeOnly
@@ -399,37 +487,75 @@ void SyncColorSamplerRequest(HostContext& ctx, bool forceImmediateWindow = false
     req.windowBorderStartPx = cfg.windowBorderStartPx;
     req.colorDebounceLevel = cfg.colorDebounceLevel;
     req.taskbarGeom = tintide::TaskbarTracker::ToGeometry(ctx.taskbarTracker.CurrentMetrics());
-    req.primaryWindow = ctx.latestClassification.primaryPigmentTarget;
-    req.secondaryWindow = ctx.latestClassification.hasDualSplit
-        ? ctx.latestClassification.secondaryPigmentTarget
+    req.primaryWindow = primaryCls.primaryPigmentTarget;
+    req.secondaryWindow = primaryCls.hasDualSplit
+        ? primaryCls.secondaryPigmentTarget
         : tintide::sensors::PigmentTargetWindow{};
     ctx.colorSampler.UpdateRequest(req, forceImmediateWindow, forceImmediateWallpaper);
 }
 
 void PublishCurrentSnapshot(HostContext& ctx) {
-    const tintide::TaskbarMetrics& m = ctx.taskbarTracker.CurrentMetrics();
-    tintide::DesktopSnapshot snap{};
-    snap.hasMaximizedWindow = ctx.latestClassification.hasMaximizedWindow;
-    snap.isSuppressed = ctx.suppression.IsDisplayFrozen();
-    snap.isUserPaused = ctx.suppression.IsUserPaused();
-    snap.systemUsesLightTheme = ctx.themeSensor.IsLightTheme();
-    snap.taskbarWidthPx = m.widthPx;
-    snap.taskbarHeightPx = m.heightPx;
-    snap.dippedWindows = ctx.latestClassification.dippedWindows;
-    snap.hasDualSplit = ctx.latestClassification.hasDualSplit;
-    snap.splitBoundaryX = ctx.latestClassification.splitBoundaryX;
+    const auto& allMetrics = ctx.taskbarTracker.AllMetrics();
+    const bool globalDisplayFrozen =
+        ctx.suppression.sessionLocked ||
+        ctx.suppression.displayOff ||
+        ctx.suppression.systemSuspended;
+    const bool isUserPaused = ctx.suppression.IsUserPaused();
+    const bool isLightTheme = ctx.themeSensor.IsLightTheme();
+
+    bool hasLiveWallpaper = false;
+    tintide::WallpaperPalette liveWallpaper{};
+    bool hasLiveWindow = false;
+    tintide::WindowPalette liveWindow{};
+    bool hasLiveSecondaryWindow = false;
+    tintide::WindowPalette liveSecondaryWindow{};
     {
         std::lock_guard<std::mutex> lock(ctx.liveColorMutex);
-        snap.hasLiveWallpaperPalette = ctx.hasLiveWallpaperPalette;
-        snap.liveWallpaperPalette = ctx.liveWallpaperPalette;
-        snap.hasLiveWindowPalette = ctx.hasLiveWindowPalette;
-        snap.liveWindowPalette = ctx.liveWindowPalette;
-        snap.hasLiveSecondaryWindowPalette = ctx.hasLiveSecondaryWindowPalette;
-        snap.liveSecondaryWindowPalette = ctx.liveSecondaryWindowPalette;
+        hasLiveWallpaper = ctx.hasLiveWallpaperPalette;
+        liveWallpaper = ctx.liveWallpaperPalette;
+        hasLiveWindow = ctx.hasLiveWindowPalette;
+        liveWindow = ctx.liveWindowPalette;
+        hasLiveSecondaryWindow = ctx.hasLiveSecondaryWindowPalette;
+        liveSecondaryWindow = ctx.liveSecondaryWindowPalette;
     }
-    snap.mouseX = 0.5f;
-    snap.mouseEnergy = 0.0f;
-    ctx.snapshotChannel.PublishSnapshot(std::move(snap));
+
+    std::vector<tintide::MonitorSnapshot> monitorSnapshots;
+    monitorSnapshots.reserve(allMetrics.size());
+    for (const auto& m : allMetrics) {
+        const std::uint64_t key = m.TaskbarKey();
+        const auto* cls = FindScreenClassification(ctx, key);
+
+        tintide::MonitorSnapshot monSnap{};
+        monSnap.taskbarKey = key;
+        monSnap.isPrimary = m.isPrimary;
+
+        tintide::DesktopSnapshot& snap = monSnap.snapshot;
+        snap.hasMaximizedWindow = (cls != nullptr) ? cls->hasMaximizedWindow : false;
+        snap.isSuppressed = globalDisplayFrozen || ((cls != nullptr) ? cls->isSuppressed : false);
+        snap.isUserPaused = isUserPaused;
+        snap.systemUsesLightTheme = isLightTheme;
+        snap.taskbarWidthPx = m.widthPx;
+        snap.taskbarHeightPx = m.heightPx;
+        if (cls != nullptr) {
+            snap.dippedWindows = cls->dippedWindows;
+            snap.hasDualSplit = cls->hasDualSplit;
+            snap.splitBoundaryX = cls->splitBoundaryX;
+        }
+        snap.hasLiveWallpaperPalette = hasLiveWallpaper;
+        snap.liveWallpaperPalette = liveWallpaper;
+        if (m.isPrimary) {
+            snap.hasLiveWindowPalette = hasLiveWindow;
+            snap.liveWindowPalette = liveWindow;
+            snap.hasLiveSecondaryWindowPalette = hasLiveSecondaryWindow;
+            snap.liveSecondaryWindowPalette = liveSecondaryWindow;
+        }
+        snap.mouseX = 0.5f;
+        snap.mouseEnergy = 0.0f;
+
+        monitorSnapshots.push_back(std::move(monSnap));
+    }
+
+    ctx.snapshotChannel.PublishMonitorSnapshots(std::move(monitorSnapshots));
 }
 
 void ScheduleNonBlockingRemount(HWND hwnd, HostContext& ctx, UINT initialDelayMs);
@@ -598,16 +724,7 @@ void AttemptRenderDeviceRecovery(HWND hwnd, HostContext& ctx) {
         std::lock_guard<std::mutex> lock(ctx.renderMutex);
         ctx.bridge.Detach();
         if (ctx.renderer.RecoverDevice(allSpecs)) {
-            const bool shouldShowClear =
-                (ctx.suppression.IsUserPaused() || !ctx.lastConfig.enableShoreline || ctx.lastConfig.shorelineMaxPx <= 0) &&
-                ctx.lastFrame.targetFpsTier == tintide::FrameRateTier::Sleep0Fps &&
-                ctx.lastFrame.maxTide < 0.001f &&
-                ctx.lastFrame.shorelineSmooth < 0.001f;
-            if (shouldShowClear) {
-                ctx.renderer.RenderClearTransparentAll();
-            } else {
-                ctx.renderer.RenderRiverAll(ctx.lastFrame, ctx.lastConfig);
-            }
+            RepaintSavedFramesLocked(ctx, allSpecs);
             const auto mountReqs = BuildMountRequests(allMetrics, ctx.renderer);
             recovered = ctx.bridge.MountAll(ctx.exeDir, mountReqs, !ctx.suppression.IsUserPaused());
         }
@@ -616,7 +733,7 @@ void AttemptRenderDeviceRecovery(HWND hwnd, HostContext& ctx) {
     if (recovered) {
         ctx.recoveryBackoff.Reset();
         ctx.renderRecoveryPending.store(false, std::memory_order_release);
-        ctx.windowSensor.UpdateTaskbarMetrics(metrics);
+        ctx.windowSensor.UpdateTaskbars(allMetrics);
         ctx.colorSampler.NotifyDisplayTopologyChanged();
         SyncColorSamplerRequest(ctx, true, true);
         SyncTrayShadow(ctx);
@@ -683,7 +800,7 @@ void HandleTaskbarGeometryRefresh(
         VerifyTapHealthOrRemount(hwnd, ctx, allMetrics, reason);
     }
 
-    ctx.windowSensor.UpdateTaskbarMetrics(metrics);
+    ctx.windowSensor.UpdateTaskbars(allMetrics);
     if (sizeOrDpiChanged || resetColorTopology) {
         ctx.colorSampler.NotifyDisplayTopologyChanged();
     }
@@ -996,16 +1113,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 std::lock_guard<std::mutex> lock(ctx->renderMutex);
                 ctx->bridge.Detach();
                 if (ctx->renderer.RecreateAllSurfaces(allSpecs)) {
-                    const bool shouldShowClear =
-                        (ctx->suppression.IsUserPaused() || !ctx->lastConfig.enableShoreline || ctx->lastConfig.shorelineMaxPx <= 0) &&
-                        ctx->lastFrame.targetFpsTier == tintide::FrameRateTier::Sleep0Fps &&
-                        ctx->lastFrame.maxTide < 0.001f &&
-                        ctx->lastFrame.shorelineSmooth < 0.001f;
-                    if (shouldShowClear) {
-                        ctx->renderer.RenderClearTransparentAll();
-                    } else {
-                        ctx->renderer.RenderRiverAll(ctx->lastFrame, ctx->lastConfig);
-                    }
+                    RepaintSavedFramesLocked(*ctx, allSpecs);
                     const auto mountReqs = BuildMountRequests(allMetrics, ctx->renderer);
                     mounted = ctx->bridge.MountAll(ctx->exeDir, mountReqs, !ctx->suppression.IsUserPaused());
                 }
@@ -1015,7 +1123,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 ctx->remountAttemptsRemaining = 0;
                 ctx->trayIcon.UpdateDpi(metrics.dpi);
                 ctx->trayIcon.Rebuild();
-                ctx->windowSensor.UpdateTaskbarMetrics(metrics);
+                ctx->windowSensor.UpdateTaskbars(allMetrics);
                 ctx->colorSampler.NotifyDisplayTopologyChanged();
                 SyncColorSamplerRequest(*ctx, true, true);
                 SyncTrayShadow(*ctx);
@@ -1506,6 +1614,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     }
 
     // Start live Win11 sensors on UI main thread before mounting so initial frame matches real desktop.
+    const auto& initialAllMetrics = ctx.taskbarTracker.AllMetrics();
+    const auto initialAllSpecs = tintide::TaskbarTracker::ToSurfaceSpecs(initialAllMetrics);
+    ctx.snapshotChannel.PublishSurfaceSpecs(initialAllSpecs);
+
     ctx.themeSensor.Start(hostHwnd, kMsgThemeChanged);
     ctx.windowSensor.UpdateOptions(BuildWindowClassifierOptions(configStore.CurrentConfig()));
     ctx.windowSensor.Start(
@@ -1513,26 +1625,36 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         kTimerSensorCoalesce,
         kTimerVelocityDecay,
         kTimerSensorSettle,
-        initialMetrics,
-        [hostHwnd, &ctx](const tintide::sensors::DesktopClassification& classification) {
-            ctx.latestClassification = classification;
+        initialAllMetrics,
+        [hostHwnd, &ctx](const std::vector<tintide::sensors::ScreenClassification>& classifications) {
+            ctx.latestClassifications = classifications;
+            std::size_t suppressedCount = 0;
+            for (const auto& sc : classifications) {
+                if (sc.classification.isSuppressed) {
+                    ++suppressedCount;
+                }
+            }
+            const auto summary = tintide::ComputeMultiScreenSuppression(
+                ctx.suppression,
+                classifications.size(),
+                suppressedCount
+            );
+            ctx.anyScreenFullscreenOrQuns = summary.anyFullscreenOrQuns;
+
             tintide::SuppressionFlags next = ctx.suppression;
-            next.fullscreenOrQuns = classification.isSuppressed;
+            next.fullscreenOrQuns = !classifications.empty() && (suppressedCount >= classifications.size());
             if (next != ctx.suppression) {
                 ApplySuppressionUpdate(hostHwnd, ctx, next, false);
             } else {
+                UpdateQunsRecheckTimer(hostHwnd, ctx);
                 SyncColorSamplerRequest(ctx);
                 PublishCurrentSnapshot(ctx);
             }
         },
         [hostHwnd, &ctx]() {
-            HandleTaskbarGeometryRefresh(hostHwnd, ctx, "Shell_TrayWnd LOCATIONCHANGE");
+            HandleTaskbarGeometryRefresh(hostHwnd, ctx, "Taskbar LOCATIONCHANGE");
         }
     );
-
-    const auto& initialAllMetrics = ctx.taskbarTracker.AllMetrics();
-    const auto initialAllSpecs = tintide::TaskbarTracker::ToSurfaceSpecs(initialAllMetrics);
-    ctx.snapshotChannel.PublishSurfaceSpecs(initialAllSpecs);
 
     if (!ctx.renderer.Initialize(initialAllSpecs, shaderPath)) {
         tintide::LogError("Main", "D3DRenderer::Initialize failed; aborting mount.");
@@ -1553,36 +1675,119 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         return 1;
     }
 
-    // Seed initial simulation frame from live desktop snapshot before mounting.
-    tintide::sim::TideSim tideSim;
-    tintide::sim::PigmentSim pigmentSim;
-    tintide::sim::PigmentSim secondaryPigmentSim(0x53656350u);
-    pigmentSim.Reset(initialConfig.colorPreset, false);
-    secondaryPigmentSim.Reset(initialConfig.colorPreset, false);
+    // Seed initial per-monitor simulation frames from live desktop snapshots before mounting.
+    struct MonitorSimState {
+        std::uint64_t taskbarKey = 0;
+        bool isPrimary = false;
+        tintide::sim::TideSim tideSim;
+        tintide::sim::PigmentSim pigmentSim;
+        tintide::sim::PigmentSim secondaryPigmentSim;
+        tintide::RenderFrame lastFrame{};
+        bool clearedForSleep = false;
+        bool snappedFirstLiveWallpaper = false;
 
-    tintide::DesktopSnapshot initialSnapshot = ctx.snapshotChannel.CurrentSnapshot();
-    initialSnapshot.colorPreset = initialConfig.colorPreset;
-    {
-        tintide::RenderFrame initialFrame{};
-        tideSim.Step(1.0f / 60.0f, initialSnapshot, initialConfig, initialFrame);
-        pigmentSim.Step(1.0f / 60.0f, initialConfig, initialFrame);
-        const bool initialDualActive =
-            (initialConfig.colorMode == "live") &&
-            initialSnapshot.hasDualSplit &&
-            initialSnapshot.hasLiveSecondaryWindowPalette;
-        secondaryPigmentSim.StepSecondary(
-            1.0f / 60.0f,
-            initialConfig,
-            initialDualActive,
-            initialSnapshot.splitBoundaryX,
-            initialFrame
-        );
-        ctx.lastFrame = initialFrame;
-        if (initialSnapshot.isSuppressed) {
-            ctx.renderer.RenderClearTransparentAll();
-        } else {
-            ctx.renderer.RenderRiverAll(initialFrame, initialConfig);
+        MonitorSimState(std::uint64_t key, bool primary, std::uint32_t seedOffset, std::string_view preset)
+            : taskbarKey(key),
+              isPrimary(primary),
+              tideSim(0x54696E74u ^ seedOffset),
+              pigmentSim(0x5069676Du ^ seedOffset),
+              secondaryPigmentSim(0x53656350u ^ seedOffset) {
+            pigmentSim.Reset(preset, false);
+            secondaryPigmentSim.Reset(preset, false);
         }
+    };
+
+    auto seedOffsetForKey = [](std::uint64_t key, bool isPrimary) noexcept -> std::uint32_t {
+        if (isPrimary) {
+            return 0u;
+        }
+        const std::uint32_t lo = static_cast<std::uint32_t>(key & 0xFFFFFFFFu);
+        const std::uint32_t hi = static_cast<std::uint32_t>((key >> 32) & 0xFFFFFFFFu);
+        return (lo ^ (hi * 0x9E3779B9u) ^ 0xA5A55A5Au);
+    };
+
+    auto applyPaletteTargets = [](
+        MonitorSimState& sim,
+        const tintide::DesktopSnapshot& snap,
+        const tintide::AppConfig& cfg
+    ) {
+        if (cfg.colorMode == "live") {
+            if (snap.hasLiveWallpaperPalette) {
+                if (!sim.snappedFirstLiveWallpaper) {
+                    sim.pigmentSim.ResetWallpaperPalette(snap.liveWallpaperPalette);
+                    sim.snappedFirstLiveWallpaper = true;
+                } else {
+                    sim.pigmentSim.SetTargetWallpaperPalette(snap.liveWallpaperPalette);
+                }
+            }
+            if (snap.hasLiveWindowPalette) {
+                sim.pigmentSim.SetTargetPalette(snap.liveWindowPalette);
+            } else {
+                sim.pigmentSim.SetTargetPalette(tintide::ResolvePresetPalette(cfg.colorPreset));
+            }
+            if (snap.hasDualSplit && snap.hasLiveSecondaryWindowPalette) {
+                sim.secondaryPigmentSim.SetTargetPalette(snap.liveSecondaryWindowPalette);
+            }
+        } else {
+            sim.snappedFirstLiveWallpaper = false;
+            sim.pigmentSim.SetTargetWallpaperPalette(tintide::WallpaperPalette{});
+            sim.pigmentSim.SetTargetPalette(tintide::ResolvePresetPalette(cfg.colorPreset));
+        }
+    };
+
+    std::vector<tintide::MonitorSnapshot> initialSnapshots = ctx.snapshotChannel.CurrentMonitorSnapshots();
+    if (initialSnapshots.empty()) {
+        PublishCurrentSnapshot(ctx);
+        initialSnapshots = ctx.snapshotChannel.CurrentMonitorSnapshots();
+    }
+
+    std::unordered_map<std::uint64_t, MonitorSimState> monitorSims;
+    {
+        std::vector<tintide::render::SurfaceDrawCommand> initCommands;
+        initCommands.reserve(initialSnapshots.size());
+        for (auto& monSnap : initialSnapshots) {
+            monSnap.snapshot.colorPreset = initialConfig.colorPreset;
+            auto [it, inserted] = monitorSims.try_emplace(
+                monSnap.taskbarKey,
+                monSnap.taskbarKey,
+                monSnap.isPrimary,
+                seedOffsetForKey(monSnap.taskbarKey, monSnap.isPrimary),
+                initialConfig.colorPreset
+            );
+            (void)inserted;
+            MonitorSimState& sim = it->second;
+            applyPaletteTargets(sim, monSnap.snapshot, initialConfig);
+
+            tintide::RenderFrame initialFrame{};
+            sim.tideSim.Step(1.0f / 60.0f, monSnap.snapshot, initialConfig, initialFrame);
+            sim.pigmentSim.Step(1.0f / 60.0f, initialConfig, initialFrame);
+            const bool initialDualActive =
+                (initialConfig.colorMode == "live") &&
+                monSnap.snapshot.hasDualSplit &&
+                monSnap.snapshot.hasLiveSecondaryWindowPalette;
+            sim.secondaryPigmentSim.StepSecondary(
+                1.0f / 60.0f,
+                initialConfig,
+                initialDualActive,
+                monSnap.snapshot.splitBoundaryX,
+                initialFrame
+            );
+            sim.lastFrame = initialFrame;
+            sim.clearedForSleep = monSnap.snapshot.isSuppressed;
+
+            ctx.lastFrames[monSnap.taskbarKey] = HostContext::SavedSurfaceFrame{
+                sim.lastFrame,
+                sim.clearedForSleep
+            };
+            initCommands.push_back(tintide::render::SurfaceDrawCommand{
+                monSnap.taskbarKey,
+                monSnap.snapshot.isSuppressed
+                    ? tintide::render::SurfaceDrawAction::ClearTransparent
+                    : tintide::render::SurfaceDrawAction::RenderRiver,
+                &sim.lastFrame
+            });
+        }
+        ctx.renderer.RenderFrameBatch(initCommands, initialConfig);
     }
 
     // Cold-start Stage B: fatal exit only on explicit ACL/permission error; transient mount failures
@@ -1757,8 +1962,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     }
 
     // Dedicated render thread driven by 3-tier adaptive FramePacer (60 / 30 / 0 fps event sleep).
-    std::jthread renderThread([&ctx, &configStore, &tideSim, &pigmentSim, &secondaryPigmentSim, initialConfig, initialSnapshot](
-                                  std::stop_token stopToken) {
+    std::jthread renderThread(
+        [&ctx,
+         &configStore,
+         monitorSims = std::move(monitorSims),
+         seedOffsetForKey,
+         applyPaletteTargets,
+         initialConfig,
+         initialSnapshots](std::stop_token stopToken) mutable {
         std::atomic<bool> stopFlag{false};
         std::stop_callback stopWake(stopToken, [&ctx, &stopFlag]() {
             stopFlag.store(true, std::memory_order_release);
@@ -1769,9 +1980,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         std::uint64_t seenConfigGen = 0;
         configStore.PollLatest(seenConfigGen, activeConfig);
 
-        tintide::DesktopSnapshot activeSnapshot = initialSnapshot;
+        std::vector<tintide::MonitorSnapshot> activeSnapshots = initialSnapshots;
         std::uint64_t seenSnapshotGen = 0;
-        ctx.snapshotChannel.PollSnapshot(seenSnapshotGen, activeSnapshot);
+        ctx.snapshotChannel.PollMonitorSnapshots(seenSnapshotGen, activeSnapshots);
 
         std::vector<tintide::TaskbarSurfaceSpec> activeSurfaces;
         std::uint64_t seenSurfaceGen = 0;
@@ -1779,10 +1990,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
 
         std::uint64_t seenShaderGen = ctx.shaderReloadGen.load(std::memory_order_acquire);
 
-        bool clearedForSleep = initialSnapshot.isSuppressed;
         bool wokeFromSleep = false;
-        bool snappedFirstLiveWallpaper = false;
         auto lastFrameTime = std::chrono::steady_clock::now();
+
+        auto findSnapshot = [&activeSnapshots](std::uint64_t key) -> const tintide::MonitorSnapshot* {
+            for (const auto& s : activeSnapshots) {
+                if (s.taskbarKey == key) {
+                    return &s;
+                }
+            }
+            return nullptr;
+        };
 
         while (!stopToken.stop_requested()) {
             const auto frameStart = std::chrono::steady_clock::now();
@@ -1794,33 +2012,40 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
             }
 
             const bool configUpdated = configStore.PollLatest(seenConfigGen, activeConfig);
-            const bool snapshotUpdated = ctx.snapshotChannel.PollSnapshot(seenSnapshotGen, activeSnapshot);
-            activeSnapshot.colorPreset = activeConfig.colorPreset;
+            const bool snapshotUpdated = ctx.snapshotChannel.PollMonitorSnapshots(seenSnapshotGen, activeSnapshots);
 
-            if (configUpdated || snapshotUpdated) {
-                if (activeConfig.colorMode == "live") {
-                    if (activeSnapshot.hasLiveWallpaperPalette) {
-                        if (!snappedFirstLiveWallpaper) {
-                            pigmentSim.ResetWallpaperPalette(activeSnapshot.liveWallpaperPalette);
-                            snappedFirstLiveWallpaper = true;
-                        } else {
-                            pigmentSim.SetTargetWallpaperPalette(activeSnapshot.liveWallpaperPalette);
-                        }
-                    }
-                    if (activeSnapshot.hasLiveWindowPalette) {
-                        pigmentSim.SetTargetPalette(activeSnapshot.liveWindowPalette);
-                    } else {
-                        pigmentSim.SetTargetPalette(tintide::ResolvePresetPalette(activeConfig.colorPreset));
-                    }
-                    if (activeSnapshot.hasDualSplit && activeSnapshot.hasLiveSecondaryWindowPalette) {
-                        secondaryPigmentSim.SetTargetPalette(activeSnapshot.liveSecondaryWindowPalette);
-                    }
+            // Sync MonitorSimState map with activeSnapshots (create newly added monitors, prune removed ones).
+            bool simsTopologyChanged = false;
+            for (auto& monSnap : activeSnapshots) {
+                monSnap.snapshot.colorPreset = activeConfig.colorPreset;
+                auto it = monitorSims.find(monSnap.taskbarKey);
+                if (it == monitorSims.end()) {
+                    auto [createdIt, inserted] = monitorSims.try_emplace(
+                        monSnap.taskbarKey,
+                        monSnap.taskbarKey,
+                        monSnap.isPrimary,
+                        seedOffsetForKey(monSnap.taskbarKey, monSnap.isPrimary),
+                        activeConfig.colorPreset
+                    );
+                    (void)inserted;
+                    applyPaletteTargets(createdIt->second, monSnap.snapshot, activeConfig);
+                    simsTopologyChanged = true;
                 } else {
-                    snappedFirstLiveWallpaper = false;
-                    pigmentSim.SetTargetWallpaperPalette(tintide::WallpaperPalette{});
-                    pigmentSim.SetTargetPalette(tintide::ResolvePresetPalette(activeConfig.colorPreset));
+                    it->second.isPrimary = monSnap.isPrimary;
+                    if (configUpdated || snapshotUpdated) {
+                        applyPaletteTargets(it->second, monSnap.snapshot, activeConfig);
+                    }
                 }
             }
+            for (auto it = monitorSims.begin(); it != monitorSims.end();) {
+                if (findSnapshot(it->first) == nullptr) {
+                    it = monitorSims.erase(it);
+                    simsTopologyChanged = true;
+                } else {
+                    ++it;
+                }
+            }
+            (void)simsTopologyChanged;
 
             auto requestRenderRecovery = [&ctx]() {
                 if (!ctx.renderRecoveryPending.exchange(true, std::memory_order_acq_rel)) {
@@ -1852,17 +2077,34 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
                         std::vector<std::uint64_t> createdKeys;
                         if (!ctx.renderer.SyncSurfaces(activeSurfaces, createdKeys)) {
                             requestRenderRecovery();
-                        } else if (activeSnapshot.isSuppressed) {
-                            // ResizeBuffers clears SwapChain pixels; repaint frozen frame once so exiting
-                            // fullscreen after a resolution change never flashes a blank taskbar.
-                            const bool repainted = clearedForSleep
-                                ? ctx.renderer.RenderClearTransparentAll()
-                                : ctx.renderer.RenderRiverAll(ctx.lastFrame, ctx.lastConfig);
-                            if (!repainted && ctx.renderer.IsDeviceLost()) {
-                                requestRenderRecovery();
-                            }
                         } else {
-                            clearedForSleep = false;
+                            // ResizeBuffers clears SwapChain pixels; repaint any frozen monitor once so
+                            // exiting fullscreen after a resolution change never flashes a blank taskbar.
+                            std::vector<tintide::render::SurfaceDrawCommand> frozenRepaints;
+                            for (const auto& spec : activeSurfaces) {
+                                const auto* snap = findSnapshot(spec.taskbarKey);
+                                auto simIt = monitorSims.find(spec.taskbarKey);
+                                if (simIt == monitorSims.end()) {
+                                    continue;
+                                }
+                                if (snap != nullptr && snap->snapshot.isSuppressed) {
+                                    frozenRepaints.push_back(tintide::render::SurfaceDrawCommand{
+                                        spec.taskbarKey,
+                                        simIt->second.clearedForSleep
+                                            ? tintide::render::SurfaceDrawAction::ClearTransparent
+                                            : tintide::render::SurfaceDrawAction::RenderRiver,
+                                        &simIt->second.lastFrame
+                                    });
+                                } else {
+                                    simIt->second.clearedForSleep = false;
+                                }
+                            }
+                            if (!frozenRepaints.empty()) {
+                                if (!ctx.renderer.RenderFrameBatch(frozenRepaints, activeConfig) &&
+                                    ctx.renderer.IsDeviceLost()) {
+                                    requestRenderRecovery();
+                                }
+                            }
                         }
                     }
                 }
@@ -1871,82 +2113,132 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
             const std::uint64_t curShaderGen = ctx.shaderReloadGen.load(std::memory_order_acquire);
             if (curShaderGen != seenShaderGen) {
                 seenShaderGen = curShaderGen;
-                if (!activeSnapshot.isSuppressed && !activeSnapshot.isUserPaused) {
-                    clearedForSleep = false;
-                }
-            }
-
-            // Passive display avoidance (fullscreen video/game, lock screen, display off, suspend):
-            // Freeze the SwapChain image and TideSim/PigmentSim state in place at 0 fps.
-            if (activeSnapshot.isSuppressed) {
-                const auto paceRes = ctx.framePacer.WaitForNextFrame(
-                    tintide::FrameRateTier::Sleep0Fps,
-                    frameStart,
-                    stopFlag,
-                    ctx.CurrentSleepReason()
-                );
-                if (paceRes == tintide::render::PaceResult::WokenFromSleep) {
-                    wokeFromSleep = true;
-                    lastFrameTime = std::chrono::steady_clock::now();
-                }
-                continue;
-            }
-
-            tintide::RenderFrame frame{};
-            tideSim.Step(dt, activeSnapshot, activeConfig, frame);
-            pigmentSim.Step(dt, activeConfig, frame);
-            const bool dualSplitActive =
-                (activeConfig.colorMode == "live") &&
-                activeSnapshot.hasDualSplit &&
-                activeSnapshot.hasLiveSecondaryWindowPalette;
-            secondaryPigmentSim.StepSecondary(
-                dt,
-                activeConfig,
-                dualSplitActive,
-                activeSnapshot.splitBoundaryX,
-                frame
-            );
-
-            if (frame.targetFpsTier == tintide::FrameRateTier::Sleep0Fps) {
-                if (!clearedForSleep) {
-                    std::lock_guard<std::mutex> lock(ctx.renderMutex);
-                    ctx.lastFrame = frame;
-                    ctx.lastConfig = activeConfig;
-                    if (ctx.renderer.IsReady()) {
-                        if (!ctx.renderer.RenderClearTransparentAll() && ctx.renderer.IsDeviceLost()) {
-                            requestRenderRecovery();
+                for (const auto& monSnap : activeSnapshots) {
+                    if (!monSnap.snapshot.isSuppressed && !monSnap.snapshot.isUserPaused) {
+                        if (auto it = monitorSims.find(monSnap.taskbarKey); it != monitorSims.end()) {
+                            it->second.clearedForSleep = false;
                         }
                     }
-                    clearedForSleep = true;
                 }
-
-                const auto paceRes = ctx.framePacer.WaitForNextFrame(
-                    tintide::FrameRateTier::Sleep0Fps,
-                    frameStart,
-                    stopFlag,
-                    activeSnapshot.isUserPaused ? "user-paused" : "idle-no-shoreline"
-                );
-                if (paceRes == tintide::render::PaceResult::WokenFromSleep) {
-                    wokeFromSleep = true;
-                    lastFrameTime = std::chrono::steady_clock::now();
-                }
-                continue;
             }
 
-            clearedForSleep = false;
-            {
+            std::vector<tintide::render::SurfaceDrawCommand> drawCommands;
+            drawCommands.reserve(activeSnapshots.size());
+            std::vector<tintide::FrameRateTier> screenTiers;
+            screenTiers.reserve(activeSnapshots.size());
+
+            bool anyDrawAction = false;
+            bool allSuppressed = !activeSnapshots.empty();
+            bool anyUserPaused = false;
+
+            for (const auto& monSnap : activeSnapshots) {
+                auto simIt = monitorSims.find(monSnap.taskbarKey);
+                if (simIt == monitorSims.end()) {
+                    continue;
+                }
+                MonitorSimState& sim = simIt->second;
+                anyUserPaused = anyUserPaused || monSnap.snapshot.isUserPaused;
+
+                // Per-screen passive display avoidance: freeze this screen's SwapChain & simulation
+                // in place at 0 fps without affecting other active monitors.
+                if (monSnap.snapshot.isSuppressed) {
+                    screenTiers.push_back(tintide::FrameRateTier::Sleep0Fps);
+                    drawCommands.push_back(tintide::render::SurfaceDrawCommand{
+                        monSnap.taskbarKey,
+                        tintide::render::SurfaceDrawAction::Skip,
+                        nullptr
+                    });
+                    continue;
+                }
+
+                allSuppressed = false;
+
+                tintide::RenderFrame frame{};
+                sim.tideSim.Step(dt, monSnap.snapshot, activeConfig, frame);
+                sim.pigmentSim.Step(dt, activeConfig, frame);
+                const bool dualSplitActive =
+                    (activeConfig.colorMode == "live") &&
+                    monSnap.snapshot.hasDualSplit &&
+                    monSnap.snapshot.hasLiveSecondaryWindowPalette;
+                sim.secondaryPigmentSim.StepSecondary(
+                    dt,
+                    activeConfig,
+                    dualSplitActive,
+                    monSnap.snapshot.splitBoundaryX,
+                    frame
+                );
+                sim.lastFrame = frame;
+                screenTiers.push_back(frame.targetFpsTier);
+
+                if (frame.targetFpsTier == tintide::FrameRateTier::Sleep0Fps) {
+                    if (!sim.clearedForSleep) {
+                        drawCommands.push_back(tintide::render::SurfaceDrawCommand{
+                            monSnap.taskbarKey,
+                            tintide::render::SurfaceDrawAction::ClearTransparent,
+                            nullptr
+                        });
+                        sim.clearedForSleep = true;
+                        anyDrawAction = true;
+                    } else {
+                        drawCommands.push_back(tintide::render::SurfaceDrawCommand{
+                            monSnap.taskbarKey,
+                            tintide::render::SurfaceDrawAction::Skip,
+                            nullptr
+                        });
+                    }
+                } else {
+                    sim.clearedForSleep = false;
+                    drawCommands.push_back(tintide::render::SurfaceDrawCommand{
+                        monSnap.taskbarKey,
+                        tintide::render::SurfaceDrawAction::RenderRiver,
+                        &sim.lastFrame
+                    });
+                    anyDrawAction = true;
+                }
+            }
+
+            if (anyDrawAction) {
                 std::lock_guard<std::mutex> lock(ctx.renderMutex);
-                ctx.lastFrame = frame;
                 ctx.lastConfig = activeConfig;
+                for (const auto& [key, sim] : monitorSims) {
+                    ctx.lastFrames[key] = HostContext::SavedSurfaceFrame{
+                        sim.lastFrame,
+                        sim.clearedForSleep
+                    };
+                }
                 if (ctx.renderer.IsReady()) {
-                    if (!ctx.renderer.RenderRiverAll(frame, activeConfig) && ctx.renderer.IsDeviceLost()) {
+                    if (!ctx.renderer.RenderFrameBatch(drawCommands, activeConfig) &&
+                        ctx.renderer.IsDeviceLost()) {
                         requestRenderRecovery();
                     }
                 }
             }
 
+            const tintide::FrameRateTier effectiveTier = tintide::AggregateFrameRateTiers(screenTiers);
+            if (effectiveTier == tintide::FrameRateTier::Sleep0Fps) {
+                std::string sleepReason;
+                if (allSuppressed) {
+                    sleepReason = ctx.CurrentSleepReason();
+                } else if (anyUserPaused) {
+                    sleepReason = "user-paused";
+                } else {
+                    sleepReason = "idle-no-shoreline";
+                }
+                const auto paceRes = ctx.framePacer.WaitForNextFrame(
+                    tintide::FrameRateTier::Sleep0Fps,
+                    frameStart,
+                    stopFlag,
+                    sleepReason
+                );
+                if (paceRes == tintide::render::PaceResult::WokenFromSleep) {
+                    wokeFromSleep = true;
+                    lastFrameTime = std::chrono::steady_clock::now();
+                }
+                continue;
+            }
+
             ctx.framePacer.WaitForNextFrame(
-                frame.targetFpsTier,
+                effectiveTier,
                 frameStart,
                 stopFlag,
                 {},

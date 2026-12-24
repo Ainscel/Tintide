@@ -24,6 +24,12 @@ struct TaskbarSurfaceSpec {
     SurfaceSpec spec{};
 };
 
+struct MonitorSnapshot {
+    std::uint64_t taskbarKey = 0;
+    bool isPrimary = false;
+    DesktopSnapshot snapshot{};
+};
+
 // Lightweight thread-safe snapshot bridge between the UI/sensor main thread
 // (single writer) and the dedicated render thread (single reader).
 // Publishing never waits on GPU Present() or DwmFlush().
@@ -65,6 +71,47 @@ public:
     [[nodiscard]] DesktopSnapshot CurrentSnapshot() const {
         std::lock_guard<std::mutex> lock(snapshotMutex_);
         return latestSnapshot_;
+    }
+
+    void PublishMonitorSnapshots(std::vector<MonitorSnapshot> snapshots) {
+        {
+            std::lock_guard<std::mutex> lock(snapshotMutex_);
+            if (!snapshots.empty()) {
+                const MonitorSnapshot* primary = &snapshots.front();
+                for (const auto& s : snapshots) {
+                    if (s.isPrimary) {
+                        primary = &s;
+                        break;
+                    }
+                }
+                latestSnapshot_ = primary->snapshot;
+            }
+            latestMonitorSnapshots_ = std::move(snapshots);
+        }
+        snapshotGen_.fetch_add(1, std::memory_order_release);
+        monitorSnapshotsGen_.fetch_add(1, std::memory_order_release);
+        NotifyWake();
+    }
+
+    bool PollMonitorSnapshots(
+        std::uint64_t& inOutGeneration,
+        std::vector<MonitorSnapshot>& outSnapshots
+    ) const {
+        const std::uint64_t currentGen = monitorSnapshotsGen_.load(std::memory_order_acquire);
+        if (currentGen == inOutGeneration) {
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(snapshotMutex_);
+            outSnapshots = latestMonitorSnapshots_;
+        }
+        inOutGeneration = currentGen;
+        return true;
+    }
+
+    [[nodiscard]] std::vector<MonitorSnapshot> CurrentMonitorSnapshots() const {
+        std::lock_guard<std::mutex> lock(snapshotMutex_);
+        return latestMonitorSnapshots_;
     }
 
     void PublishSurfaceSpec(const SurfaceSpec& spec) {
@@ -128,7 +175,9 @@ private:
 
     mutable std::mutex snapshotMutex_;
     DesktopSnapshot latestSnapshot_{};
+    std::vector<MonitorSnapshot> latestMonitorSnapshots_;
     std::atomic<std::uint64_t> snapshotGen_{0};
+    std::atomic<std::uint64_t> monitorSnapshotsGen_{0};
 
     mutable std::mutex surfaceMutex_;
     SurfaceSpec latestSurface_{};

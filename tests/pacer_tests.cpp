@@ -276,6 +276,48 @@ void TestPerformanceModesMultiVBlankPacing() {
     EXPECT_TRUE(countFlushesAt60Hz(tintide::FrameRateTier::Calm30Fps, "ultra_eco") == 4);
 }
 
+void TestMultiScreenTierAndSuppressionAggregation() {
+    using tintide::FrameRateTier;
+
+    // Empty or all Sleep0Fps -> Sleep0Fps (zero spin)
+    EXPECT_TRUE(tintide::AggregateFrameRateTiers({}) == FrameRateTier::Sleep0Fps);
+    EXPECT_TRUE(
+        tintide::AggregateFrameRateTiers({FrameRateTier::Sleep0Fps, FrameRateTier::Sleep0Fps}) ==
+        FrameRateTier::Sleep0Fps
+    );
+
+    // One screen frozen/asleep while another is calm -> Calm30Fps
+    EXPECT_TRUE(
+        tintide::AggregateFrameRateTiers({FrameRateTier::Sleep0Fps, FrameRateTier::Calm30Fps}) ==
+        FrameRateTier::Calm30Fps
+    );
+
+    // One screen active while another is frozen or calm -> Active60Fps
+    EXPECT_TRUE(
+        tintide::AggregateFrameRateTiers({FrameRateTier::Sleep0Fps, FrameRateTier::Active60Fps}) ==
+        FrameRateTier::Active60Fps
+    );
+    EXPECT_TRUE(
+        tintide::AggregateFrameRateTiers({FrameRateTier::Calm30Fps, FrameRateTier::Active60Fps}) ==
+        FrameRateTier::Active60Fps
+    );
+
+    // Multi-screen suppression summary: partial fullscreen vs all-screen fullscreen vs global lock
+    tintide::SuppressionFlags globalFlags{};
+    const auto noneSupp = tintide::ComputeMultiScreenSuppression(globalFlags, 2, 0);
+    EXPECT_TRUE(!noneSupp.allFrozen && !noneSupp.anyFullscreenOrQuns);
+
+    const auto partialSupp = tintide::ComputeMultiScreenSuppression(globalFlags, 2, 1);
+    EXPECT_TRUE(!partialSupp.allFrozen && partialSupp.anyFullscreenOrQuns);
+
+    const auto allFullscreen = tintide::ComputeMultiScreenSuppression(globalFlags, 2, 2);
+    EXPECT_TRUE(allFullscreen.allFrozen && allFullscreen.anyFullscreenOrQuns);
+
+    globalFlags.sessionLocked = true;
+    const auto locked = tintide::ComputeMultiScreenSuppression(globalFlags, 2, 0);
+    EXPECT_TRUE(locked.allFrozen && !locked.anyFullscreenOrQuns);
+}
+
 } // namespace
 
 int main() {
@@ -285,9 +327,10 @@ int main() {
     TestDwmFailureAndSpinGuard();
     TestSuppressionFlagsAggregation();
     TestPerformanceModesMultiVBlankPacing();
+    TestMultiScreenTierAndSuppressionAggregation();
 
     if (gFailures == 0) {
-        std::cout << "[PASS] pacer_tests (6/6 groups passed)\n";
+        std::cout << "[PASS] pacer_tests (7/7 groups passed)\n";
         return 0;
     }
     std::cerr << "[FAIL] pacer_tests had " << gFailures << " failure(s)\n";

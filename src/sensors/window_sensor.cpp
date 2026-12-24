@@ -363,37 +363,101 @@ std::string DescribeClassification(const DesktopClassification& c) {
     return out;
 }
 
+std::string FormatScreenLabel(std::uint64_t taskbarKey, bool isPrimary) {
+    if (isPrimary) {
+        return "[Primary]";
+    }
+    std::ostringstream oss;
+    oss << "[Secondary 0x" << std::hex << taskbarKey << "]";
+    return oss.str();
+}
+
 } // namespace
+
+void WindowSensor::SyncScreenStates(const std::vector<TaskbarMetrics>& taskbars) {
+    std::vector<ScreenTrackState> nextScreens;
+    nextScreens.reserve(taskbars.size());
+
+    for (const TaskbarMetrics& m : taskbars) {
+        const std::uint64_t key = m.TaskbarKey();
+        ScreenTrackState* existing = nullptr;
+        for (auto& prev : screens_) {
+            if (prev.taskbarKey == key) {
+                existing = &prev;
+                break;
+            }
+        }
+
+        if (existing != nullptr) {
+            existing->taskbarHwnd = m.hwnd;
+            existing->monitor = m.monitor;
+            existing->isPrimary = m.isPrimary;
+            existing->geometry = TaskbarTracker::ToGeometry(m);
+            nextScreens.push_back(std::move(*existing));
+        } else {
+            ScreenTrackState created{};
+            created.taskbarKey = key;
+            created.taskbarHwnd = m.hwnd;
+            created.monitor = m.monitor;
+            created.isPrimary = m.isPrimary;
+            created.geometry = TaskbarTracker::ToGeometry(m);
+            nextScreens.push_back(std::move(created));
+        }
+    }
+
+    screens_ = std::move(nextScreens);
+}
+
+bool WindowSensor::IsTrackedTaskbarHwnd(HWND hwnd) const noexcept {
+    if (hwnd == nullptr) {
+        return false;
+    }
+    for (const auto& screen : screens_) {
+        if (screen.taskbarHwnd == hwnd) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<ScreenClassification> WindowSensor::LastClassifications() const {
+    std::vector<ScreenClassification> out;
+    out.reserve(screens_.size());
+    for (const auto& screen : screens_) {
+        out.push_back(ScreenClassification{
+            screen.taskbarKey,
+            screen.isPrimary,
+            screen.lastClassification
+        });
+    }
+    return out;
+}
 
 bool WindowSensor::Start(
     HWND hostHwnd,
     UINT_PTR coalesceTimerId,
     UINT_PTR decayTimerId,
     UINT_PTR settleTimerId,
-    const TaskbarMetrics& initialMetrics,
-    ClassificationCallback onClassification,
+    const std::vector<TaskbarMetrics>& initialTaskbars,
+    MultiClassificationCallback onClassifications,
     TaskbarLocationCallback onTaskbarLocationChanged
 ) {
     Stop();
 
     hostHwnd_ = hostHwnd;
-    taskbarHwnd_ = initialMetrics.hwnd;
     coalesceTimerId_ = coalesceTimerId;
     decayTimerId_ = decayTimerId;
     settleTimerId_ = settleTimerId;
-    geometry_ = TaskbarTracker::ToGeometry(initialMetrics);
-    onClassification_ = std::move(onClassification);
+    screens_.clear();
+    SyncScreenStates(initialTaskbars);
+    onClassifications_ = std::move(onClassifications);
     onTaskbarLocationChanged_ = std::move(onTaskbarLocationChanged);
     startTime_ = std::chrono::steady_clock::now();
     lastScanTime_ = startTime_ - std::chrono::seconds(1);
-    velocityTracker_.Clear();
-    stabilizer_.Reset();
-    hasPublishedOnce_ = false;
     lastQunsQueryFailed_ = false;
     loggedIgnoredQuns_ = false;
     lastIgnoredQunsState_ = UserNotificationState::Unknown;
     movingHwnd_ = nullptr;
-    pendingDropDiag_.clear();
 
     gActiveWindowSensor = this;
 
@@ -468,23 +532,21 @@ void WindowSensor::Stop() {
         gActiveWindowSensor = nullptr;
     }
 
-    velocityTracker_.Clear();
-    stabilizer_.Reset();
+    screens_.clear();
     lastQunsQueryFailed_ = false;
     loggedIgnoredQuns_ = false;
     lastIgnoredQunsState_ = UserNotificationState::Unknown;
     movingHwnd_ = nullptr;
-    pendingDropDiag_.clear();
     hostHwnd_ = nullptr;
-    taskbarHwnd_ = nullptr;
-    onClassification_ = nullptr;
+    onClassifications_ = nullptr;
     onTaskbarLocationChanged_ = nullptr;
 }
 
-void WindowSensor::UpdateTaskbarMetrics(const TaskbarMetrics& metrics) {
-    taskbarHwnd_ = metrics.hwnd;
-    geometry_ = TaskbarTracker::ToGeometry(metrics);
-    ScanNow("TASKBAR_METRICS");
+void WindowSensor::UpdateTaskbars(const std::vector<TaskbarMetrics>& taskbars) {
+    SyncScreenStates(taskbars);
+    if (hostHwnd_ != nullptr) {
+        ScanNow("TASKBAR_METRICS");
+    }
 }
 
 void WindowSensor::UpdateOptions(const WindowClassifierOptions& options) {
@@ -548,7 +610,7 @@ void WindowSensor::OnWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG idChil
         return;
     }
 
-    if (hwnd == taskbarHwnd_ && event == EVENT_OBJECT_LOCATIONCHANGE) {
+    if (event == EVENT_OBJECT_LOCATIONCHANGE && IsTrackedTaskbarHwnd(hwnd)) {
         if (onTaskbarLocationChanged_) {
             onTaskbarLocationChanged_();
         }
@@ -681,9 +743,19 @@ void WindowSensor::ScanNow(const char* trigger) {
         movingHwnd_ = nullptr;
     }
 
-    const HWND prevMaxHwnd = reinterpret_cast<HWND>(
-        static_cast<std::uintptr_t>(lastClassification_.primaryMaximizedWindowId)
-    );
+    if (screens_.empty()) {
+        return;
+    }
+
+    HWND prevPrimaryMaxHwnd = nullptr;
+    for (const auto& screen : screens_) {
+        if (screen.isPrimary) {
+            prevPrimaryMaxHwnd = reinterpret_cast<HWND>(
+                static_cast<std::uintptr_t>(screen.lastClassification.primaryMaximizedWindowId)
+            );
+            break;
+        }
+    }
 
     std::vector<ObservedWindow> observed;
     observed.reserve(24);
@@ -692,7 +764,7 @@ void WindowSensor::ScanNow(const char* trigger) {
     enumCtx.hostHwnd = hostHwnd_;
     enumCtx.foregroundHwnd = ::GetForegroundWindow();
     enumCtx.movingHwnd = movingHwnd_;
-    enumCtx.prevMaximizedHwnd = prevMaxHwnd;
+    enumCtx.prevMaximizedHwnd = prevPrimaryMaxHwnd;
     enumCtx.outWindows = &observed;
 
     ::EnumWindows(&EnumTopLevelWindowsProc, reinterpret_cast<LPARAM>(&enumCtx));
@@ -712,26 +784,123 @@ void WindowSensor::ScanNow(const char* trigger) {
     }
 
     const bool fgIsRealApp = IsRealForegroundAppWindow(enumCtx.foregroundHwnd, hostHwnd_);
-    const bool qunsFullscreen = ShouldSuppressForUserNotification(qunsState, fgIsRealApp);
+    const bool globalQunsSuppress = (qunsState == UserNotificationState::NotPresent);
+    const bool d3dQunsActive =
+        (qunsState == UserNotificationState::RunningD3DFullScreen) &&
+        ShouldSuppressForUserNotification(qunsState, fgIsRealApp);
+    const HMONITOR fgMonitor = (d3dQunsActive && enumCtx.foregroundHwnd != nullptr)
+        ? ::MonitorFromWindow(enumCtx.foregroundHwnd, MONITOR_DEFAULTTONEAREST)
+        : nullptr;
+
     const double nowSec = NowSeconds();
-    const DesktopClassification raw = EvaluateDesktopWindows(
-        observed,
-        geometry_,
-        velocityTracker_,
-        nowSec,
-        qunsFullscreen,
-        options_
-    );
+    bool anyActiveVelocity = false;
+    bool anyNeedsConfirmTimer = false;
+    UINT minConfirmDelayMs = kShortSettleTimerMs;
+    bool anyPublished = false;
+    bool anyStateChangedForSettle = false;
+    bool anySuppressed = false;
+
+    for (auto& screen : screens_) {
+        const bool screenQunsFullscreen =
+            globalQunsSuppress ||
+            (d3dQunsActive && fgMonitor != nullptr && screen.monitor == fgMonitor);
+
+        const DesktopClassification raw = EvaluateDesktopWindows(
+            observed,
+            screen.geometry,
+            screen.velocityTracker,
+            nowSec,
+            screenQunsFullscreen,
+            options_
+        );
+        anyActiveVelocity = anyActiveVelocity || raw.hasActiveVelocity;
+        anySuppressed = anySuppressed || raw.isSuppressed;
+
+        const HWND prevMaxHwnd = reinterpret_cast<HWND>(
+            static_cast<std::uintptr_t>(screen.lastClassification.primaryMaximizedWindowId)
+        );
+        const StabilizedClassification stab = screen.stabilizer.Update(raw, nowSec, movingHwnd_ != nullptr);
+        const std::string screenLabel = FormatScreenLabel(screen.taskbarKey, screen.isPrimary);
+
+        if (stab.pendingDropStarted) {
+            screen.pendingDropDiag = std::string("trigger=") + safeTrigger + ", " +
+                DiagnoseWindowSnapshot(prevMaxHwnd, enumCtx.prevMaxSeenAboveDesktopShell, enumCtx.hitDesktopShell);
+        }
+        if (stab.glitchAbsorbed) {
+            LogDebug(
+                "WindowSensor",
+                screenLabel + " Absorbed transient Maximized -> Desktop glitch (" + screen.pendingDropDiag +
+                    "; recovered via " + safeTrigger + ")"
+            );
+            screen.pendingDropDiag.clear();
+        }
+        if (stab.needsConfirmTimer) {
+            const UINT delayMs = static_cast<UINT>(stab.confirmDelayMs);
+            if (!anyNeedsConfirmTimer || delayMs < minConfirmDelayMs) {
+                minConfirmDelayMs = delayMs;
+            }
+            anyNeedsConfirmTimer = true;
+            continue;
+        }
+        if (!stab.shouldPublish) {
+            continue;
+        }
+
+        const DesktopClassification& current = stab.published;
+        const bool stateChanged =
+            !screen.hasPublishedOnce ||
+            current.isSuppressed != screen.lastClassification.isSuppressed ||
+            current.hasMaximizedWindow != screen.lastClassification.hasMaximizedWindow ||
+            current.hasDualSplit != screen.lastClassification.hasDualSplit ||
+            current.snappedSpanCount != screen.lastClassification.snappedSpanCount ||
+            current.dippedWindows.size() != screen.lastClassification.dippedWindows.size();
+
+        if (stateChanged) {
+            std::string msg = screenLabel + " Desktop state: ";
+            msg += screen.hasPublishedOnce
+                ? (DescribeClassification(screen.lastClassification) + " -> ")
+                : std::string("Initial -> ");
+            msg += DescribeClassification(current);
+            msg += " (trigger=";
+            msg += safeTrigger;
+            if (current.isSuppressed || (screen.hasPublishedOnce && screen.lastClassification.isSuppressed)) {
+                msg += ", ";
+                msg += FormatSuppressionDiagnostic(
+                    qunsState,
+                    screenQunsFullscreen,
+                    enumCtx.foregroundHwnd,
+                    fgIsRealApp,
+                    current.fullscreenCoverWindowId
+                );
+            }
+            if (screen.hasPublishedOnce && screen.lastClassification.hasMaximizedWindow &&
+                !current.hasMaximizedWindow && !current.isSuppressed && prevMaxHwnd != nullptr) {
+                msg += ", ";
+                msg += DiagnoseWindowSnapshot(prevMaxHwnd, enumCtx.prevMaxSeenAboveDesktopShell, enumCtx.hitDesktopShell);
+            }
+            msg += ")";
+            LogDebug("WindowSensor", msg);
+            screen.pendingDropDiag.clear();
+
+            if (std::string_view(safeTrigger) != "SETTLE_LONG" && movingHwnd_ == nullptr) {
+                anyStateChangedForSettle = true;
+            }
+        }
+
+        screen.lastClassification = current;
+        screen.hasPublishedOnce = true;
+        anyPublished = true;
+    }
 
     const bool ignoredPotentiallyFalseQuns =
-        !raw.isSuppressed &&
+        !anySuppressed &&
         (qunsState == UserNotificationState::Busy || qunsState == UserNotificationState::RunningD3DFullScreen);
     if (ignoredPotentiallyFalseQuns) {
         if (!loggedIgnoredQuns_ || lastIgnoredQunsState_ != qunsState) {
             LogDebug(
                 "WindowSensor",
                 "Ignored non-authoritative " +
-                    FormatSuppressionDiagnostic(qunsState, qunsFullscreen, enumCtx.foregroundHwnd, fgIsRealApp, 0)
+                    FormatSuppressionDiagnostic(qunsState, d3dQunsActive, enumCtx.foregroundHwnd, fgIsRealApp, 0)
             );
             loggedIgnoredQuns_ = true;
             lastIgnoredQunsState_ = qunsState;
@@ -741,75 +910,16 @@ void WindowSensor::ScanNow(const char* trigger) {
         lastIgnoredQunsState_ = UserNotificationState::Unknown;
     }
 
-    UpdateDecayTimer(raw.hasActiveVelocity);
+    UpdateDecayTimer(anyActiveVelocity);
 
-    const StabilizedClassification stab = stabilizer_.Update(raw, nowSec, movingHwnd_ != nullptr);
-    if (stab.pendingDropStarted) {
-        pendingDropDiag_ = std::string("trigger=") + safeTrigger + ", " +
-            DiagnoseWindowSnapshot(prevMaxHwnd, enumCtx.prevMaxSeenAboveDesktopShell, enumCtx.hitDesktopShell);
-    }
-    if (stab.glitchAbsorbed) {
-        LogDebug(
-            "WindowSensor",
-            "Absorbed transient Maximized -> Desktop glitch (" + pendingDropDiag_ +
-                "; recovered via " + safeTrigger + ")"
-        );
-        pendingDropDiag_.clear();
-    }
-    if (stab.needsConfirmTimer) {
-        ScheduleSettleTimer(static_cast<UINT>(stab.confirmDelayMs), 1);
-        return;
-    }
-    if (!stab.shouldPublish) {
-        return;
+    if (anyNeedsConfirmTimer) {
+        ScheduleSettleTimer(minConfirmDelayMs, 1);
+    } else if (anyStateChangedForSettle) {
+        ScheduleSettleTimer(kShortSettleTimerMs, 1);
     }
 
-    const DesktopClassification& current = stab.published;
-    const bool stateChanged =
-        !hasPublishedOnce_ ||
-        current.isSuppressed != lastClassification_.isSuppressed ||
-        current.hasMaximizedWindow != lastClassification_.hasMaximizedWindow ||
-        current.hasDualSplit != lastClassification_.hasDualSplit ||
-        current.snappedSpanCount != lastClassification_.snappedSpanCount ||
-        current.dippedWindows.size() != lastClassification_.dippedWindows.size();
-
-    if (stateChanged) {
-        std::string msg = "Desktop state: ";
-        msg += hasPublishedOnce_ ? (DescribeClassification(lastClassification_) + " -> ") : std::string("Initial -> ");
-        msg += DescribeClassification(current);
-        msg += " (trigger=";
-        msg += safeTrigger;
-        if (current.isSuppressed || (hasPublishedOnce_ && lastClassification_.isSuppressed)) {
-            msg += ", ";
-            msg += FormatSuppressionDiagnostic(
-                qunsState,
-                qunsFullscreen,
-                enumCtx.foregroundHwnd,
-                fgIsRealApp,
-                current.fullscreenCoverWindowId
-            );
-        }
-        if (hasPublishedOnce_ && lastClassification_.hasMaximizedWindow && !current.hasMaximizedWindow &&
-            !current.isSuppressed && prevMaxHwnd != nullptr) {
-            msg += ", ";
-            msg += DiagnoseWindowSnapshot(prevMaxHwnd, enumCtx.prevMaxSeenAboveDesktopShell, enumCtx.hitDesktopShell);
-        }
-        msg += ")";
-        LogDebug("WindowSensor", msg);
-        pendingDropDiag_.clear();
-
-        // Any real discrete state transition schedules a short + long post-transition settle re-scan
-        // (only if not already triggered by SETTLE_LONG, preventing any perpetual loop).
-        if (std::string_view(safeTrigger) != "SETTLE_LONG" && movingHwnd_ == nullptr) {
-            ScheduleSettleTimer(kShortSettleTimerMs, 1);
-        }
-    }
-
-    lastClassification_ = current;
-    hasPublishedOnce_ = true;
-
-    if (onClassification_) {
-        onClassification_(lastClassification_);
+    if (anyPublished && onClassifications_) {
+        onClassifications_(LastClassifications());
     }
 }
 

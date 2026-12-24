@@ -17,6 +17,18 @@
 
 namespace tintide::render {
 
+enum class SurfaceDrawAction : std::uint8_t {
+    Skip = 0,
+    RenderRiver = 1,
+    ClearTransparent = 2
+};
+
+struct SurfaceDrawCommand {
+    std::uint64_t taskbarKey = 0;
+    SurfaceDrawAction action = SurfaceDrawAction::Skip;
+    const RenderFrame* frame = nullptr;
+};
+
 class D3DRenderer {
 public:
     D3DRenderer() = default;
@@ -42,6 +54,7 @@ public:
 
     bool RenderRiverAll(const RenderFrame& frame, const AppConfig& config);
     bool RenderClearTransparentAll();
+    bool RenderFrameBatch(const std::vector<SurfaceDrawCommand>& commands, const AppConfig& config);
 
     void FlushDebugMessages();
 

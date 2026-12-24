@@ -1,6 +1,10 @@
 #pragma once
 
+#include "core/types.hpp"
+
+#include <cstddef>
 #include <string>
+#include <vector>
 
 namespace tintide {
 
@@ -87,5 +91,35 @@ struct SuppressionFlags {
         return out.empty() ? std::string("none") : out;
     }
 };
+
+struct MultiScreenSuppressionSummary {
+    bool allFrozen = false;
+    bool anyFullscreenOrQuns = false;
+
+    [[nodiscard]] bool operator==(const MultiScreenSuppressionSummary&) const noexcept = default;
+};
+
+[[nodiscard]] inline MultiScreenSuppressionSummary ComputeMultiScreenSuppression(
+    const SuppressionFlags& globalFlags,
+    std::size_t totalScreens,
+    std::size_t fullscreenSuppressedScreens
+) noexcept {
+    MultiScreenSuppressionSummary out{};
+    const bool systemFrozen = globalFlags.sessionLocked || globalFlags.displayOff || globalFlags.systemSuspended;
+    out.anyFullscreenOrQuns = (fullscreenSuppressedScreens > 0);
+    const bool allScreensFullscreen = (totalScreens > 0) && (fullscreenSuppressedScreens >= totalScreens);
+    out.allFrozen = systemFrozen || allScreensFullscreen;
+    return out;
+}
+
+[[nodiscard]] inline FrameRateTier AggregateFrameRateTiers(const std::vector<FrameRateTier>& tiers) noexcept {
+    FrameRateTier highest = FrameRateTier::Sleep0Fps;
+    for (FrameRateTier tier : tiers) {
+        if (static_cast<std::uint8_t>(tier) > static_cast<std::uint8_t>(highest)) {
+            highest = tier;
+        }
+    }
+    return highest;
+}
 
 } // namespace tintide

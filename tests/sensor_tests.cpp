@@ -632,6 +632,110 @@ void TestZOrderOcclusionForMaximizedAndFullscreen() {
     }
 }
 
+void TestMultiMonitorIndependentStatesAndCrossMonitorDrag() {
+    // Primary on right: [0, 0, 1920, 1080] @ 125% (taskbar 60px)
+    const auto primaryGeom = Make125DpiGeometry();
+    // Secondary on left: [-1920, 0, 0, 1080] @ 100% (taskbar 48px)
+    tintide::sensors::TaskbarGeometry secondaryGeom{};
+    secondaryGeom.monitorRect = {-1920, 0, 0, 1080};
+    secondaryGeom.workAreaRect = {-1920, 0, 0, 1032};
+    secondaryGeom.taskbarRect = {-1920, 1032, 0, 1080};
+    secondaryGeom.dpiScale = 1.0f;
+
+    tintide::sensors::WindowVelocityTracker primaryVel;
+    tintide::sensors::WindowVelocityTracker secondaryVel;
+
+    // 1. Primary maximized (with 8px Win32 resize border bleed onto secondary), secondary pure desktop:
+    //    Primary must be Maximized; Secondary must remain pure Desktop (no false dip/snap/maximize).
+    {
+        std::vector<tintide::sensors::ObservedWindow> windows = {
+            {7001, {-8, -8, 1928, 1028}, true, true, false, false},
+            {9999, {0, 0, 1920, 1080}, false, false, false, true}
+        };
+        const auto pri = tintide::sensors::EvaluateDesktopWindows(windows, primaryGeom, primaryVel, 1.0, false);
+        const auto sec = tintide::sensors::EvaluateDesktopWindows(windows, secondaryGeom, secondaryVel, 1.0, false);
+        SENSOR_EXPECT(pri.hasMaximizedWindow);
+        SENSOR_EXPECT(!pri.isSuppressed);
+        SENSOR_EXPECT(!sec.hasMaximizedWindow);
+        SENSOR_EXPECT(!sec.isSuppressed);
+        SENSOR_EXPECT(sec.dippedWindows.empty());
+    }
+
+    // 2. Secondary in borderless F11 fullscreen while Primary has a left-snapped window:
+    //    Only Secondary is suppressed; Primary remains active with localized snap tide.
+    {
+        std::vector<tintide::sensors::ObservedWindow> windows = {
+            {7002, {-1920, 0, 0, 1080}, false, true, false, false},  // Fullscreen video on secondary
+            {7003, {0, 0, 960, 1020}, false, false, false, false},   // Left-snapped app on primary
+            {9999, {0, 0, 1920, 1080}, false, false, false, true}
+        };
+        const auto pri = tintide::sensors::EvaluateDesktopWindows(windows, primaryGeom, primaryVel, 2.0, false);
+        const auto sec = tintide::sensors::EvaluateDesktopWindows(windows, secondaryGeom, secondaryVel, 2.0, false);
+        SENSOR_EXPECT(!pri.isSuppressed);
+        SENSOR_EXPECT(!pri.hasMaximizedWindow);
+        SENSOR_EXPECT(pri.snappedSpanCount == 1);
+        SENSOR_EXPECT(pri.dippedWindows.size() == 1);
+        SENSOR_EXPECT(sec.isSuppressed);
+        SENSOR_EXPECT(sec.fullscreenCoverWindowId == 7002);
+    }
+
+    // 3. Vertically stacked dual monitors: Secondary ABOVE Primary ([0, -1080, 1920, 0]).
+    //    Maximized window on Primary with 8px top border bleed into y=-8 must NOT maximize or dip Secondary.
+    {
+        tintide::sensors::TaskbarGeometry upperGeom{};
+        upperGeom.monitorRect = {0, -1080, 1920, 0};
+        upperGeom.workAreaRect = {0, -1080, 1920, -48};
+        upperGeom.taskbarRect = {0, -48, 1920, 0};
+        upperGeom.dpiScale = 1.0f;
+        tintide::sensors::WindowVelocityTracker upperVel;
+
+        std::vector<tintide::sensors::ObservedWindow> windows = {
+            {7004, {-8, -8, 1928, 1028}, true, true, false, false},
+            {9999, {0, 0, 1920, 1080}, false, false, false, true}
+        };
+        const auto upper = tintide::sensors::EvaluateDesktopWindows(windows, upperGeom, upperVel, 3.0, false);
+        const auto lower = tintide::sensors::EvaluateDesktopWindows(windows, primaryGeom, primaryVel, 3.0, false);
+        SENSOR_EXPECT(lower.hasMaximizedWindow);
+        SENSOR_EXPECT(!upper.hasMaximizedWindow);
+        SENSOR_EXPECT(!upper.isSuppressed);
+        SENSOR_EXPECT(upper.dippedWindows.empty());
+    }
+
+    // 4. Cross-monitor dragging: small dipped window drags across x=0 seam from secondary -> primary,
+    //    straddling both monitors smoothly, then cleanly clears secondary with zero stuck velocity/dip.
+    {
+        primaryVel.Clear();
+        secondaryVel.Clear();
+        double t = 4.0;
+        // Straddling x=0: [-300, 600, 300, 1060]
+        for (int step = 0; step < 3; ++step) {
+            const std::int32_t shift = step * 30;
+            std::vector<tintide::sensors::ObservedWindow> windows = {
+                {7005, {-300 + shift, 600, 300 + shift, 1060}, false, true, true, false}
+            };
+            const auto sec = tintide::sensors::EvaluateDesktopWindows(windows, secondaryGeom, secondaryVel, t, false);
+            const auto pri = tintide::sensors::EvaluateDesktopWindows(windows, primaryGeom, primaryVel, t, false);
+            SENSOR_EXPECT(sec.dippedWindows.size() == 1);
+            SENSOR_EXPECT(pri.dippedWindows.size() == 1);
+            SENSOR_EXPECT(sec.dippedWindows[0].right == 1.0f);
+            SENSOR_EXPECT(pri.dippedWindows[0].left == 0.0f);
+            t += 0.016;
+        }
+        // Fully crossed into primary: [40, 600, 640, 1060]
+        {
+            std::vector<tintide::sensors::ObservedWindow> windows = {
+                {7005, {40, 600, 640, 1060}, false, true, true, false}
+            };
+            const auto sec = tintide::sensors::EvaluateDesktopWindows(windows, secondaryGeom, secondaryVel, t, false);
+            const auto pri = tintide::sensors::EvaluateDesktopWindows(windows, primaryGeom, primaryVel, t, false);
+            SENSOR_EXPECT(sec.dippedWindows.empty());
+            SENSOR_EXPECT(!sec.hasActiveVelocity);
+            SENSOR_EXPECT(pri.dippedWindows.size() == 1);
+            SENSOR_EXPECT(pri.hasActiveVelocity);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -647,9 +751,10 @@ int main() {
     TestPigmentTargetPriorityAndDualSplitTracking();
     TestSnapAndDipTogglesAndBottomTriggerMode();
     TestZOrderOcclusionForMaximizedAndFullscreen();
+    TestMultiMonitorIndependentStatesAndCrossMonitorDrag();
 
     if (gFailures == 0) {
-        std::cout << "[PASS] All sensor_tests passed (12 suites).\n";
+        std::cout << "[PASS] All sensor_tests passed (13 suites).\n";
         return 0;
     }
     std::cerr << "[FAIL] sensor_tests failed with " << gFailures << " failure(s).\n";

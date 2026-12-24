@@ -245,6 +245,18 @@ DesktopClassification EvaluateDesktopWindows(
             continue;
         }
 
+        // Guard against maximized windows on an adjacent monitor (horizontal or vertical)
+        // whose invisible resize border bleeds a few pixels onto this monitor.
+        const std::int32_t vClipTop = std::max(win.bounds.top, geom.workAreaRect.top);
+        const std::int32_t vClipBottom = std::min(win.bounds.bottom, geom.workAreaRect.bottom);
+        const float vSpanNorm = (vClipBottom > vClipTop)
+            ? static_cast<float>(vClipBottom - vClipTop) / static_cast<float>(workHeight)
+            : 0.0f;
+        const bool isMaximizedOnThisMonitor = win.isMaximized && spanNorm >= 0.85f && vSpanNorm >= 0.70f;
+        if (win.isMaximized && !isMaximizedOnThisMonitor) {
+            continue;
+        }
+
         seenVisibleNormalWindow = true;
 
         // 2. Maximized window (standard IsZoomed or borderless full-work-area maximized)
@@ -254,7 +266,7 @@ DesktopClassification EvaluateDesktopWindows(
             win.bounds.right >= geom.workAreaRect.right - 8 &&
             win.bounds.top <= geom.workAreaRect.top + 8 &&
             win.bounds.bottom >= geom.taskbarRect.top - 4;
-        if ((win.isMaximized && spanNorm >= 0.85f) || coversFullWorkArea) {
+        if (isMaximizedOnThisMonitor || coversFullWorkArea) {
             result.hasMaximizedWindow = true;
             if (result.primaryMaximizedWindowId == 0) {
                 result.primaryMaximizedWindowId = win.id;

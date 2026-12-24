@@ -960,6 +960,162 @@ bool D3DRenderer::RenderRiverAll(const RenderFrame& frame, const AppConfig& conf
     return allOk;
 }
 
+bool D3DRenderer::RenderFrameBatch(
+    const std::vector<SurfaceDrawCommand>& commands,
+    const AppConfig& config
+) {
+    if (deviceLost_ || !device_ || !context_ || targets_.empty()) {
+        return false;
+    }
+
+    bool anyRiverDraw = false;
+    bool anyAction = false;
+    for (const auto& cmd : commands) {
+        if (cmd.action == SurfaceDrawAction::RenderRiver && cmd.frame != nullptr) {
+            anyRiverDraw = true;
+            anyAction = true;
+        } else if (cmd.action == SurfaceDrawAction::ClearTransparent) {
+            anyAction = true;
+        }
+    }
+    if (!anyAction) {
+        return true;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> activeVs;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> activePs;
+    bool shouldFlushDebug = false;
+    if (anyRiverDraw) {
+        {
+            std::lock_guard<std::mutex> lock(shaderMutex_);
+            activeVs = vertexShader_;
+            activePs = pixelShader_;
+            shouldFlushDebug = flushDebugAfterDraw_;
+            flushDebugAfterDraw_ = false;
+        }
+        if (!activeVs || !activePs) {
+            return false;
+        }
+
+        context_->RSSetState(rasterizerState_.Get());
+        context_->OMSetBlendState(blendState_.Get(), nullptr, 0xFFFFFFFFu);
+        context_->IASetInputLayout(nullptr);
+        context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context_->VSSetShader(activeVs.Get(), nullptr, 0);
+        context_->PSSetShader(activePs.Get(), nullptr, 0);
+
+        ID3D11ShaderResourceView* srvRaw = tideSrv_.Get();
+        context_->PSSetShaderResources(0, 1, &srvRaw);
+        ID3D11SamplerState* sampRaw = linearClampSampler_.Get();
+        context_->PSSetSamplers(0, 1, &sampRaw);
+    }
+
+    const float clearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    bool allOk = true;
+
+    for (const auto& cmd : commands) {
+        if (cmd.action == SurfaceDrawAction::Skip) {
+            continue;
+        }
+        SurfaceTarget* target = FindTarget(cmd.taskbarKey);
+        if (target == nullptr || !target->swapChain || !target->rtv) {
+            continue;
+        }
+
+        if (cmd.action == SurfaceDrawAction::ClearTransparent) {
+            ID3D11RenderTargetView* rtvRaw = target->rtv.Get();
+            context_->OMSetRenderTargets(1, &rtvRaw, nullptr);
+            context_->ClearRenderTargetView(rtvRaw, clearColor);
+
+            const HRESULT hrPresent = target->swapChain->Present(0, 0);
+            if (FAILED(hrPresent)) {
+                LogError("D3DRenderer", "RenderFrameBatch(Clear) Present failed: " + Logger::FormatHResult(hrPresent));
+                NoteDeviceError("RenderFrameBatch(Clear)::Present", hrPresent);
+                allOk = false;
+                if (deviceLost_) {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if (cmd.action == SurfaceDrawAction::RenderRiver && cmd.frame != nullptr) {
+            D3D11_MAPPED_SUBRESOURCE mappedTex{};
+            const HRESULT hrTex = context_->Map(tideTexture_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedTex);
+            if (FAILED(hrTex)) {
+                LogError("D3DRenderer", "RenderFrameBatch Map(tideTexture) failed: " + Logger::FormatHResult(hrTex));
+                NoteDeviceError("RenderFrameBatch::Map(tideTexture)", hrTex);
+                allOk = false;
+                break;
+            }
+            if (mappedTex.RowPitch >= cmd.frame->tideTexBytes.size()) {
+                std::memcpy(mappedTex.pData, cmd.frame->tideTexBytes.data(), cmd.frame->tideTexBytes.size());
+            } else {
+                LogError(
+                    "D3DRenderer",
+                    "Unexpected tideTexture RowPitch=" + std::to_string(mappedTex.RowPitch) +
+                        " < expected " + std::to_string(cmd.frame->tideTexBytes.size())
+                );
+                context_->Unmap(tideTexture_.Get(), 0);
+                allOk = false;
+                break;
+            }
+            context_->Unmap(tideTexture_.Get(), 0);
+
+            D3D11_MAPPED_SUBRESOURCE mappedCb{};
+            const HRESULT hrCb = context_->Map(riverConstantBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedCb);
+            if (FAILED(hrCb)) {
+                LogError("D3DRenderer", "RenderFrameBatch Map(riverConstantBuffer) failed: " + Logger::FormatHResult(hrCb));
+                NoteDeviceError("RenderFrameBatch::Map(riverConstantBuffer)", hrCb);
+                allOk = false;
+                break;
+            }
+            const RiverConstants cb = BuildRiverConstants(*cmd.frame, config, target->logicalWidth, target->logicalHeight);
+            std::memcpy(mappedCb.pData, &cb, sizeof(cb));
+            context_->Unmap(riverConstantBuffer_.Get(), 0);
+
+            ID3D11Buffer* cbRaw = riverConstantBuffer_.Get();
+            context_->PSSetConstantBuffers(0, 1, &cbRaw);
+
+            ID3D11RenderTargetView* rtvRaw = target->rtv.Get();
+            context_->OMSetRenderTargets(1, &rtvRaw, nullptr);
+            context_->ClearRenderTargetView(rtvRaw, clearColor);
+
+            D3D11_VIEWPORT vp{};
+            vp.TopLeftX = 0.0f;
+            vp.TopLeftY = 0.0f;
+            vp.Width = static_cast<float>(target->widthPx);
+            vp.Height = static_cast<float>(target->heightPx);
+            vp.MinDepth = 0.0f;
+            vp.MaxDepth = 1.0f;
+            context_->RSSetViewports(1, &vp);
+
+            context_->Draw(3, 0);
+
+            const HRESULT hrPresent = target->swapChain->Present(0, 0);
+            if (FAILED(hrPresent)) {
+                LogError("D3DRenderer", "RenderFrameBatch(River) Present failed: " + Logger::FormatHResult(hrPresent));
+                NoteDeviceError("RenderFrameBatch(River)::Present", hrPresent);
+                allOk = false;
+                if (deviceLost_) {
+                    break;
+                }
+            }
+        }
+    }
+
+    context_->OMSetRenderTargets(0, nullptr, nullptr);
+    if (anyRiverDraw) {
+        ID3D11ShaderResourceView* nullSrv = nullptr;
+        context_->PSSetShaderResources(0, 1, &nullSrv);
+    }
+
+    if (shouldFlushDebug || !allOk) {
+        FlushDebugMessages();
+    }
+    return allOk;
+}
+
 void D3DRenderer::FlushDebugMessages() {
     if (!infoQueue_) {
         return;
