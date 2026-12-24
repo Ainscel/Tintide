@@ -1818,6 +1818,50 @@ void VisualTreeTap::RebuildTrayShadowsForSlotOnUiThread(TaskbarSlot& slot, bool 
                             st.y = pt.Y;
                             st.w = w;
                             st.h = h;
+
+                            // In Win11 taskbar clock, TimeInnerTextBlock uses
+                            // HorizontalAlignment=Stretch + TextAlignment=Right inside a
+                            // StackPanel sized to the wider DateInnerTextBlock. While
+                            // ActualWidth shrinks to the glyph width, GetAlphaMask() returns
+                            // a Uniform-stretched brush backed by the full layout slot width
+                            // with right-aligned text. Expand the shadow SpriteVisual width to
+                            // the full layout slot so the mask renders at 1:1 scale aligned
+                            // with the actual glyphs.
+                            if (tb && tb.HorizontalAlignment() == winrt::Windows::UI::Xaml::HorizontalAlignment::Stretch) {
+                                const auto textAlign = tb.TextAlignment();
+                                if (textAlign == winrt::Windows::UI::Xaml::TextAlignment::Right ||
+                                    textAlign == winrt::Windows::UI::Xaml::TextAlignment::Center) {
+                                    if (auto parent = winrt::Windows::UI::Xaml::Media::VisualTreeHelper::GetParent(tb)) {
+                                        if (auto parentFe = parent.try_as<winrt::Windows::UI::Xaml::FrameworkElement>()) {
+                                            const float parentW = static_cast<float>(parentFe.ActualWidth());
+                                            if (parentW > w + 0.5f) {
+                                                const auto m = tb.Margin();
+                                                double padL = 0.0;
+                                                double padR = 0.0;
+                                                if (auto sp = parent.try_as<winrt::Windows::UI::Xaml::Controls::StackPanel>()) {
+                                                    const auto p = sp.Padding();
+                                                    padL = p.Left;
+                                                    padR = p.Right;
+                                                } else if (auto gr = parent.try_as<winrt::Windows::UI::Xaml::Controls::Grid>()) {
+                                                    const auto p = gr.Padding();
+                                                    padL = p.Left;
+                                                    padR = p.Right;
+                                                } else if (auto bd = parent.try_as<winrt::Windows::UI::Xaml::Controls::Border>()) {
+                                                    const auto p = bd.Padding();
+                                                    padL = p.Left;
+                                                    padR = p.Right;
+                                                }
+                                                const auto localXf = uie.TransformToVisual(parentFe);
+                                                const auto localPt = localXf.TransformPoint(winrt::Windows::Foundation::Point{0.0f, 0.0f});
+                                                const float slotW = parentW - static_cast<float>(padL + padR + m.Left + m.Right);
+                                                if (localPt.X <= static_cast<float>(padL + m.Left) + 0.5f && slotW > w + 0.5f) {
+                                                    st.w = slotW;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             targets.push_back(std::move(st));
                         }
                     }
