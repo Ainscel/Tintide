@@ -641,7 +641,8 @@ void SettingsWindow::BuildRowDescriptors() {
 
     // 1. 色彩外观
     addSeg(NavTab::Color, L"颜色来源", SettingId::ColorMode, L"色彩模式", L"自动从壁纸与窗口取色，或使用固定配色", {L"实时取色", L"固定配色"});
-    addSeg(NavTab::Color, L"", SettingId::ColorPreset, L"固定配色", L"选择固定的任务栏河流配色方案", {L"洁白", L"暖阳", L"深夜", L"薄荷"});
+    addSeg(NavTab::Color, L"", SettingId::WallpaperColorPreset, L"固定壁纸色", L"选择固定的底色壁纸配色方案", {L"晴空", L"暖阳", L"深夜", L"薄荷"});
+    addSeg(NavTab::Color, L"", SettingId::ColorPreset, L"固定窗口色", L"选择固定的窗口水流配色方案", {L"洁白", L"暖阳", L"深夜", L"薄荷"});
     addInt(NavTab::Color, L"窗口融合", SettingId::WindowColorPercent, L"窗口颜色占比", L"窗口颜色与壁纸颜色混合时的浓淡比例（默认 40%）", 10, 75);
     addInt(NavTab::Color, L"", SettingId::ColorDebounceLevel, L"防频繁换色", L"数值越高，越不容易因页面滚动或画面微动而误换色", 0, 10);
     addSeg(NavTab::Color, L"文字清晰度", SettingId::TrayReadabilityMode, L"托盘与时间文字保护", L"避免右侧托盘图标和时间文字在亮色背景下看不清", {L"关闭", L"文字阴影", L"柔化背景"});
@@ -682,7 +683,7 @@ void SettingsWindow::BuildRowDescriptors() {
     addAction(NavTab::About, L"项目与更新", SettingId::OpenProjectUrl, L"项目地址", L"https://github.com/Ainscel/Tintide · 喜欢的话欢迎点个 Star", L"打开 GitHub", false, L"", true);
     addAction(NavTab::About, L"", SettingId::CheckUpdate, L"检查更新", L"", L"检查更新");
     addToggle(NavTab::About, L"", SettingId::AutoCheckUpdate, L"自动检查更新", L"后台静默检查新版本，仅检测是否有更新，不会自动执行更新");
-    addSeg(NavTab::About, L"", SettingId::UpdateNotifyMode, L"新版本系统通知", L"检测到新版本时是否发送 Win11 系统通知（默认不提示）", {L"不提示", L"提示一次", L"每次启动"});
+    addSeg(NavTab::About, L"", SettingId::UpdateNotifyMode, L"新版本系统通知", L"检测到新版本时是否发送 Win11 系统通知（默认提示一次）", {L"不提示", L"提示一次", L"每次启动"});
 }
 
 void SettingsWindow::RecomputeLayout() {
@@ -897,7 +898,8 @@ bool SettingsWindow::IsRowVisible(const RowLayout& row) const noexcept {
         !groupExpanded_[static_cast<int>(row.parentGroup)]) {
         return false;
     }
-    if (row.id == SettingId::ColorPreset && config_.colorMode != "preset") {
+    if ((row.id == SettingId::WallpaperColorPreset || row.id == SettingId::ColorPreset) &&
+        config_.colorMode != "preset") {
         return false;
     }
     if (config_.colorMode == "preset" &&
@@ -955,6 +957,7 @@ bool SettingsWindow::IsRowModified(SettingId id) const noexcept {
     const AppConfig def{};
     switch (id) {
         case SettingId::ColorMode: return config_.colorMode != def.colorMode;
+        case SettingId::WallpaperColorPreset: return config_.wallpaperColorPreset != def.wallpaperColorPreset;
         case SettingId::ColorPreset: return config_.colorPreset != def.colorPreset;
         case SettingId::FlowSpeed: return !NearlyEqual(config_.flowSpeed, def.flowSpeed);
         case SettingId::Laziness: return !NearlyEqual(config_.laziness, def.laziness);
@@ -1049,6 +1052,11 @@ int SettingsWindow::GetRowSegmentIndex(SettingId id) const noexcept {
     switch (id) {
         case SettingId::ColorMode:
             return (config_.colorMode == "preset") ? 1 : 0;
+        case SettingId::WallpaperColorPreset:
+            if (config_.wallpaperColorPreset == "warm") return 1;
+            if (config_.wallpaperColorPreset == "dark") return 2;
+            if (config_.wallpaperColorPreset == "mint") return 3;
+            return 0;
         case SettingId::ColorPreset:
             if (config_.colorPreset == "warm") return 1;
             if (config_.colorPreset == "dark") return 2;
@@ -1233,6 +1241,13 @@ void SettingsWindow::ApplySegmentClick(int rowIndex, int segmentIndex) {
             config_.colorMode = target;
             break;
         }
+        case SettingId::WallpaperColorPreset: {
+            static constexpr const char* kWpPresets[4] = {"blue", "warm", "dark", "mint"};
+            const std::string target = kWpPresets[std::clamp(segmentIndex, 0, 3)];
+            changed = (config_.wallpaperColorPreset != target);
+            config_.wallpaperColorPreset = target;
+            break;
+        }
         case SettingId::ColorPreset: {
             static constexpr const char* kPresets[4] = {"white", "warm", "dark", "mint"};
             const std::string target = kPresets[std::clamp(segmentIndex, 0, 3)];
@@ -1410,6 +1425,7 @@ void SettingsWindow::ResetSingleSetting(SettingId id) {
     const AppConfig def{};
     switch (id) {
         case SettingId::ColorMode: config_.colorMode = def.colorMode; break;
+        case SettingId::WallpaperColorPreset: config_.wallpaperColorPreset = def.wallpaperColorPreset; break;
         case SettingId::ColorPreset: config_.colorPreset = def.colorPreset; break;
         case SettingId::FlowSpeed: config_.flowSpeed = def.flowSpeed; break;
         case SettingId::Laziness: config_.laziness = def.laziness; break;

@@ -432,6 +432,7 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
     bool seenWindowBorderStartPx = false;
     bool seenColorDebounceLevel = false;
     bool seenColorPreset = false;
+    bool seenWallpaperColorPreset = false;
     bool seenSubmergedFullDepth = false;
     bool seenWindowPigmentStartTide = false;
     bool seenSlopeFlowFollow = false;
@@ -651,6 +652,21 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
                         "Unknown colorPreset '" + val + "', falling back to '" + result.config.colorPreset + "'."
                     );
                 }
+            } else if (key == "wallpaperColorPreset") {
+                seenWallpaperColorPreset = true;
+                std::string val;
+                if (!reader.ParseString(val)) {
+                    result.error = reader.Error();
+                    return result;
+                }
+                if (val == "blue" || val == "warm" || val == "dark" || val == "mint") {
+                    result.config.wallpaperColorPreset = val;
+                } else {
+                    result.warnings.push_back(
+                        "Unknown wallpaperColorPreset '" + val + "', falling back to '" +
+                        result.config.wallpaperColorPreset + "'."
+                    );
+                }
             } else if (key == "submergedFullDepth") {
                 seenSubmergedFullDepth = true;
                 float val = 1.00f;
@@ -805,6 +821,7 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
         seenWindowBorderStartPx &&
         seenColorDebounceLevel &&
         seenColorPreset &&
+        seenWallpaperColorPreset &&
         seenSubmergedFullDepth &&
         seenWindowPigmentStartTide &&
         seenSlopeFlowFollow &&
@@ -842,6 +859,7 @@ std::string SerializeConfigJson(const AppConfig& config) {
     oss << "  \"windowBorderStartPx\": " << config.windowBorderStartPx << ",\n";
     oss << "  \"colorDebounceLevel\": " << config.colorDebounceLevel << ",\n";
     oss << "  \"colorPreset\": " << EscapeJsonString(config.colorPreset) << ",\n";
+    oss << "  \"wallpaperColorPreset\": " << EscapeJsonString(config.wallpaperColorPreset) << ",\n";
     oss << "  \"submergedFullDepth\": " << config.submergedFullDepth << ",\n";
     oss << "  \"windowPigmentStartTide\": " << config.windowPigmentStartTide << ",\n";
     oss << "  \"slopeFlowFollow\": " << config.slopeFlowFollow << ",\n";

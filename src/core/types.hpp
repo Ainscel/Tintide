@@ -74,6 +74,38 @@ inline WindowPalette ResolvePresetPalette(std::string_view presetName) noexcept 
     };
 }
 
+inline WallpaperPalette ResolvePresetWallpaperPalette(std::string_view presetName) noexcept {
+    if (presetName == "warm") {
+        return WallpaperPalette{
+            RgbColor{0.48f, 0.28f, 0.22f},
+            RgbColor{0.72f, 0.42f, 0.30f},
+            RgbColor{0.93f, 0.68f, 0.49f},
+            RgbColor{0.76f, 0.50f, 0.56f},
+            RgbColor{0.98f, 0.84f, 0.68f}
+        };
+    }
+    if (presetName == "dark") {
+        return WallpaperPalette{
+            RgbColor{0.07f, 0.10f, 0.18f},
+            RgbColor{0.12f, 0.18f, 0.31f},
+            RgbColor{0.24f, 0.32f, 0.50f},
+            RgbColor{0.28f, 0.26f, 0.44f},
+            RgbColor{0.45f, 0.40f, 0.56f}
+        };
+    }
+    if (presetName == "mint") {
+        return WallpaperPalette{
+            RgbColor{0.14f, 0.38f, 0.36f},
+            RgbColor{0.24f, 0.56f, 0.52f},
+            RgbColor{0.48f, 0.78f, 0.74f},
+            RgbColor{0.40f, 0.64f, 0.66f},
+            RgbColor{0.76f, 0.90f, 0.84f}
+        };
+    }
+    // Default: "blue"
+    return WallpaperPalette{};
+}
+
 enum class FrameRateTier : std::uint8_t {
     Sleep0Fps = 0,
     Calm30Fps = 1,

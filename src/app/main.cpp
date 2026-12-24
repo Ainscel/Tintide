@@ -2389,6 +2389,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
                 } else {
                     sim.pigmentSim.SetTargetWallpaperPalette(snap.liveWallpaperPalette);
                 }
+            } else {
+                sim.pigmentSim.SetTargetWallpaperPalette(
+                    tintide::ResolvePresetWallpaperPalette(cfg.wallpaperColorPreset)
+                );
             }
             if (snap.hasLiveWindowPalette) {
                 sim.pigmentSim.SetTargetPalette(snap.liveWindowPalette);
@@ -2400,7 +2404,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
             }
         } else {
             sim.snappedFirstLiveWallpaper = false;
-            sim.pigmentSim.SetTargetWallpaperPalette(tintide::WallpaperPalette{});
+            sim.pigmentSim.SetTargetWallpaperPalette(
+                tintide::ResolvePresetWallpaperPalette(cfg.wallpaperColorPreset)
+            );
             sim.pigmentSim.SetTargetPalette(tintide::ResolvePresetPalette(cfg.colorPreset));
         }
     };

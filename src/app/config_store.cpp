@@ -29,6 +29,7 @@ std::string SummarizeConfig(const AppConfig& cfg) {
         << ", borderStartPx=" << cfg.windowBorderStartPx
         << ", debounceLvl=" << cfg.colorDebounceLevel
         << ", preset=" << cfg.colorPreset
+        << ", wpPreset=" << cfg.wallpaperColorPreset
         << ", fullDepth=" << cfg.submergedFullDepth
         << ", startTide=" << cfg.windowPigmentStartTide
         << ", follow=" << cfg.slopeFlowFollow

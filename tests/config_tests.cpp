@@ -50,6 +50,7 @@ void TestDefaultRoundTrip() {
     Check(res.config.windowBorderStartPx == defaults.windowBorderStartPx, "RoundTrip: windowBorderStartPx mismatch.");
     Check(res.config.colorDebounceLevel == defaults.colorDebounceLevel, "RoundTrip: colorDebounceLevel mismatch.");
     Check(res.config.colorPreset == defaults.colorPreset, "RoundTrip: colorPreset mismatch.");
+    Check(res.config.wallpaperColorPreset == defaults.wallpaperColorPreset, "RoundTrip: wallpaperColorPreset mismatch.");
     Check(Near(res.config.submergedFullDepth, defaults.submergedFullDepth), "RoundTrip: submergedFullDepth mismatch.");
     Check(Near(res.config.windowPigmentStartTide, defaults.windowPigmentStartTide), "RoundTrip: windowPigmentStartTide mismatch.");
     Check(Near(res.config.slopeFlowFollow, defaults.slopeFlowFollow), "RoundTrip: slopeFlowFollow mismatch.");
@@ -80,15 +81,16 @@ void TestBomPartialAndLegacyPreviewIgnored() {
     Check(res.hasMissingCanonicalFields, "LegacyPreview: partial/legacy config must flag hasMissingCanonicalFields.");
     Check(res.warnings.empty(), "LegacyPreview: legacy preview & unknown keys must be ignored silently with zero warnings.");
     Check(Near(res.config.flowSpeed, 0.28f), "LegacyPreview: omitted flowSpeed should keep default 0.28.");
-    Check(Near(res.config.tideSlopeWidth, 1.00f), "LegacyPreview: omitted tideSlopeWidth should keep default 1.00.");
+    Check(Near(res.config.tideSlopeWidth, 2.00f), "LegacyPreview: omitted tideSlopeWidth should keep default 2.00.");
     Check(res.config.colorPreset == "warm", "LegacyPreview: colorPreset should be 'warm'.");
+    Check(res.config.wallpaperColorPreset == "blue", "LegacyPreview: omitted wallpaperColorPreset should keep default 'blue'.");
     Check(res.config.shorelineMinPx == 0 && res.config.shorelineMaxPx == 5, "LegacyPreview: omitted shoreline range should default to 0..5.");
     Check(res.config.trayReadabilityMode == "off", "LegacyPreview: legacy enableTrayClamp=false should map to trayReadabilityMode='off'.");
     Check(res.config.enableSnapTide, "LegacyPreview: omitted enableSnapTide should keep default true.");
     Check(res.config.enableWindowDipTide, "LegacyPreview: omitted enableWindowDipTide should keep default true.");
     Check(res.config.windowDipTriggerMode == "top", "LegacyPreview: omitted windowDipTriggerMode should keep default 'top'.");
     Check(res.config.autoCheckUpdate, "LegacyPreview: omitted autoCheckUpdate should keep default true.");
-    Check(res.config.updateNotifyMode == "off", "LegacyPreview: omitted updateNotifyMode should keep default 'off'.");
+    Check(res.config.updateNotifyMode == "once", "LegacyPreview: omitted updateNotifyMode should keep default 'once'.");
     Check(res.config.lastNotifiedUpdateTag.empty(), "LegacyPreview: omitted lastNotifiedUpdateTag should default to empty.");
     Check(!res.config.enableVerboseLogs, "LegacyPreview: omitted enableVerboseLogs should keep default false.");
 }
@@ -190,10 +192,32 @@ void TestMalformedAndTypeErrorsRejected() {
         const auto res = tintide::ParseConfigJson(R"JSON({"autoCheckUpdate": "yes"})JSON");
         Check(!res.ok && !res.error.empty(), "TypeError: string for autoCheckUpdate must fail.");
     }
-    // Wrong colorPreset type
+    // Wrong colorPreset / wallpaperColorPreset type
     {
         const auto res = tintide::ParseConfigJson(R"JSON({"colorPreset": 123})JSON");
         Check(!res.ok && !res.error.empty(), "TypeError: number for colorPreset must fail.");
+    }
+    {
+        const auto res = tintide::ParseConfigJson(R"JSON({"wallpaperColorPreset": 123})JSON");
+        Check(!res.ok && !res.error.empty(), "TypeError: number for wallpaperColorPreset must fail.");
+    }
+    // WallpaperColorPreset round-trip & unknown fallback
+    {
+        for (const char* preset : {"blue", "warm", "dark", "mint"}) {
+            tintide::AppConfig cfg{};
+            cfg.wallpaperColorPreset = preset;
+            const std::string json = tintide::SerializeConfigJson(cfg);
+            const auto parsed = tintide::ParseConfigJson(json);
+            Check(
+                parsed.ok && parsed.config.wallpaperColorPreset == preset && !parsed.hasMissingCanonicalFields,
+                "WallpaperColorPreset round-trip failed."
+            );
+        }
+        const auto unknownRes = tintide::ParseConfigJson(R"JSON({"wallpaperColorPreset": "neon"})JSON");
+        Check(
+            unknownRes.ok && unknownRes.config.wallpaperColorPreset == "blue" && !unknownRes.warnings.empty(),
+            "Unknown wallpaperColorPreset must fall back to 'blue' with warning."
+        );
     }
     // Trailing garbage
     {
@@ -248,8 +272,8 @@ void TestMalformedAndTypeErrorsRejected() {
         }
         const auto unknownRes = tintide::ParseConfigJson(R"JSON({"updateNotifyMode": "always"})JSON");
         Check(
-            unknownRes.ok && unknownRes.config.updateNotifyMode == "off" && !unknownRes.warnings.empty(),
-            "Unknown updateNotifyMode must fall back to 'off' with warning."
+            unknownRes.ok && unknownRes.config.updateNotifyMode == "once" && !unknownRes.warnings.empty(),
+            "Unknown updateNotifyMode must fall back to 'once' with warning."
         );
         const auto badTypeNotify = tintide::ParseConfigJson(R"JSON({"updateNotifyMode": 1})JSON");
         Check(!badTypeNotify.ok && !badTypeNotify.error.empty(), "TypeError: int for updateNotifyMode must fail.");

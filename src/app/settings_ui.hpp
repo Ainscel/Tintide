@@ -89,6 +89,7 @@ private:
         None,
         // 色彩外观
         ColorMode,
+        WallpaperColorPreset,
         ColorPreset,
         WindowColorPercent,
         ColorDebounceLevel,
