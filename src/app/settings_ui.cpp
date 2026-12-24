@@ -278,6 +278,16 @@ std::wstring FormatPerformanceModeSubtitle(const std::string& mode) {
     return L"交互 60 / 静息 30 fps，动画最丝滑";
 }
 
+std::wstring FormatWallpaperSampleModeSubtitle(const std::string& mode) {
+    if (mode == "whole") {
+        return L"按整张壁纸的主色调取色";
+    }
+    if (mode == "focal") {
+        return L"自动提取整张壁纸中最醒目的视觉焦点色";
+    }
+    return L"只提取任务栏范围内的壁纸颜色";
+}
+
 std::wstring FormatUpdateSubtitle(const UpdateStatus& status) {
     const std::wstring tagW = Logger::Utf8ToWide(status.availableTagName);
     switch (status.phase) {
@@ -641,13 +651,13 @@ void SettingsWindow::BuildRowDescriptors() {
 
     // 1. 色彩外观
     addSeg(NavTab::Color, L"颜色来源", SettingId::ColorMode, L"色彩模式", L"自动从壁纸与窗口取色，或使用固定配色", {L"实时取色", L"固定配色"});
+    addSeg(NavTab::Color, L"", SettingId::WallpaperSampleMode, L"壁纸取色范围", L"", {L"仅任务栏", L"整个壁纸", L"视觉重点"});
     addSeg(NavTab::Color, L"", SettingId::WallpaperColorPreset, L"固定壁纸色", L"选择固定的底色壁纸配色方案", {L"晴空", L"暖阳", L"深夜", L"薄荷"});
     addSeg(NavTab::Color, L"", SettingId::ColorPreset, L"固定窗口色", L"选择固定的窗口水流配色方案", {L"洁白", L"暖阳", L"深夜", L"薄荷"});
     addInt(NavTab::Color, L"窗口融合", SettingId::WindowColorPercent, L"窗口颜色占比", L"窗口颜色与壁纸颜色混合时的浓淡比例（默认 40%）", 10, 75);
     addInt(NavTab::Color, L"", SettingId::ColorDebounceLevel, L"防频繁换色", L"数值越高，越不容易因页面滚动或画面微动而误换色", 0, 10);
     addSeg(NavTab::Color, L"文字清晰度", SettingId::TrayReadabilityMode, L"托盘与时间文字保护", L"避免右侧托盘图标和时间文字在亮色背景下看不清", {L"关闭", L"文字阴影", L"柔化背景"});
     addCollapsible(NavTab::Color, CollapsibleGroup::ColorFineTune, L"取色微调");
-    addSeg(NavTab::Color, L"", SettingId::WallpaperSampleMode, L"壁纸取色范围", L"仅取任务栏区域、整张壁纸主色，或自动提取壁纸的视觉焦点色", {L"仅任务栏", L"整个壁纸", L"视觉重点"}, CollapsibleGroup::ColorFineTune);
     addSeg(NavTab::Color, L"", SettingId::WindowSampleMode, L"带边框窗口取色", L"窗口外框与内容颜色不同时，是否混入内部页面颜色", {L"边框 + 内容", L"仅取边框"}, CollapsibleGroup::ColorFineTune);
     addSeg(NavTab::Color, L"", SettingId::WindowBorderStartPx, L"跳过窗口底边描边", L"取色时避开窗口最底端 1 像素细边，减少杂色干扰", {L"不跳过", L"跳过 1 px"}, CollapsibleGroup::ColorFineTune);
     addFloat(NavTab::Color, L"", SettingId::WindowPigmentStartTide, L"全屏窗口色出现时机", L"涨潮超过该高度后，再开始流入窗口颜色", 0.20f, 0.70f, 0.01f, CollapsibleGroup::ColorFineTune);
@@ -941,8 +951,7 @@ bool SettingsWindow::IsGroupModified(CollapsibleGroup group) const noexcept {
             continue;
         }
         if (config_.colorMode == "preset" &&
-            (r.id == SettingId::WallpaperSampleMode ||
-             r.id == SettingId::WindowSampleMode ||
+            (r.id == SettingId::WindowSampleMode ||
              r.id == SettingId::WindowBorderStartPx)) {
             continue;
         }
@@ -2072,11 +2081,16 @@ void SettingsWindow::Render() {
         const bool dimmedResetAll = (row.id == SettingId::ResetAll && !AnySettingModified());
         const bool isUpdateRow = (row.id == SettingId::CheckUpdate);
         const bool isPerfRow = (row.id == SettingId::PerformanceMode);
+        const bool isWpSampleRow = (row.id == SettingId::WallpaperSampleMode);
         const bool mutedRow = row.isPlaceholder;
 
         const std::wstring effectiveSubtitle = isUpdateRow
             ? FormatUpdateSubtitle(updateStatus_)
-            : (isPerfRow ? FormatPerformanceModeSubtitle(config_.performanceMode) : row.subtitle);
+            : (isPerfRow
+                ? FormatPerformanceModeSubtitle(config_.performanceMode)
+                : (isWpSampleRow
+                    ? FormatWallpaperSampleModeSubtitle(config_.wallpaperSampleMode)
+                    : row.subtitle));
         const std::wstring effectiveBadge = (isUpdateRow && updateStatus_.hasAvailableUpdate && !updateStatus_.availableTagName.empty())
             ? Logger::Utf8ToWide(updateStatus_.availableTagName)
             : row.badgeLabel;
