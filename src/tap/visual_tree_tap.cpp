@@ -1762,6 +1762,8 @@ void VisualTreeTap::RebuildTrayShadowsForSlotOnUiThread(TaskbarSlot& slot, bool 
             float y = 0.0f;
             float w = 0.0f;
             float h = 0.0f;
+            float rotDeg = 0.0f;
+            bool symmetricRectShadow = false;
         };
 
         std::vector<ShadowTarget> targets;
@@ -1809,15 +1811,38 @@ void VisualTreeTap::RebuildTrayShadowsForSlotOnUiThread(TaskbarSlot& slot, bool 
                     const float h = static_cast<float>(fe.ActualHeight());
                     if (w >= 2.0f && h >= 2.0f && w <= 400.0f && h <= 120.0f) {
                         const auto xform = uie.TransformToVisual(slot.backgroundControl);
-                        const auto pt = xform.TransformPoint(winrt::Windows::Foundation::Point{0.0f, 0.0f});
-                        if (pt.X >= -16.0f && pt.Y >= -16.0f && pt.X < 16384.0f && pt.Y < 512.0f) {
+                        const auto p0 = xform.TransformPoint(winrt::Windows::Foundation::Point{0.0f, 0.0f});
+                        const auto px = xform.TransformPoint(winrt::Windows::Foundation::Point{w, 0.0f});
+                        const auto p1 = xform.TransformPoint(winrt::Windows::Foundation::Point{w, h});
+                        const float centerX = (p0.X + p1.X) * 0.5f;
+                        const float centerY = (p0.Y + p1.Y) * 0.5f;
+                        const float rotDeg = std::atan2(px.Y - p0.Y, px.X - p0.X) * 57.2957795f;
+                        const float baseX = centerX - w * 0.5f;
+                        const float baseY = centerY - h * 0.5f;
+                        if (baseX >= -16.0f && baseY >= -16.0f && baseX < 16384.0f && baseY < 512.0f) {
                             ShadowTarget st{};
                             st.textBlock = tb;
                             st.image = img;
-                            st.x = pt.X;
-                            st.y = pt.Y;
+                            st.x = baseX;
+                            st.y = baseY;
                             st.w = w;
                             st.h = h;
+                            st.rotDeg = (std::fabs(rotDeg) > 0.5f) ? rotDeg : 0.0f;
+
+                            // The Win11 tray overflow chevron (Segoe Fluent Icons 0xE971/0xE972/0xE70E/0xE70D)
+                            // rotates 180° via animation when toggling the flyout, but LayoutUpdated only
+                            // fires at the start of the transition (leaving the alpha-mask shadow reversed).
+                            // Use a symmetric soft rectangular shadow covering both up/down chevron areas.
+                            if (tb) {
+                                const auto txt = tb.Text();
+                                if (txt.size() == 1) {
+                                    const wchar_t ch = txt[0];
+                                    if (ch == 0xE971 || ch == 0xE972 || ch == 0xE70E || ch == 0xE70D) {
+                                        st.symmetricRectShadow = true;
+                                        st.rotDeg = 0.0f;
+                                    }
+                                }
+                            }
 
                             // In Win11 taskbar clock, TimeInnerTextBlock uses
                             // HorizontalAlignment=Stretch + TextAlignment=Right inside a
@@ -1886,11 +1911,12 @@ void VisualTreeTap::RebuildTrayShadowsForSlotOnUiThread(TaskbarSlot& slot, bool 
         mix(slot.trayShadowLightTheme ? 1ull : 0ull);
         mix(static_cast<std::uint64_t>(targets.size()));
         for (const auto& t : targets) {
-            mix(static_cast<std::uint64_t>(t.textBlock ? 1 : 2));
+            mix(static_cast<std::uint64_t>(t.textBlock ? (t.symmetricRectShadow ? 3 : 1) : 2));
             mix(static_cast<std::uint64_t>(static_cast<std::int32_t>(std::lround(t.x * 2.0f))));
             mix(static_cast<std::uint64_t>(static_cast<std::int32_t>(std::lround(t.y * 2.0f))));
             mix(static_cast<std::uint64_t>(static_cast<std::int32_t>(std::lround(t.w * 2.0f))));
             mix(static_cast<std::uint64_t>(static_cast<std::int32_t>(std::lround(t.h * 2.0f))));
+            mix(static_cast<std::uint64_t>(static_cast<std::int32_t>(std::lround(t.rotDeg))));
         }
 
         if (!forceRebuild && sig == slot.lastTrayShadowSignature) {
@@ -1912,6 +1938,27 @@ void VisualTreeTap::RebuildTrayShadowsForSlotOnUiThread(TaskbarSlot& slot, bool 
         std::size_t tbCount = 0;
         std::size_t imgCount = 0;
         for (const auto& t : targets) {
+            if (t.symmetricRectShadow) {
+                const float side = std::clamp(std::min(t.w, t.h) * 0.56f, 6.0f, 14.0f);
+                const float rx = t.x + (t.w - side) * 0.5f;
+                const float ry = t.y + (t.h - side) * 0.5f;
+
+                auto shadow = compositor.CreateDropShadow();
+                shadow.Color(shadowColor);
+                shadow.BlurRadius(blurRadius * 1.45f);
+                shadow.Opacity(opacity * 0.24f);
+                shadow.Offset(winrt::Windows::Foundation::Numerics::float3{0.0f, 0.0f, 0.0f});
+
+                auto sv = compositor.CreateSpriteVisual();
+                sv.Size(winrt::Windows::Foundation::Numerics::float2{side, side});
+                sv.Offset(winrt::Windows::Foundation::Numerics::float3{rx, ry, 0.0f});
+                sv.Shadow(shadow);
+                slot.trayShadowContainer.Children().InsertAtTop(sv);
+
+                ++tbCount;
+                continue;
+            }
+
             winrt::Windows::UI::Composition::CompositionBrush mask{nullptr};
             if (t.textBlock) {
                 mask = t.textBlock.GetAlphaMask();
@@ -1932,6 +1979,10 @@ void VisualTreeTap::RebuildTrayShadowsForSlotOnUiThread(TaskbarSlot& slot, bool 
             auto sv = compositor.CreateSpriteVisual();
             sv.Size(winrt::Windows::Foundation::Numerics::float2{t.w, t.h});
             sv.Offset(winrt::Windows::Foundation::Numerics::float3{t.x, t.y, 0.0f});
+            if (std::fabs(t.rotDeg) > 0.5f) {
+                sv.CenterPoint(winrt::Windows::Foundation::Numerics::float3{t.w * 0.5f, t.h * 0.5f, 0.0f});
+                sv.RotationAngleInDegrees(t.rotDeg);
+            }
             sv.Shadow(shadow);
             slot.trayShadowContainer.Children().InsertAtTop(sv);
 
