@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 namespace tintide {
 
@@ -45,6 +46,77 @@ inline constexpr std::uint32_t kDxgiErrorDriverInternal = 0x887A0020u;
     return false;
 }
 
+struct TopologyDiff {
+    std::vector<std::uint64_t> addedKeys;
+    std::vector<std::uint64_t> removedKeys;
+    std::vector<std::uint64_t> resizedOrDpiChangedKeys;
+    std::vector<std::uint64_t> unchangedKeys;
+    bool primaryKeyChanged = false;
+
+    [[nodiscard]] bool HasAnyChange() const noexcept {
+        return !addedKeys.empty() ||
+               !removedKeys.empty() ||
+               !resizedOrDpiChangedKeys.empty() ||
+               primaryKeyChanged;
+    }
+};
+
+[[nodiscard]] inline TopologyDiff ComputeTopologyDiff(
+    const std::vector<TaskbarSurfaceSpec>& previous,
+    const std::vector<TaskbarSurfaceSpec>& current,
+    float logicalEps = 0.25f
+) {
+    TopologyDiff diff{};
+
+    std::uint64_t prevPrimaryKey = 0;
+    for (const auto& p : previous) {
+        if (p.isPrimary) {
+            prevPrimaryKey = p.taskbarKey;
+            break;
+        }
+    }
+    std::uint64_t curPrimaryKey = 0;
+    for (const auto& c : current) {
+        if (c.isPrimary) {
+            curPrimaryKey = c.taskbarKey;
+            break;
+        }
+    }
+    diff.primaryKeyChanged = (prevPrimaryKey != curPrimaryKey);
+
+    for (const auto& p : previous) {
+        bool stillExists = false;
+        for (const auto& c : current) {
+            if (c.taskbarKey == p.taskbarKey) {
+                stillExists = true;
+                break;
+            }
+        }
+        if (!stillExists) {
+            diff.removedKeys.push_back(p.taskbarKey);
+        }
+    }
+
+    for (const auto& c : current) {
+        const TaskbarSurfaceSpec* prevMatch = nullptr;
+        for (const auto& p : previous) {
+            if (p.taskbarKey == c.taskbarKey) {
+                prevMatch = &p;
+                break;
+            }
+        }
+        if (prevMatch == nullptr) {
+            diff.addedKeys.push_back(c.taskbarKey);
+        } else if (SurfaceSpecChanged(prevMatch->spec, c.spec, logicalEps)) {
+            diff.resizedOrDpiChangedKeys.push_back(c.taskbarKey);
+        } else {
+            diff.unchangedKeys.push_back(c.taskbarKey);
+        }
+    }
+
+    return diff;
+}
+
 [[nodiscard]] inline bool IsDeviceLostHResult(long hr) noexcept {
     const auto code = static_cast<std::uint32_t>(hr);
     return code == kDxgiErrorDeviceRemoved ||
@@ -53,13 +125,13 @@ inline constexpr std::uint32_t kDxgiErrorDriverInternal = 0x887A0020u;
 }
 
 // One-shot multi-stage delayed geometry re-verification scheduler.
-// Windows 11 XAML taskbar often settles 100-500 ms AFTER WM_DISPLAYCHANGE /
-// WM_DPICHANGED / SPI_SETWORKAREA / resume events. This scheduler runs a short
-// finite sequence of one-shot timers (+80ms -> +300ms -> +900ms) and disarms
-// completely at rest (0 idle timers, 0 CPU).
+// Windows 11 XAML taskbar (especially newly created Shell_SecondaryTrayWnd on hot-plug)
+// often settles 100-2500 ms AFTER WM_DEVICECHANGE / WM_DISPLAYCHANGE / WM_DPICHANGED /
+// SPI_SETWORKAREA / resume events. This scheduler runs a short finite sequence of one-shot
+// timers (+80ms -> +300ms -> +900ms -> +1800ms) and disarms completely at rest (0 idle timers, 0 CPU).
 class GeometrySettleScheduler {
 public:
-    static constexpr std::array<std::uint32_t, 3> kStageDelaysMs = {80u, 300u, 900u};
+    static constexpr std::array<std::uint32_t, 4> kStageDelaysMs = {80u, 300u, 900u, 1800u};
 
     // Arms (or re-arms from stage 0) the settle sequence and returns the initial delay in ms.
     [[nodiscard]] std::uint32_t Trigger() noexcept {

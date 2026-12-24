@@ -1954,6 +1954,19 @@ void ColorSampler::NotifyDisplayTopologyChanged() {
     }
 }
 
+void ColorSampler::NotifyVirtualDesktopChanged() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        staticWallpaperDirty_ = true;
+        forceImmediateAllWallpapers_ = true;
+        virtualDesktopChangedRequested_ = true;
+        ++requestGen_;
+    }
+    if (wakeEvent_) {
+        ::SetEvent(wakeEvent_.Get());
+    }
+}
+
 void ColorSampler::WorkerMain(std::stop_token stopToken) {
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
@@ -2042,6 +2055,7 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
         bool immediateAllWp = false;
         bool staticDirty = false;
         bool topologyReset = false;
+        bool virtualDesktopChanged = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             req = request_;
@@ -2051,10 +2065,12 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
             immediateAllWp = forceImmediateAllWallpapers_;
             staticDirty = staticWallpaperDirty_;
             topologyReset = topologyResetRequested_;
+            virtualDesktopChanged = virtualDesktopChangedRequested_;
             forceImmediateAllWindows_ = false;
             forceImmediateAllWallpapers_ = false;
             staticWallpaperDirty_ = false;
             topologyResetRequested_ = false;
+            virtualDesktopChangedRequested_ = false;
         }
 
         bool allScreensSuppressed = true;
@@ -2080,6 +2096,11 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
             printWinCapturer.ReleaseBuffers();
             nextDynamicRootSampleAt.clear();
             wgcReady = wgc.RecoverIfDeviceLost();
+            nextModeDetectAt = Clock::now();
+        } else if (virtualDesktopChanged) {
+            LogInfo("ColorSampler", "Virtual desktop geometry changed — refreshing wallpaper streams without disturbing active window samplers.");
+            wgc.PruneWallpaperStreamsExcept({}, "virtual-desktop-changed");
+            nextDynamicRootSampleAt.clear();
             nextModeDetectAt = Clock::now();
         }
 

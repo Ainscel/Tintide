@@ -610,11 +610,30 @@ void WindowSensor::OnWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG idChil
         return;
     }
 
-    if (event == EVENT_OBJECT_LOCATIONCHANGE && IsTrackedTaskbarHwnd(hwnd)) {
+    if ((event == EVENT_OBJECT_LOCATIONCHANGE ||
+         event == EVENT_OBJECT_HIDE ||
+         event == EVENT_OBJECT_DESTROY ||
+         event == EVENT_OBJECT_SHOW) &&
+        IsTrackedTaskbarHwnd(hwnd)) {
         if (onTaskbarLocationChanged_) {
             onTaskbarLocationChanged_();
         }
         return;
+    }
+
+    // Detect newly created or re-shown Shell_SecondaryTrayWnd / Shell_TrayWnd immediately
+    // (covers late monitor hot-plug creation and toggling "Show my taskbar on all displays").
+    if (event == EVENT_OBJECT_SHOW && ::GetAncestor(hwnd, GA_ROOT) == hwnd) {
+        wchar_t cls[64]{};
+        if (::GetClassNameW(hwnd, cls, 64) > 0) {
+            const std::wstring_view clsView(cls);
+            if (clsView == L"Shell_SecondaryTrayWnd" || clsView == L"Shell_TrayWnd") {
+                if (onTaskbarLocationChanged_) {
+                    onTaskbarLocationChanged_();
+                }
+                return;
+            }
+        }
     }
 
     if (event == EVENT_SYSTEM_MOVESIZESTART) {

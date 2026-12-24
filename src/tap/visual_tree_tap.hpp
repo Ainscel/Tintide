@@ -120,7 +120,15 @@ private:
 
     // Zero-Reentrancy Multi-Monitor Scan & Persistent Dormant Server helpers
     InstanceHandle FindRootHandleLocked(InstanceHandle node) const;
-    bool ResolveCapturedTargetsAfterScan(IXamlDiagnostics* diag) noexcept;
+    bool ResolveCapturedTargetsAfterScan(
+        IXamlDiagnostics* diag,
+        bool incremental,
+        std::uint32_t* outAddedCount = nullptr
+    ) noexcept;
+    bool RescanSlotsOnUiThread(
+        std::uint32_t& outSlotCount,
+        std::uint32_t& outAddedCount
+    ) noexcept;
     void RunRescanProbePassOnUiThread(int passIndex) noexcept;
     void StartPersistentPipeServerThread() noexcept;
     void DispatchMountOnUiThread(std::uint64_t sessionGen, std::uint64_t targetHwnd) noexcept;

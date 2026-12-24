@@ -81,6 +81,7 @@ public:
 
     void NotifyStaticWallpaperChanged();
     void NotifyDisplayTopologyChanged();
+    void NotifyVirtualDesktopChanged();
 
 private:
     struct PendingScreenFlags {
@@ -100,6 +101,7 @@ private:
     bool forceImmediateAllWallpapers_ = false;
     bool staticWallpaperDirty_ = true;
     bool topologyResetRequested_ = false;
+    bool virtualDesktopChangedRequested_ = false;
     std::uint64_t requestGen_ = 0;
 
     UpdateCallback onUpdate_;

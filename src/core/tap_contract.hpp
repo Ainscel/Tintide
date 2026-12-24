@@ -33,7 +33,8 @@ enum class TapCommand : std::uint32_t {
     ShutdownTap = 5,   // Restores all native taskbars & stops dormant TAP server (DLL upgrade)
     SyncSize = 6,      // Verifies target slot health & syncs SpriteVisual logical size on UI thread
     SetTrayShadow = 7, // Enables/disables contour-hugging DropShadow behind SystemTray text & icons
-    UnmountSurface = 8 // Restores & unmounts a single target taskbar slot without detaching others
+    UnmountSurface = 8,// Restores & unmounts a single target taskbar slot without detaching others
+    RescanSlots = 9    // Performs same-UI-thread incremental Advise/Unadvise scan to discover new slots
 };
 
 enum class TapStatus : std::uint32_t {

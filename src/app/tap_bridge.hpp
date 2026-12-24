@@ -25,6 +25,13 @@ struct TaskbarMountRequest {
     HANDLE sharedSurfaceHandle = nullptr;
 };
 
+enum class TapOpStatus : std::uint8_t {
+    Ok = 0,
+    NotReady = 1,
+    PipeDisconnected = 2,
+    Failed = 3
+};
+
 class TapBridge {
 public:
     TapBridge() = default;
@@ -51,6 +58,13 @@ public:
         const std::vector<TaskbarMountRequest>& requests,
         bool initialVisible = true
     );
+    TapOpStatus RescanSlots();
+    TapOpStatus MountSingleSurface(
+        const TaskbarMetrics& metrics,
+        HANDLE sharedSurfaceHandle,
+        bool initialVisible = true
+    );
+    TapOpStatus SyncSizeAndHealthStatus(std::uint64_t taskbarHwnd, float logicalWidth, float logicalHeight);
     bool SyncSizeAndHealth(std::uint64_t taskbarHwnd, float logicalWidth, float logicalHeight);
     bool UnmountSurface(std::uint64_t taskbarHwnd);
     bool SetVisible(bool visible, std::uint64_t taskbarHwnd = 0);
@@ -59,6 +73,7 @@ public:
     static void ShutdownDormantTapIfRunning();
 
     [[nodiscard]] bool IsConnected() const noexcept { return static_cast<bool>(pipeHandle_); }
+    [[nodiscard]] unsigned long ConnectedExplorerPid() const noexcept { return connectedExplorerPid_; }
     [[nodiscard]] long LastMountHResult() const noexcept { return lastMountHResult_; }
     [[nodiscard]] bool LastAclFixFailed() const noexcept { return lastAclFixFailed_; }
 
@@ -67,6 +82,7 @@ private:
 
     UniqueHandle pipeHandle_;
     unsigned long connectedExplorerPid_ = 0;
+    std::uint64_t connectedDllHash_ = 0;
     long lastMountHResult_ = 0;
     bool lastAclFixFailed_ = false;
 };

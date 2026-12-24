@@ -494,6 +494,40 @@ private:
     HPOWERNOTIFY handle_ = nullptr;
 };
 
+class UniqueDeviceNotify {
+public:
+    UniqueDeviceNotify() noexcept = default;
+    explicit UniqueDeviceNotify(HDEVNOTIFY handle) noexcept : handle_(handle) {}
+    ~UniqueDeviceNotify() noexcept { Reset(); }
+
+    UniqueDeviceNotify(const UniqueDeviceNotify&) = delete;
+    UniqueDeviceNotify& operator=(const UniqueDeviceNotify&) = delete;
+
+    UniqueDeviceNotify(UniqueDeviceNotify&& other) noexcept
+        : handle_(std::exchange(other.handle_, nullptr)) {}
+
+    UniqueDeviceNotify& operator=(UniqueDeviceNotify&& other) noexcept {
+        if (this != &other) {
+            Reset();
+            handle_ = std::exchange(other.handle_, nullptr);
+        }
+        return *this;
+    }
+
+    void Reset(HDEVNOTIFY newHandle = nullptr) noexcept {
+        if (handle_ != nullptr) {
+            ::UnregisterDeviceNotification(handle_);
+        }
+        handle_ = newHandle;
+    }
+
+    [[nodiscard]] HDEVNOTIFY Get() const noexcept { return handle_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return handle_ != nullptr; }
+
+private:
+    HDEVNOTIFY handle_ = nullptr;
+};
+
 class CoInitGuard {
 public:
     explicit CoInitGuard(DWORD coInitFlags = COINIT_APARTMENTTHREADED) noexcept

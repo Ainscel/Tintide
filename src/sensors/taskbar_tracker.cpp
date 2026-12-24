@@ -231,10 +231,18 @@ bool TaskbarTracker::Refresh(bool& outSizeOrDpiChanged, bool& outExplorerChanged
     return Refresh(outSizeOrDpiChanged, outExplorerChanged, ignoredTopologyChanged);
 }
 
-bool TaskbarTracker::Refresh(bool& outSizeOrDpiChanged, bool& outExplorerChanged, bool& outTopologyChanged) {
+bool TaskbarTracker::Refresh(
+    bool& outSizeOrDpiChanged,
+    bool& outExplorerChanged,
+    bool& outTopologyChanged,
+    bool* outRectChanged
+) {
     outSizeOrDpiChanged = false;
     outExplorerChanged = false;
     outTopologyChanged = false;
+    if (outRectChanged != nullptr) {
+        *outRectChanged = false;
+    }
 
     std::vector<TaskbarMetrics> queried;
     if (!QueryAllTaskbars(queried) || queried.empty()) {
@@ -248,6 +256,9 @@ bool TaskbarTracker::Refresh(bool& outSizeOrDpiChanged, bool& outExplorerChanged
         outSizeOrDpiChanged = true;
         outExplorerChanged = true;
         outTopologyChanged = true;
+        if (outRectChanged != nullptr) {
+            *outRectChanged = true;
+        }
         for (const auto& m : allMetrics_) {
             LogMetrics("Taskbar acquired:", m);
         }
@@ -282,6 +293,7 @@ bool TaskbarTracker::Refresh(bool& outSizeOrDpiChanged, bool& outExplorerChanged
         }
     } else {
         sizeOrDpiChanged = true;
+        rectChanged = true;
     }
 
     allMetrics_ = std::move(queried);
@@ -289,6 +301,9 @@ bool TaskbarTracker::Refresh(bool& outSizeOrDpiChanged, bool& outExplorerChanged
     outSizeOrDpiChanged = sizeOrDpiChanged;
     outExplorerChanged = explorerChanged;
     outTopologyChanged = topologyChanged;
+    if (outRectChanged != nullptr) {
+        *outRectChanged = rectChanged;
+    }
 
     if (explorerChanged || topologyChanged || sizeOrDpiChanged || rectChanged) {
         LogInfo(

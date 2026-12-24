@@ -42,7 +42,12 @@ public:
 
     bool Initialize();
     bool Refresh(bool& outSizeOrDpiChanged, bool& outExplorerChanged);
-    bool Refresh(bool& outSizeOrDpiChanged, bool& outExplorerChanged, bool& outTopologyChanged);
+    bool Refresh(
+        bool& outSizeOrDpiChanged,
+        bool& outExplorerChanged,
+        bool& outTopologyChanged,
+        bool* outRectChanged = nullptr
+    );
 
     [[nodiscard]] const TaskbarMetrics& CurrentMetrics() const noexcept { return metrics_; }
     [[nodiscard]] const std::vector<TaskbarMetrics>& AllMetrics() const noexcept { return allMetrics_; }

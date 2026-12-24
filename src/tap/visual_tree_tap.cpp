@@ -28,6 +28,7 @@
 #include <chrono>
 #include <cmath>
 #include <iomanip>
+#include <memory>
 #include <sstream>
 #include <thread>
 
@@ -323,10 +324,11 @@ HRESULT STDMETHODCALLTYPE VisualTreeTap::SetSite(IUnknown* pUnkSite) noexcept {
 
             // 2. Resolve all captured taskbar subtrees & pair each to Shell_*TrayWnd via
             //    IDesktopWindowXamlSourceNative AFTER AdviseVisualTreeChange returns (outside callback).
-            const bool resolvedOk = ResolveCapturedTargetsAfterScan(diag.get());
+            const bool resolvedOk = ResolveCapturedTargetsAfterScan(diag.get(), false);
 
-            // 3. Immediately Unadvise on the EXACT SAME thread and do NOT retain site_/vts3/diag,
-            //    eliminating any COM refcount cycle or cross-thread Unadvise crash in Windows.UI.Xaml.dll.
+            // 3. Immediately Unadvise on the EXACT SAME thread so idle overhead is zero.
+            //    Retain vts3/diag ONLY for same-UI-thread on-demand incremental rescan (released on
+            //    UI thread during ShutdownTap); never retain site_ to avoid COM refcount cycles.
             const HRESULT hrUnadvise = vts3->UnadviseVisualTreeChange(this);
             log.Info("IVisualTreeService3::UnadviseVisualTreeChange (same-thread immediate) -> " + TapLogger::FormatHResult(hrUnadvise));
 
@@ -340,12 +342,17 @@ HRESULT STDMETHODCALLTYPE VisualTreeTap::SetSite(IUnknown* pUnkSite) noexcept {
             }
 
             if (!resolvedOk) {
+                xamlDiagnostics_ = nullptr;
+                visualTreeService_ = nullptr;
                 log.Warn("No taskbar BackgroundControl ready during initial scan; exiting cleanly for host retry.");
                 return S_OK;
             }
 
+            xamlDiagnostics_ = diag;
+            visualTreeService_ = vts3;
+
             // 4. Launch persistent dormant Named Pipe server inside explorer.exe so Tintide.exe can
-            //    mount & reconnect all monitors without re-injecting.
+            //    mount, incrementally rescan & reconnect all monitors without re-injecting.
             StartPersistentPipeServerThread();
             return S_OK;
         }
@@ -521,7 +528,14 @@ HRESULT STDMETHODCALLTYPE VisualTreeTap::OnVisualTreeChange(
     }
 }
 
-bool VisualTreeTap::ResolveCapturedTargetsAfterScan(IXamlDiagnostics* diag) noexcept {
+bool VisualTreeTap::ResolveCapturedTargetsAfterScan(
+    IXamlDiagnostics* diag,
+    bool incremental,
+    std::uint32_t* outAddedCount
+) noexcept {
+    if (outAddedCount != nullptr) {
+        *outAddedCount = 0;
+    }
     try {
         struct ScannedSubtree {
             InstanceHandle rootHandle = 0;
@@ -569,15 +583,25 @@ bool VisualTreeTap::ResolveCapturedTargetsAfterScan(IXamlDiagnostics* diag) noex
         }
 
         auto& log = TapLogger::Instance();
-        log.Info("Multi-monitor scan discovered " + std::to_string(subtreesByRoot.size()) + " taskbar XAML subtree(s).");
+        log.Info(
+            std::string(incremental ? "Incremental multi-monitor scan" : "Multi-monitor scan") +
+            " discovered " + std::to_string(subtreesByRoot.size()) + " taskbar XAML subtree(s)."
+        );
 
         if (subtreesByRoot.empty()) {
-            return false;
+            return incremental && !slots_.empty();
         }
 
         winrt::Windows::UI::Core::CoreDispatcher sharedDispatcher{nullptr};
-        slots_.clear();
-        std::unordered_set<std::uint64_t> resolvedKeys;
+        if (incremental) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            sharedDispatcher = taskbarDispatcher_;
+        } else {
+            slots_.clear();
+        }
+
+        std::unordered_set<std::uint64_t> discoveredKeys;
+        std::uint32_t addedOrReplacedCount = 0;
 
         for (const auto& [rootHandle, sub] : subtreesByRoot) {
             Microsoft::WRL::ComPtr<::IInspectable> rootInsp;
@@ -622,6 +646,33 @@ bool VisualTreeTap::ResolveCapturedTargetsAfterScan(IXamlDiagnostics* diag) noex
             if (!bgControl) {
                 continue;
             }
+
+            const std::uint64_t taskbarKey =
+                static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(parentTaskbarHwnd));
+            discoveredKeys.insert(taskbarKey);
+
+            // In incremental mode, never disturb existing healthy slots with the same XAML BackgroundControl.
+            if (incremental) {
+                auto existingIt = slots_.find(taskbarKey);
+                if (existingIt != slots_.end() &&
+                    !existingIt->second.unloaded &&
+                    existingIt->second.backgroundControl == bgControl) {
+                    existingIt->second.isPrimary = isPrimary;
+                    if (!sharedDispatcher) {
+                        sharedDispatcher = bgControl.Dispatcher();
+                    }
+                    continue;
+                }
+                if (existingIt != slots_.end()) {
+                    std::ostringstream repMsg;
+                    repMsg << "Incremental rescan replacing unloaded/rebuilt slot taskbar=0x"
+                           << std::hex << taskbarKey;
+                    log.Info(repMsg.str());
+                    RestoreSlotOnUiThread(existingIt->second, true);
+                    slots_.erase(existingIt);
+                }
+            }
+
             auto bgFill = TryResolveUiElement(diag, sub.bgFillHandle, "BackgroundFill");
             auto bgStroke = TryResolveUiElement(diag, sub.bgStrokeHandle, "BackgroundStroke");
             auto trayFrame = (sub.trayFrameHandle != 0)
@@ -637,9 +688,6 @@ bool VisualTreeTap::ResolveCapturedTargetsAfterScan(IXamlDiagnostics* diag) noex
                 sharedDispatcher = dispatcher;
             }
 
-            const std::uint64_t taskbarKey =
-                static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(parentTaskbarHwnd));
-
             TaskbarSlot slot{};
             slot.taskbarHwnd = taskbarKey;
             slot.isPrimary = isPrimary;
@@ -649,10 +697,11 @@ bool VisualTreeTap::ResolveCapturedTargetsAfterScan(IXamlDiagnostics* diag) noex
             slot.systemTrayFrame = std::move(trayFrame);
 
             slots_[taskbarKey] = std::move(slot);
-            resolvedKeys.insert(taskbarKey);
+            ++addedOrReplacedCount;
 
             std::ostringstream pairMsg;
-            pairMsg << "Paired XAML subtree root=0x" << std::hex << rootHandle
+            pairMsg << (incremental ? "Incrementally paired XAML subtree root=0x" : "Paired XAML subtree root=0x")
+                    << std::hex << rootHandle
                     << " -> bridge=0x" << reinterpret_cast<std::uintptr_t>(islandHwnd)
                     << " -> " << (isPrimary ? "Shell_TrayWnd" : "Shell_SecondaryTrayWnd")
                     << " HWND=0x" << taskbarKey
@@ -663,18 +712,61 @@ bool VisualTreeTap::ResolveCapturedTargetsAfterScan(IXamlDiagnostics* diag) noex
             log.Info(pairMsg.str());
         }
 
+        // Prune dead/unloaded slots that are no longer present in the live visual tree.
+        std::vector<std::uint64_t> prunedKeys;
+        if (incremental && !discoveredKeys.empty()) {
+            for (auto it = slots_.begin(); it != slots_.end();) {
+                if (!discoveredKeys.contains(it->first)) {
+                    const HWND hwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(it->first));
+                    const bool hwndAlive = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE);
+                    if (it->second.unloaded || !hwndAlive || !it->second.isMounted) {
+                        std::ostringstream pruneMsg;
+                        pruneMsg << "Incremental rescan pruned stale slot taskbar=0x" << std::hex << it->first
+                                 << std::dec << " (hwndAlive=" << (hwndAlive ? 1 : 0)
+                                 << ", unloaded=" << (it->second.unloaded ? 1 : 0) << ")";
+                        log.Info(pruneMsg.str());
+                        prunedKeys.push_back(it->first);
+                        RestoreSlotOnUiThread(it->second, true);
+                        it = slots_.erase(it);
+                        continue;
+                    }
+                }
+                ++it;
+            }
+        }
+
         if (slots_.empty() || !sharedDispatcher) {
             log.Warn("No valid Shell_TrayWnd / Shell_SecondaryTrayWnd XAML slots paired.");
             return false;
         }
 
+        std::unordered_set<std::uint64_t> readyKeys;
+        readyKeys.reserve(slots_.size());
+        for (const auto& [key, slot] : slots_) {
+            if (!slot.unloaded && slot.backgroundControl) {
+                readyKeys.insert(key);
+            }
+        }
+
         {
             std::lock_guard<std::mutex> lock(mutex_);
             taskbarDispatcher_ = sharedDispatcher;
-            readySlotKeys_ = std::move(resolvedKeys);
+            readySlotKeys_ = std::move(readyKeys);
+            for (std::uint64_t pk : prunedKeys) {
+                pendingMounts_.erase(pk);
+            }
         }
 
-        log.Info("Resolved & paired " + std::to_string(slots_.size()) + " taskbar XAML slot(s) cleanly outside callback.");
+        if (outAddedCount != nullptr) {
+            *outAddedCount = addedOrReplacedCount;
+        }
+
+        log.Info(
+            std::string(incremental ? "Incremental rescan ready: " : "Resolved & paired ") +
+            std::to_string(slots_.size()) + " taskbar XAML slot(s) (addedOrReplaced=" +
+            std::to_string(addedOrReplacedCount) + ", pruned=" +
+            std::to_string(prunedKeys.size()) + ")."
+        );
         return true;
     } catch (const winrt::hresult_error& ex) {
         TapLogger::Instance().Error(
@@ -683,6 +775,75 @@ bool VisualTreeTap::ResolveCapturedTargetsAfterScan(IXamlDiagnostics* diag) noex
         return false;
     } catch (...) {
         TapLogger::Instance().Error("ResolveCapturedTargetsAfterScan unknown exception.");
+        return false;
+    }
+}
+
+bool VisualTreeTap::RescanSlotsOnUiThread(
+    std::uint32_t& outSlotCount,
+    std::uint32_t& outAddedCount
+) noexcept {
+    outSlotCount = 0;
+    outAddedCount = 0;
+    try {
+        auto& log = TapLogger::Instance();
+        if (shutdownRequested_.load() || !visualTreeService_ || !xamlDiagnostics_) {
+            log.Warn("RescanSlotsOnUiThread rejected: TAP shutting down or diagnostics unavailable.");
+            return false;
+        }
+
+        LARGE_INTEGER startQpc{};
+        ::QueryPerformanceCounter(&startQpc);
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            parentMap_.clear();
+            scannedBackgroundControls_.clear();
+            scannedBackgroundFills_.clear();
+            scannedBackgroundStrokes_.clear();
+            scannedSystemTrayFrames_.clear();
+        }
+
+        const HRESULT hrAdvise = visualTreeService_->AdviseVisualTreeChange(this);
+        bool resolvedOk = false;
+        if (SUCCEEDED(hrAdvise)) {
+            resolvedOk = ResolveCapturedTargetsAfterScan(xamlDiagnostics_.get(), true, &outAddedCount);
+            const HRESULT hrUnadvise = visualTreeService_->UnadviseVisualTreeChange(this);
+            if (FAILED(hrUnadvise)) {
+                log.Warn("RescanSlotsOnUiThread UnadviseVisualTreeChange failed: " + TapLogger::FormatHResult(hrUnadvise));
+            }
+        } else {
+            log.Error("RescanSlotsOnUiThread AdviseVisualTreeChange failed: " + TapLogger::FormatHResult(hrAdvise));
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            parentMap_.clear();
+            scannedBackgroundControls_.clear();
+            scannedBackgroundFills_.clear();
+            scannedBackgroundStrokes_.clear();
+            scannedSystemTrayFrames_.clear();
+        }
+
+        outSlotCount = static_cast<std::uint32_t>(slots_.size());
+        const double elapsedMs = ElapsedMsSinceQpc(startQpc.QuadPart);
+
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(2)
+            << "RescanSlotsOnUiThread completed in " << elapsedMs
+            << " ms (Advise=" << TapLogger::FormatHResult(hrAdvise)
+            << ", totalSlots=" << outSlotCount
+            << ", addedOrReplaced=" << outAddedCount
+            << ", ok=" << (resolvedOk ? "true" : "false") << ").";
+        log.Info(oss.str());
+        return SUCCEEDED(hrAdvise) && resolvedOk;
+    } catch (const winrt::hresult_error& ex) {
+        TapLogger::Instance().Error(
+            "RescanSlotsOnUiThread winrt exception: " + TapLogger::FormatHResult(ex.code())
+        );
+        return false;
+    } catch (...) {
+        TapLogger::Instance().Error("RescanSlotsOnUiThread unknown exception.");
         return false;
     }
 }
@@ -710,7 +871,7 @@ void VisualTreeTap::RunRescanProbePassOnUiThread(int passIndex) noexcept {
 
         const HRESULT hrAdvise = visualTreeService_->AdviseVisualTreeChange(this);
         const std::uint32_t events = rescanEventCount_.load(std::memory_order_relaxed);
-        const bool resolvedOk = SUCCEEDED(hrAdvise) && ResolveCapturedTargetsAfterScan(xamlDiagnostics_.get());
+        const bool resolvedOk = SUCCEEDED(hrAdvise) && ResolveCapturedTargetsAfterScan(xamlDiagnostics_.get(), false);
         const HRESULT hrUnadvise = SUCCEEDED(hrAdvise)
             ? visualTreeService_->UnadviseVisualTreeChange(this)
             : S_OK;
@@ -891,6 +1052,72 @@ void VisualTreeTap::StartPersistentPipeServerThread() noexcept {
                     selfKeepAlive->DispatchMountOnUiThread(gen, targetHwnd);
 
                     reply.status = TapStatus::Ok;
+                    WriteExactBytes(pipe.Get(), &reply, static_cast<DWORD>(sizeof(reply)));
+                } else if (msg.command == TapCommand::RescanSlots) {
+                    winrt::Windows::UI::Core::CoreDispatcher dispatcher{nullptr};
+                    {
+                        std::lock_guard<std::mutex> lock(selfKeepAlive->mutex_);
+                        dispatcher = selfKeepAlive->taskbarDispatcher_;
+                    }
+
+                    TapReply reply{};
+                    reply.magic = kTapMessageMagic;
+                    reply.dllHash = selfKeepAlive->dllHash_;
+
+                    if (!dispatcher || selfKeepAlive->shutdownRequested_.load()) {
+                        log.Warn("RescanSlots rejected: dispatcher unavailable or TAP shutting down.");
+                        reply.status = TapStatus::NotReady;
+                        WriteExactBytes(pipe.Get(), &reply, static_cast<DWORD>(sizeof(reply)));
+                        continue;
+                    }
+
+                    struct RescanSyncState {
+                        UniqueHandle doneEvent;
+                        std::atomic<bool> ok{false};
+                        std::atomic<std::uint32_t> slotCount{0};
+                        std::atomic<std::uint32_t> addedCount{0};
+                    };
+                    auto syncState = std::make_shared<RescanSyncState>();
+                    syncState->doneEvent.Reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+                    if (!syncState->doneEvent) {
+                        log.Error(
+                            "RescanSlots CreateEventW failed: " +
+                            TapLogger::FormatHResult(HRESULT_FROM_WIN32(::GetLastError()))
+                        );
+                        reply.status = TapStatus::Failed;
+                        WriteExactBytes(pipe.Get(), &reply, static_cast<DWORD>(sizeof(reply)));
+                        continue;
+                    }
+
+                    try {
+                        dispatcher.RunAsync(
+                            winrt::Windows::UI::Core::CoreDispatcherPriority::Normal,
+                            winrt::Windows::UI::Core::DispatchedHandler([selfKeepAlive, syncState]() {
+                                std::uint32_t totalSlots = 0;
+                                std::uint32_t addedSlots = 0;
+                                const bool ok = selfKeepAlive->RescanSlotsOnUiThread(totalSlots, addedSlots);
+                                syncState->slotCount.store(totalSlots, std::memory_order_relaxed);
+                                syncState->addedCount.store(addedSlots, std::memory_order_relaxed);
+                                syncState->ok.store(ok, std::memory_order_release);
+                                ::SetEvent(syncState->doneEvent.Get());
+                            })
+                        );
+                    } catch (const winrt::hresult_error& ex) {
+                        log.Error("RescanSlots RunAsync failed: " + TapLogger::FormatHResult(ex.code()));
+                        reply.status = TapStatus::Failed;
+                        WriteExactBytes(pipe.Get(), &reply, static_cast<DWORD>(sizeof(reply)));
+                        continue;
+                    }
+
+                    const DWORD waitRc = ::WaitForSingleObject(syncState->doneEvent.Get(), 3000);
+                    if (waitRc == WAIT_OBJECT_0 && syncState->ok.load(std::memory_order_acquire)) {
+                        reply.status = TapStatus::Ok;
+                    } else if (waitRc == WAIT_TIMEOUT) {
+                        log.Warn("RescanSlots timed out waiting for taskbar UI thread (3000ms).");
+                        reply.status = TapStatus::Failed;
+                    } else {
+                        reply.status = TapStatus::Failed;
+                    }
                     WriteExactBytes(pipe.Get(), &reply, static_cast<DWORD>(sizeof(reply)));
                 } else if (msg.command == TapCommand::UnmountSurface) {
                     const std::uint64_t targetHwnd = msg.targetTaskbarHwnd;
@@ -1220,6 +1447,7 @@ void VisualTreeTap::MountSurfaceOnUiThread(std::uint64_t sessionGen, std::uint64
                     if (it != selfKeepAlive->slots_.end()) {
                         it->second.unloaded = true;
                         selfKeepAlive->RestoreSlotOnUiThread(it->second, true);
+                        selfKeepAlive->slots_.erase(it);
                     }
                 }
             );
@@ -1300,9 +1528,21 @@ void VisualTreeTap::UnmountSlotOnUiThread(std::uint64_t targetHwnd) noexcept {
     if (it == slots_.end()) {
         return;
     }
-    RestoreSlotOnUiThread(it->second, false);
+    const HWND hwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(targetHwnd));
+    const bool hwndAlive = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE);
+    const bool releaseAndErase = !hwndAlive || it->second.unloaded;
+
+    RestoreSlotOnUiThread(it->second, releaseAndErase);
+    if (releaseAndErase) {
+        slots_.erase(it);
+        std::lock_guard<std::mutex> lock(mutex_);
+        readySlotKeys_.erase(targetHwnd);
+        pendingMounts_.erase(targetHwnd);
+    }
+
     std::ostringstream oss;
-    oss << "Unmounted & restored single taskbar slot 0x" << std::hex << targetHwnd;
+    oss << "Unmounted & restored single taskbar slot 0x" << std::hex << targetHwnd
+        << std::dec << (releaseAndErase ? " (window destroyed -> released & pruned)" : " (kept dormant)");
     TapLogger::Instance().Info(oss.str());
 }
 
@@ -1725,6 +1965,8 @@ void VisualTreeTap::RestoreTaskbarOnUiThread(
 
         if (releaseTargets) {
             slots_.clear();
+            visualTreeService_ = nullptr;
+            xamlDiagnostics_ = nullptr;
             std::lock_guard<std::mutex> lock(mutex_);
             readySlotKeys_.clear();
             pendingMounts_.clear();

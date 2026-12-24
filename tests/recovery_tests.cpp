@@ -56,9 +56,14 @@ void TestGeometrySettleScheduler() {
     Expect(sched.CompletedSteps() == 2u, "Completed steps should be 2");
 
     const auto d3 = sched.AdvanceOnTimer();
-    Expect(!d3.has_value(), "Stage 3 should complete sequence and disarm");
-    Expect(!sched.IsActive(), "Scheduler must be inactive at rest (0 idle timers)");
+    Expect(d3.has_value() && *d3 == 1800u, "Stage 3 delay should be 1800ms");
+    Expect(sched.IsActive(), "Scheduler still active after stage 2");
     Expect(sched.CompletedSteps() == 3u, "Completed steps should be 3");
+
+    const auto d4 = sched.AdvanceOnTimer();
+    Expect(!d4.has_value(), "Stage 4 should complete sequence and disarm");
+    Expect(!sched.IsActive(), "Scheduler must be inactive at rest (0 idle timers)");
+    Expect(sched.CompletedSteps() == 4u, "Completed steps should be 4");
 
     // Re-trigger mid-flight should cleanly reset back to stage 0.
     Expect(sched.Trigger() == 80u, "Re-trigger returns stage 0 delay");
@@ -124,6 +129,74 @@ void TestTapContractSyncSize() {
         static_cast<std::uint32_t>(tintide::tap::TapCommand::UnmountSurface) == 8u,
         "TapCommand::UnmountSurface must have stable wire value 8"
     );
+    Expect(
+        static_cast<std::uint32_t>(tintide::tap::TapCommand::RescanSlots) == 9u,
+        "TapCommand::RescanSlots must have stable wire value 9"
+    );
+}
+
+void TestComputeTopologyDiff() {
+    const tintide::TaskbarSurfaceSpec primary125{0x2025Au, true, tintide::SurfaceSpec{1920u, 60u, 1536.0f, 48.0f}};
+    const tintide::TaskbarSurfaceSpec primary150{0x2025Au, true, tintide::SurfaceSpec{1920u, 72u, 1280.0f, 48.0f}};
+    const tintide::TaskbarSurfaceSpec secondary100{0xD0194u, false, tintide::SurfaceSpec{2480u, 48u, 2480.0f, 48.0f}};
+    const tintide::TaskbarSurfaceSpec secondary125{0xD0194u, false, tintide::SurfaceSpec{2480u, 60u, 1984.0f, 48.0f}};
+    const tintide::TaskbarSurfaceSpec secondaryNew{0xE0200u, false, tintide::SurfaceSpec{1920u, 48u, 1920.0f, 48.0f}};
+
+    // 1. Identical topology -> no change
+    {
+        const auto diff = tintide::ComputeTopologyDiff({primary125, secondary100}, {primary125, secondary100});
+        Expect(!diff.HasAnyChange(), "Identical topology should report no change");
+        Expect(diff.unchangedKeys.size() == 2u, "Both screens should be unchanged");
+    }
+
+    // 2. Single -> Dual hot-plug: secondary added, primary untouched
+    {
+        const auto diff = tintide::ComputeTopologyDiff({primary125}, {primary125, secondary100});
+        Expect(diff.HasAnyChange(), "Hot-plug must report topology change");
+        Expect(!diff.primaryKeyChanged, "Primary key should remain unchanged");
+        Expect(diff.addedKeys.size() == 1u && diff.addedKeys[0] == 0xD0194u, "Added key should match secondary HWND");
+        Expect(diff.removedKeys.empty(), "No keys should be removed on hot-plug");
+        Expect(diff.resizedOrDpiChangedKeys.empty(), "Primary should not be marked resized on hot-plug");
+        Expect(diff.unchangedKeys.size() == 1u && diff.unchangedKeys[0] == 0x2025Au, "Primary must remain untouched");
+    }
+
+    // 3. Dual -> Single disconnect: secondary removed, primary untouched
+    {
+        const auto diff = tintide::ComputeTopologyDiff({primary125, secondary100}, {primary125});
+        Expect(diff.HasAnyChange(), "Monitor disconnect must report topology change");
+        Expect(!diff.primaryKeyChanged, "Primary key should remain unchanged on secondary disconnect");
+        Expect(diff.addedKeys.empty(), "No keys should be added on disconnect");
+        Expect(diff.removedKeys.size() == 1u && diff.removedKeys[0] == 0xD0194u, "Removed key should match disconnected secondary");
+        Expect(diff.unchangedKeys.size() == 1u && diff.unchangedKeys[0] == 0x2025Au, "Primary must remain untouched on disconnect");
+    }
+
+    // 4. Secondary DPI/resolution change only: primary remains untouched
+    {
+        const auto diff = tintide::ComputeTopologyDiff({primary125, secondary100}, {primary125, secondary125});
+        Expect(diff.HasAnyChange(), "Secondary DPI change must be detected");
+        Expect(diff.addedKeys.empty() && diff.removedKeys.empty(), "DPI change must not add or remove slots");
+        Expect(
+            diff.resizedOrDpiChangedKeys.size() == 1u && diff.resizedOrDpiChangedKeys[0] == 0xD0194u,
+            "Only secondary should be in resizedOrDpiChangedKeys"
+        );
+        Expect(
+            diff.unchangedKeys.size() == 1u && diff.unchangedKeys[0] == 0x2025Au,
+            "Primary must stay in unchangedKeys when only secondary DPI changes"
+        );
+    }
+
+    // 5. Compound change: primary DPI changes + old secondary replaced by new secondary
+    {
+        const auto diff = tintide::ComputeTopologyDiff({primary125, secondary100}, {primary150, secondaryNew});
+        Expect(diff.HasAnyChange(), "Compound change must be detected");
+        Expect(diff.removedKeys.size() == 1u && diff.removedKeys[0] == 0xD0194u, "Old secondary must be removed");
+        Expect(diff.addedKeys.size() == 1u && diff.addedKeys[0] == 0xE0200u, "New secondary must be added");
+        Expect(
+            diff.resizedOrDpiChangedKeys.size() == 1u && diff.resizedOrDpiChangedKeys[0] == 0x2025Au,
+            "Primary DPI change must be tracked independently"
+        );
+        Expect(diff.unchangedKeys.empty(), "No screens unchanged in compound change");
+    }
 }
 
 void TestSurfaceSpecListChanged() {
@@ -164,6 +237,8 @@ int main() {
     TestRecoveryBackoff();
     TestDeviceLostClassification();
     TestTapContractSyncSize();
+    TestSurfaceSpecListChanged();
+    TestComputeTopologyDiff();
 
     if (gFailures == 0) {
         std::cout << "[PASS] All recovery_tests passed.\n";
