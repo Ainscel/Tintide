@@ -94,7 +94,7 @@ private:
         WindowColorPercent,
         ColorDebounceLevel,
         TrayReadabilityMode,
-        WallpaperSampleAboveTaskbar,
+        WallpaperSampleMode,
         WindowSampleMode,
         WindowBorderStartPx,
         WindowPigmentStartTide,

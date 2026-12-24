@@ -315,6 +315,7 @@ void TestDebounceLevel0To10MonotonicityAndBehavior() {
 void TestDynamicWallpaperMultiMonitorRoiMapping() {
     using tintide::sensors::ComputeDynamicWallpaperRoi;
     using tintide::sensors::SampleRectI;
+    using tintide::sensors::WallpaperSampleMode;
 
     // Virtual desktop: left secondary [-2480, 0, 0, 2248], right primary [0, 0, 1920, 1080]
     // Progman covers full virtual desktop [-2480, 0, 1920, 2248] => 4400 x 2248
@@ -324,29 +325,32 @@ void TestDynamicWallpaperMultiMonitorRoiMapping() {
     const SampleRectI priMon{0, 0, 1920, 1080};
     const SampleRectI priTb{0, 1020, 1920, 1080};
 
-    const auto secRoi = ComputeDynamicWallpaperRoi(4400, 2248, rootRect, secMon, secTb, true, 0.65f);
-    Check(secRoi.valid, "Dynamic ROI (secondary): must be valid.");
-    Check(secRoi.left == 0u && secRoi.right == 2480u,
-          "Dynamic ROI (secondary): X span must map to [0, 2480].");
-    Check(secRoi.bottom == 2248u && secRoi.taskbarSplitY == 2200u && secRoi.top < 2200u && secRoi.useSplitWeighting,
-          "Dynamic ROI (secondary): Y span & taskbarSplitY must include above-taskbar band.");
+    // 1. Taskbar-only mode maps strictly to each monitor's taskbar strip
+    const auto secTbRoi = ComputeDynamicWallpaperRoi(4400, 2248, rootRect, secMon, secTb, WallpaperSampleMode::Taskbar);
+    Check(secTbRoi.valid, "Dynamic ROI (secondary taskbar): must be valid.");
+    Check(secTbRoi.left == 0u && secTbRoi.right == 2480u,
+          "Dynamic ROI (secondary taskbar): X span must map to [0, 2480].");
+    Check(secTbRoi.top == 2200u && secTbRoi.bottom == 2248u && !secTbRoi.useSplitWeighting,
+          "Dynamic ROI (secondary taskbar): Y span must match secondary taskbar only.");
 
-    const auto priRoi = ComputeDynamicWallpaperRoi(4400, 2248, rootRect, priMon, priTb, true, 0.65f);
-    Check(priRoi.valid, "Dynamic ROI (primary): must be valid.");
-    Check(priRoi.left == 2480u && priRoi.right == 4400u,
-          "Dynamic ROI (primary): X span must map to [2480, 4400] without overlapping secondary.");
-    Check(priRoi.bottom == 1080u && priRoi.taskbarSplitY == 1020u && priRoi.top < 1020u && priRoi.useSplitWeighting,
-          "Dynamic ROI (primary): Y span & taskbarSplitY must align with primary taskbar.");
+    const auto priTbRoi = ComputeDynamicWallpaperRoi(4400, 2248, rootRect, priMon, priTb, WallpaperSampleMode::Taskbar);
+    Check(priTbRoi.valid && priTbRoi.left == 2480u && priTbRoi.right == 4400u && priTbRoi.top == 1020u && priTbRoi.bottom == 1080u,
+          "Dynamic ROI (primary taskbar): must align strictly with primary taskbar.");
 
-    // Without above-taskbar sampling, split weighting must be disabled and top == taskbar top
-    const auto priInsideOnly = ComputeDynamicWallpaperRoi(4400, 2248, rootRect, priMon, priTb, false, 0.65f);
-    Check(priInsideOnly.valid && !priInsideOnly.useSplitWeighting && priInsideOnly.top == 1020u && priInsideOnly.bottom == 1080u,
-          "Dynamic ROI (inside-only): top must match taskbar top with useSplitWeighting=false.");
+    // 2. Whole / Focal modes map to the full monitor region without overlapping the sibling monitor
+    const auto priWholeRoi = ComputeDynamicWallpaperRoi(4400, 2248, rootRect, priMon, priTb, WallpaperSampleMode::Whole);
+    const auto priFocalRoi = ComputeDynamicWallpaperRoi(4400, 2248, rootRect, priMon, priTb, WallpaperSampleMode::Focal);
+    Check(priWholeRoi.valid && priWholeRoi.left == 2480u && priWholeRoi.right == 4400u && priWholeRoi.top == 0u && priWholeRoi.bottom == 1080u,
+          "Dynamic ROI (primary whole): must cover full primary monitor [2480..4400, 0..1080].");
+    Check(priFocalRoi.valid && priFocalRoi.left == priWholeRoi.left && priFocalRoi.right == priWholeRoi.right &&
+          priFocalRoi.top == priWholeRoi.top && priFocalRoi.bottom == priWholeRoi.bottom,
+          "Dynamic ROI (primary focal): must cover full primary monitor identically to Whole.");
 }
 
 void TestStaticWallpaperSpanVsFillCropRoi() {
     using tintide::sensors::ComputeStaticWallpaperCropRoi;
     using tintide::sensors::SampleRectI;
+    using tintide::sensors::WallpaperSampleMode;
 
     // Dual 1920x1080 horizontal monitors: left [0, 0, 1920, 1080], right [1920, 0, 3840, 1080]
     const SampleRectI virtualRect{0, 0, 3840, 1080};
@@ -355,20 +359,72 @@ void TestStaticWallpaperSpanVsFillCropRoi() {
     const SampleRectI rightMon{1920, 0, 3840, 1080};
     const SampleRectI rightTb{1920, 1020, 3840, 1080};
 
-    // 1. Span mode on a 3840x1080 panoramic image: left screen crops [0..1920], right screen crops [1920..3840]
-    const auto spanLeft = ComputeStaticWallpaperCropRoi(3840, 1080, leftMon, leftTb, virtualRect, false, true, true, 0.65f);
-    const auto spanRight = ComputeStaticWallpaperCropRoi(3840, 1080, rightMon, rightTb, virtualRect, false, true, true, 0.65f);
-    Check(spanLeft.valid && spanLeft.left == 0u && spanLeft.right == 1920u,
-          "Static Span (left): must crop left half [0, 1920].");
-    Check(spanRight.valid && spanRight.left == 1920u && spanRight.right == 3840u,
-          "Static Span (right): must crop right half [1920, 3840].");
-    Check(spanLeft.taskbarSplitY == 1020u && spanRight.taskbarSplitY == 1020u && spanLeft.useSplitWeighting,
-          "Static Span: both monitors must align taskbarSplitY at 1020.");
+    // 1. Span mode on a 3840x1080 panoramic image (Taskbar mode): left crops [0..1920, 1020..1080], right crops [1920..3840, 1020..1080]
+    const auto spanLeftTb = ComputeStaticWallpaperCropRoi(3840, 1080, leftMon, leftTb, virtualRect, false, true, WallpaperSampleMode::Taskbar);
+    const auto spanRightTb = ComputeStaticWallpaperCropRoi(3840, 1080, rightMon, rightTb, virtualRect, false, true, WallpaperSampleMode::Taskbar);
+    Check(spanLeftTb.valid && spanLeftTb.left == 0u && spanLeftTb.right == 1920u && spanLeftTb.top == 1020u && spanLeftTb.bottom == 1080u,
+          "Static Span (left taskbar): must crop left half taskbar strip.");
+    Check(spanRightTb.valid && spanRightTb.left == 1920u && spanRightTb.right == 3840u && spanRightTb.top == 1020u && spanRightTb.bottom == 1080u,
+          "Static Span (right taskbar): must crop right half taskbar strip.");
 
-    // 2. Fill mode on a 1920x1080 image for right monitor: maps full [0..1920] of its own wallpaper
-    const auto fillRight = ComputeStaticWallpaperCropRoi(1920, 1080, rightMon, rightTb, virtualRect, true, false, true, 0.65f);
-    Check(fillRight.valid && fillRight.left == 0u && fillRight.right == 1920u && fillRight.taskbarSplitY == 1020u,
-          "Static Fill (right): must map full width of monitor's own wallpaper.");
+    // 2. Span mode (Whole / Focal): crops the entire half-monitor slice [0..1080]
+    const auto spanRightFocal = ComputeStaticWallpaperCropRoi(3840, 1080, rightMon, rightTb, virtualRect, false, true, WallpaperSampleMode::Focal);
+    Check(spanRightFocal.valid && spanRightFocal.left == 1920u && spanRightFocal.right == 3840u && spanRightFocal.top == 0u && spanRightFocal.bottom == 1080u,
+          "Static Span (right focal): must crop full right monitor region [1920..3840, 0..1080].");
+
+    // 3. Fill mode on a 1920x1080 image for right monitor: maps full [0..1920] of its own wallpaper
+    const auto fillRightWhole = ComputeStaticWallpaperCropRoi(1920, 1080, rightMon, rightTb, virtualRect, true, false, WallpaperSampleMode::Whole);
+    Check(fillRightWhole.valid && fillRightWhole.left == 0u && fillRightWhole.right == 1920u && fillRightWhole.top == 0u && fillRightWhole.bottom == 1080u,
+          "Static Fill (right whole): must map full monitor wallpaper [0..1920, 0..1080].");
+}
+
+void TestFocalWallpaperExtractionAndFallback() {
+    using tintide::sensors::ComputeFocalSpatialWeight;
+    using tintide::sensors::ExtractWallpaperPalette;
+    using tintide::sensors::OklabChroma;
+    using tintide::sensors::OklabDistance;
+    using tintide::sensors::SrgbToOklab;
+    using tintide::sensors::WallpaperSampleMode;
+
+    // 1. Spatial weight peaks at center and rolls off toward corners
+    const float wCenter = ComputeFocalSpatialWeight(0.5f, 0.5f);
+    const float wThirds = ComputeFocalSpatialWeight(0.33f, 0.33f);
+    const float wCorner = ComputeFocalSpatialWeight(0.0f, 0.0f);
+    Check(wCenter > wThirds && wThirds > wCorner && wCorner > 0.5f,
+          "Focal spatial weight must peak at center and roll off smoothly toward corners.");
+
+    // 2. Dark night background (82%) + vivid sunset orange subject (12%) + warm gold highlight (6%)
+    std::vector<tintide::sensors::SamplePixel> nightSunset;
+    AppendPixels(nightSunset, 820, 0.08f, 0.09f, 0.12f, 1.0f); // Dark muted night backdrop
+    AppendPixels(nightSunset, 120, 0.92f, 0.42f, 0.18f, 1.2f); // Vivid sunset orange focal subject
+    AppendPixels(nightSunset, 60, 0.96f, 0.72f, 0.25f, 1.2f);  // Warm gold glow
+
+    const auto focalWp = ExtractWallpaperPalette(nightSunset, WallpaperSampleMode::Focal);
+    const auto wholeWp = ExtractWallpaperPalette(nightSunset, WallpaperSampleMode::Whole);
+    Check(focalWp.blue.r > focalWp.blue.b + 0.15f,
+          "Focal mode: vivid sunset orange subject must win over 82% dark muted background.");
+    Check(OklabChroma(SrgbToOklab(focalWp.blue)) > OklabChroma(SrgbToOklab(wholeWp.blue)) + 0.04f,
+          "Focal mode: primary river color should be markedly more chromatic than Whole area-dominant mode.");
+
+    // 3. Watermark / tiny noise immunity: 84% muted slate blue + 15.2% coral pink focal + 0.8% neon green watermark
+    std::vector<tintide::sensors::SamplePixel> watermarkScene;
+    AppendPixels(watermarkScene, 840, 0.22f, 0.27f, 0.34f, 1.0f); // Muted slate background
+    AppendPixels(watermarkScene, 152, 0.90f, 0.36f, 0.48f, 1.2f); // Coral pink focal subject
+    AppendPixels(watermarkScene, 8, 0.05f, 0.98f, 0.10f, 0.8f);   // Tiny 0.8% neon green watermark
+
+    const auto wmFocal = ExtractWallpaperPalette(watermarkScene, WallpaperSampleMode::Focal);
+    Check(wmFocal.blue.r > wmFocal.blue.g && wmFocal.blue.r > wmFocal.blue.b,
+          "Focal mode: coral pink subject must win and tiny 0.8% neon green watermark must be ignored.");
+    Check(OklabDistance(wmFocal.blue, {0.05f, 0.98f, 0.10f}) > 0.25f,
+          "Focal mode: primary slot must not drift toward 0.8% neon watermark.");
+
+    // 4. Monochrome grayscale wallpaper: Focal must gracefully fall back without inventing color noise
+    std::vector<tintide::sensors::SamplePixel> monoWall;
+    AppendPixels(monoWall, 500, 0.20f, 0.20f, 0.20f, 1.0f);
+    AppendPixels(monoWall, 500, 0.72f, 0.72f, 0.72f, 1.0f);
+    const auto monoFocal = ExtractWallpaperPalette(monoWall, WallpaperSampleMode::Focal);
+    Check(OklabChroma(SrgbToOklab(monoFocal.blue)) < 0.025f,
+          "Focal mode (monochrome): must fall back cleanly to neutral gray palette.");
 }
 
 void TestDynamicWallpaperMonitorCoverageDetection() {
@@ -473,12 +529,13 @@ int main() {
     TestDebounceLevel0To10MonotonicityAndBehavior();
     TestDynamicWallpaperMultiMonitorRoiMapping();
     TestStaticWallpaperSpanVsFillCropRoi();
+    TestFocalWallpaperExtractionAndFallback();
     TestDynamicWallpaperMonitorCoverageDetection();
     TestIndependentMultiScreenWindowDebouncers();
     TestScaledBorderStartPxForHighDpiSnappedWindows();
 
     if (gFailures == 0) {
-        std::cout << "[PASS] All palette_tests passed (13 suites).\n";
+        std::cout << "[PASS] All palette_tests passed (14 suites).\n";
         return 0;
     }
     std::cerr << "[FAIL] palette_tests failed with " << gFailures << " failure(s).\n";

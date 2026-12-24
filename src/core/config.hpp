@@ -19,7 +19,7 @@ struct AppConfig {
     bool enableBowWave = true;              // Subtle bow-wave piling when submerged window moves horizontally
     std::string trayReadabilityMode = "off"; // "off" | "shadow" (TAP DropShadow) | "fluid" (gentle shader softening)
     std::string colorMode = "live";           // "live" | "preset"
-    bool wallpaperSampleAboveTaskbar = true;  // true = taskbar + 0.65xH above; false = taskbar area only
+    std::string wallpaperSampleMode = "taskbar"; // "taskbar" (taskbar only) | "whole" (full wallpaper) | "focal" (visual focus)
     std::string windowSampleMode = "hybrid";  // "hybrid" (border + content) | "edge" (border adjacent only)
     int windowBorderStartPx = 1;              // 0 | 1 (starting row offset from window bottom for border scan)
     int colorDebounceLevel = 4;               // [0, 10] (0 = zero debounce, 4 = balanced default, 10 = heavy)

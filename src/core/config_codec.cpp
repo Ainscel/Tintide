@@ -427,7 +427,7 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
     bool seenEnableBowWave = false;
     bool seenTrayReadabilityMode = false;
     bool seenColorMode = false;
-    bool seenWallpaperSampleAboveTaskbar = false;
+    bool seenWallpaperSampleMode = false;
     bool seenWindowSampleMode = false;
     bool seenWindowBorderStartPx = false;
     bool seenColorDebounceLevel = false;
@@ -600,14 +600,30 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
                         "Unknown colorMode '" + val + "', falling back to '" + result.config.colorMode + "'."
                     );
                 }
+            } else if (key == "wallpaperSampleMode") {
+                seenWallpaperSampleMode = true;
+                std::string val;
+                if (!reader.ParseString(val)) {
+                    result.error = reader.Error();
+                    return result;
+                }
+                if (val == "taskbar" || val == "whole" || val == "focal") {
+                    result.config.wallpaperSampleMode = val;
+                } else {
+                    result.warnings.push_back(
+                        "Unknown wallpaperSampleMode '" + val + "', falling back to '" + result.config.wallpaperSampleMode + "'."
+                    );
+                }
             } else if (key == "wallpaperSampleAboveTaskbar") {
-                seenWallpaperSampleAboveTaskbar = true;
+                // Legacy v1.2 boolean field: accept silently and migrate to canonical wallpaperSampleMode on rewrite.
                 bool val = true;
                 if (!reader.ParseBool(val)) {
                     result.error = reader.Error();
                     return result;
                 }
-                result.config.wallpaperSampleAboveTaskbar = val;
+                if (!seenWallpaperSampleMode) {
+                    result.config.wallpaperSampleMode = "taskbar";
+                }
             } else if (key == "windowSampleMode") {
                 seenWindowSampleMode = true;
                 std::string val;
@@ -816,7 +832,7 @@ ConfigParseResult ParseConfigJson(std::string_view jsonText) {
         seenEnableBowWave &&
         seenTrayReadabilityMode &&
         seenColorMode &&
-        seenWallpaperSampleAboveTaskbar &&
+        seenWallpaperSampleMode &&
         seenWindowSampleMode &&
         seenWindowBorderStartPx &&
         seenColorDebounceLevel &&
@@ -854,7 +870,7 @@ std::string SerializeConfigJson(const AppConfig& config) {
     oss << "  \"enableBowWave\": " << (config.enableBowWave ? "true" : "false") << ",\n";
     oss << "  \"trayReadabilityMode\": " << EscapeJsonString(config.trayReadabilityMode) << ",\n";
     oss << "  \"colorMode\": " << EscapeJsonString(config.colorMode) << ",\n";
-    oss << "  \"wallpaperSampleAboveTaskbar\": " << (config.wallpaperSampleAboveTaskbar ? "true" : "false") << ",\n";
+    oss << "  \"wallpaperSampleMode\": " << EscapeJsonString(config.wallpaperSampleMode) << ",\n";
     oss << "  \"windowSampleMode\": " << EscapeJsonString(config.windowSampleMode) << ",\n";
     oss << "  \"windowBorderStartPx\": " << config.windowBorderStartPx << ",\n";
     oss << "  \"colorDebounceLevel\": " << config.colorDebounceLevel << ",\n";

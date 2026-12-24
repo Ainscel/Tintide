@@ -43,8 +43,8 @@ void TestDefaultRoundTrip() {
     Check(res.config.trayReadabilityMode == defaults.trayReadabilityMode, "RoundTrip: trayReadabilityMode mismatch.");
     Check(res.config.colorMode == defaults.colorMode, "RoundTrip: colorMode mismatch.");
     Check(
-        res.config.wallpaperSampleAboveTaskbar == defaults.wallpaperSampleAboveTaskbar,
-        "RoundTrip: wallpaperSampleAboveTaskbar mismatch."
+        res.config.wallpaperSampleMode == defaults.wallpaperSampleMode,
+        "RoundTrip: wallpaperSampleMode mismatch."
     );
     Check(res.config.windowSampleMode == defaults.windowSampleMode, "RoundTrip: windowSampleMode mismatch.");
     Check(res.config.windowBorderStartPx == defaults.windowBorderStartPx, "RoundTrip: windowBorderStartPx mismatch.");
@@ -108,7 +108,7 @@ void TestRangeClampingAndWarnings() {
         "enableWindowDipTide": false,
         "windowDipTriggerMode": "middle",
         "colorMode": "rainbow",
-        "wallpaperSampleAboveTaskbar": false,
+        "wallpaperSampleMode": "invalidScope",
         "windowSampleMode": "invalidMode",
         "windowBorderStartPx": 5,
         "colorDebounceLevel": 99,
@@ -120,7 +120,7 @@ void TestRangeClampingAndWarnings() {
 
     const tintide::ConfigParseResult res = tintide::ParseConfigJson(outOfRangeJson);
     Check(res.ok, "RangeClamp: structurally valid JSON should parse with warnings: " + res.error);
-    Check(res.warnings.size() == 16, "RangeClamp: expected exactly 16 warnings for clamped/unknown values.");
+    Check(res.warnings.size() == 17, "RangeClamp: expected exactly 17 warnings for clamped/unknown values.");
     Check(Near(res.config.flowSpeed, 1.00f), "RangeClamp: flowSpeed should clamp to 1.00.");
     Check(Near(res.config.laziness, 0.40f), "RangeClamp: laziness should clamp to 0.40.");
     Check(Near(res.config.tideSlopeWidth, 5.00f), "RangeClamp: tideSlopeWidth should clamp to 5.00.");
@@ -132,7 +132,7 @@ void TestRangeClampingAndWarnings() {
     Check(!res.config.enableWindowDipTide, "RangeClamp: enableWindowDipTide should parse false.");
     Check(res.config.windowDipTriggerMode == "top", "RangeClamp: unknown windowDipTriggerMode should fall back to 'top'.");
     Check(res.config.colorMode == "live", "RangeClamp: unknown colorMode should fall back to default 'live'.");
-    Check(!res.config.wallpaperSampleAboveTaskbar, "RangeClamp: wallpaperSampleAboveTaskbar should parse false.");
+    Check(res.config.wallpaperSampleMode == "taskbar", "RangeClamp: unknown wallpaperSampleMode should fall back to 'taskbar'.");
     Check(res.config.windowSampleMode == "hybrid", "RangeClamp: unknown windowSampleMode should fall back to 'hybrid'.");
     Check(res.config.windowBorderStartPx == 1, "RangeClamp: windowBorderStartPx=5 should clamp to 1.");
     Check(res.config.colorDebounceLevel == 10, "RangeClamp: colorDebounceLevel=99 should clamp to 10.");
@@ -228,6 +228,29 @@ void TestMalformedAndTypeErrorsRejected() {
     {
         const auto res = tintide::ParseConfigJson("");
         Check(!res.ok && !res.error.empty(), "Malformed: empty text must fail.");
+    }
+    // WallpaperSampleMode round-trip, legacy wallpaperSampleAboveTaskbar migration & type check
+    {
+        for (const char* mode : {"taskbar", "whole", "focal"}) {
+            tintide::AppConfig cfg{};
+            cfg.wallpaperSampleMode = mode;
+            const std::string json = tintide::SerializeConfigJson(cfg);
+            const auto parsed = tintide::ParseConfigJson(json);
+            Check(
+                parsed.ok && parsed.config.wallpaperSampleMode == mode && !parsed.hasMissingCanonicalFields,
+                "WallpaperSampleMode round-trip failed."
+            );
+        }
+        const auto legacyRes = tintide::ParseConfigJson(R"JSON({"wallpaperSampleAboveTaskbar": true})JSON");
+        Check(
+            legacyRes.ok &&
+                legacyRes.config.wallpaperSampleMode == "taskbar" &&
+                legacyRes.warnings.empty() &&
+                legacyRes.hasMissingCanonicalFields,
+            "Legacy wallpaperSampleAboveTaskbar must migrate silently to 'taskbar' and flag canonical rewrite."
+        );
+        const auto badTypeWp = tintide::ParseConfigJson(R"JSON({"wallpaperSampleMode": false})JSON");
+        Check(!badTypeWp.ok && !badTypeWp.error.empty(), "TypeError: bool for wallpaperSampleMode must fail.");
     }
     // PerformanceMode round-trip & unknown value fallback
     {

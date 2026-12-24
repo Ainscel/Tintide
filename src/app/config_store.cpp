@@ -24,7 +24,7 @@ std::string SummarizeConfig(const AppConfig& cfg) {
         << ", bowWave=" << (cfg.enableBowWave ? "on" : "off")
         << ", trayMode=" << cfg.trayReadabilityMode
         << ", colorMode=" << cfg.colorMode
-        << ", wpAbove=" << (cfg.wallpaperSampleAboveTaskbar ? "on" : "off")
+        << ", wpSample=" << cfg.wallpaperSampleMode
         << ", winSample=" << cfg.windowSampleMode
         << ", borderStartPx=" << cfg.windowBorderStartPx
         << ", debounceLvl=" << cfg.colorDebounceLevel

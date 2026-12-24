@@ -27,17 +27,27 @@ struct SampleRectI {
     [[nodiscard]] bool IsValid() const noexcept { return right > left && bottom > top; }
 };
 
+enum class WallpaperSampleMode : std::uint8_t {
+    Taskbar = 0, // Taskbar area only (seamless wallpaper-under-taskbar melting)
+    Whole = 1,   // Full monitor wallpaper (area-dominant 60-30-10 extraction)
+    Focal = 2    // Full monitor wallpaper (OKLCh visual focal / salient color extraction)
+};
+
+// Gentle center/rule-of-thirds composition weight for Focal wallpaper sampling:
+// normX, normY in [0, 1] across the monitor frame -> ~1.40 at center, ~0.79 at extreme corners.
+[[nodiscard]] float ComputeFocalSpatialWeight(float normX, float normY) noexcept;
+
 struct WallpaperRoiPx {
     std::uint32_t left = 0;
     std::uint32_t top = 0;
     std::uint32_t right = 0;
     std::uint32_t bottom = 0;
-    std::uint32_t taskbarSplitY = 0; // Full-frame/image Y coordinate dividing above-taskbar vs taskbar-inside
+    std::uint32_t taskbarSplitY = 0;
     bool useSplitWeighting = false;
     bool valid = false;
 };
 
-// Maps a monitor's taskbar + optional above-taskbar sampling band from virtual desktop coordinates
+// Maps a monitor's wallpaper sampling region (taskbar-only or full monitor) from virtual desktop coordinates
 // into a captured top-level wallpaper root frame (e.g., Progman spanning negative/mixed-DPI coordinates).
 [[nodiscard]] WallpaperRoiPx ComputeDynamicWallpaperRoi(
     std::uint32_t frameW,
@@ -45,11 +55,10 @@ struct WallpaperRoiPx {
     const SampleRectI& captureRootRect,
     const SampleRectI& monitorRect,
     const SampleRectI& taskbarRect,
-    bool sampleAboveTaskbar,
-    float aboveHeightRatio = 0.65f
+    WallpaperSampleMode mode
 ) noexcept;
 
-// Maps a monitor's taskbar + optional above-taskbar sampling band into a static wallpaper image,
+// Maps a monitor's wallpaper sampling region (taskbar-only or full monitor) into a static wallpaper image,
 // honoring single-monitor Fill cropping and multi-monitor Span virtual-desktop cropping.
 [[nodiscard]] WallpaperRoiPx ComputeStaticWallpaperCropRoi(
     std::uint32_t imgW,
@@ -59,8 +68,7 @@ struct WallpaperRoiPx {
     const SampleRectI& virtualDesktopRect,
     bool isFillMode,
     bool isSpanMode,
-    bool sampleAboveTaskbar,
-    float aboveHeightRatio = 0.65f
+    WallpaperSampleMode mode
 ) noexcept;
 
 // Returns true when a dynamic wallpaper child window covers a significant share (>= 50%)
@@ -82,12 +90,14 @@ struct OklabColor {
 [[nodiscard]] float OklabDistance(const RgbColor& a, const RgbColor& b) noexcept;
 [[nodiscard]] float OklabChroma(const OklabColor& lab) noexcept;
 
-// Extracts a cohesive 5-slot WallpaperPalette following the 60-30-10 dominant-family rule:
-// - Extracts at most 1..3 significant area-weighted clusters (filtering scattered low-share noise).
-// - Dominant cluster C1 anchors deep/blue/skyMist (with synthesized gradient for monochrome walls).
-// - Secondary cluster C2 (>= 15% share) populates lavender; otherwise analogous derivation from C1.
-// - Accent cluster C3 (>= 10% share) populates peach; otherwise highlight derivation from C2/C1.
-[[nodiscard]] WallpaperPalette ExtractWallpaperPalette(const std::vector<SamplePixel>& pixels);
+// Extracts a cohesive 5-slot WallpaperPalette:
+// - Taskbar / Whole: 60-30-10 area-dominant family rule (filters scattered low-share noise).
+// - Focal: OKLCh visual focus scoring (chroma salience + +-15 deg smoothed hue population + area),
+//   gracefully falling back to area-dominant extraction for monochrome/low-chroma wallpapers.
+[[nodiscard]] WallpaperPalette ExtractWallpaperPalette(
+    const std::vector<SamplePixel>& pixels,
+    WallpaperSampleMode mode = WallpaperSampleMode::Taskbar
+);
 
 enum class WindowSampleMode : std::uint8_t {
     Hybrid = 0,   // winRgb from adjacent bottom border, midRgb from post-border content

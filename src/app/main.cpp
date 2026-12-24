@@ -498,7 +498,13 @@ void SyncColorSamplerRequest(HostContext& ctx, bool forceImmediateWindow = false
 
     req.liveEnabled = (cfg.colorMode == "live");
     req.isSleeping = globalFrozen || ctx.suppression.IsUserPaused();
-    req.sampleAboveTaskbar = cfg.wallpaperSampleAboveTaskbar;
+    if (cfg.wallpaperSampleMode == "whole") {
+        req.wallpaperSampleMode = tintide::sensors::WallpaperSampleMode::Whole;
+    } else if (cfg.wallpaperSampleMode == "focal") {
+        req.wallpaperSampleMode = tintide::sensors::WallpaperSampleMode::Focal;
+    } else {
+        req.wallpaperSampleMode = tintide::sensors::WallpaperSampleMode::Taskbar;
+    }
     req.windowSampleMode = (cfg.windowSampleMode == "edge")
         ? tintide::sensors::WindowSampleMode::EdgeOnly
         : tintide::sensors::WindowSampleMode::Hybrid;

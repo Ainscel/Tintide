@@ -114,7 +114,11 @@ struct BucketAcc {
     double sumB = 0.0;
 };
 
-std::vector<ColorCluster> ClusterLabSamples(const std::vector<LabSample>& samples) {
+std::vector<ColorCluster> ClusterLabSamples(
+    const std::vector<LabSample>& samples,
+    std::size_t maxClusters = 6,
+    float mergeRadius = 0.105f
+) {
     if (samples.empty()) {
         return {};
     }
@@ -180,11 +184,9 @@ std::vector<ColorCluster> ClusterLabSamples(const std::vector<LabSample>& sample
         return x.weight > y.weight;
     });
 
-    // Greedy seed selection & merge into up to 6 distinct OKLab clusters
-    constexpr std::size_t kMaxClusters = 6;
-    constexpr float kMergeRadius = 0.105f;
+    // Greedy seed selection & merge into up to maxClusters distinct OKLab clusters
     std::vector<ColorCluster> clusters;
-    clusters.reserve(kMaxClusters);
+    clusters.reserve(maxClusters);
 
     for (const auto& rb : rawBuckets) {
         std::size_t bestIdx = clusters.size();
@@ -198,7 +200,7 @@ std::vector<ColorCluster> ClusterLabSamples(const std::vector<LabSample>& sample
         }
 
         const bool mergeable = (bestIdx < clusters.size()) &&
-                               (bestDist < kMergeRadius || clusters.size() >= kMaxClusters);
+                               (bestDist < mergeRadius || clusters.size() >= maxClusters);
         if (mergeable) {
             ColorCluster& target = clusters[bestIdx];
             const float newW = target.weight + rb.weight;
@@ -431,20 +433,243 @@ float OklabChroma(const OklabColor& lab) noexcept {
     return std::hypot(lab.a, lab.b);
 }
 
-WallpaperPalette ExtractWallpaperPalette(const std::vector<SamplePixel>& pixels) {
+WallpaperPalette BuildWallpaperPaletteFromClusters(
+    const std::vector<LabSample>& samples,
+    const ColorCluster& c1,
+    bool hasC2,
+    const ColorCluster& c2,
+    bool hasC3,
+    const ColorCluster& c3,
+    bool focalChromaBoost
+) {
+    // Collect pixels belonging to dominant family C1 to measure real dark/mid/light range
+    std::vector<LabSample> c1Samples;
+    c1Samples.reserve(samples.size());
+    for (const auto& s : samples) {
+        if (LabDist(s.lab, c1.center) <= 0.16f) {
+            c1Samples.push_back(s);
+        }
+    }
+    if (c1Samples.empty()) {
+        c1Samples.push_back(LabSample{c1.center, c1.weight});
+    }
+    std::sort(c1Samples.begin(), c1Samples.end(), [](const LabSample& x, const LabSample& y) {
+        return x.lab.L < y.lab.L;
+    });
+
+    const OklabColor rawDeep = WeightedQuantileBand(c1Samples, 0.05f, 0.30f, c1.center);
+    const OklabColor rawBlue = WeightedQuantileBand(c1Samples, 0.35f, 0.65f, c1.center);
+    const OklabColor rawSky = WeightedQuantileBand(c1Samples, 0.72f, 0.95f, c1.center);
+
+    const float c1Chroma = OklabChroma(c1.center);
+    const float c1Hue = (c1Chroma > 1e-4f) ? std::atan2(c1.center.b, c1.center.a) : 4.25f; // gentle cool-blue default hue if pure gray
+
+    const float blueMaxChroma = focalChromaBoost ? 0.165f : 0.150f;
+    const float deepMaxChroma = focalChromaBoost ? 0.145f : 0.135f;
+    const float skyMaxChroma = focalChromaBoost ? 0.135f : 0.125f;
+    const float lavMaxChroma = focalChromaBoost ? 0.155f : 0.145f;
+    const float peachMaxChroma = focalChromaBoost ? 0.160f : 0.150f;
+
+    // 1. Dominant family: deep / blue / skyMist (anchors ~65% of river presence)
+    OklabColor blueLab = SoftClampChroma(rawBlue, blueMaxChroma);
+    blueLab.L = std::clamp(blueLab.L, 0.32f, 0.76f);
+
+    OklabColor deepLab = SoftClampChroma(rawDeep, deepMaxChroma);
+    const float maxDeepL = blueLab.L - 0.08f;
+    const float targetDeepL = std::min(deepLab.L, blueLab.L - 0.11f);
+    deepLab.L = std::clamp(targetDeepL, 0.20f, std::max(0.20f, maxDeepL));
+
+    OklabColor skyLab = SoftClampChroma(rawSky, skyMaxChroma);
+    const float minSkyL = blueLab.L + 0.11f;
+    const float targetSkyL = std::max(skyLab.L, blueLab.L + 0.15f);
+    skyLab.L = std::clamp(targetSkyL, std::min(0.89f, minSkyL), 0.89f);
+    // Keep skyMist slightly airier than base bed
+    skyLab = SoftClampChroma(skyLab, std::min(skyMaxChroma, std::max(0.035f, OklabChroma(blueLab) * 0.92f)));
+
+    // 2. Secondary weave: lavender (~25% presence)
+    OklabColor lavLab{};
+    if (hasC2) {
+        lavLab = LerpLab(c2.center, c1.center, 0.15f);
+        lavLab = SoftClampChroma(lavLab, lavMaxChroma);
+        lavLab.L = std::clamp(lavLab.L, 0.34f, 0.80f);
+    } else {
+        const float shiftChroma = (c1Chroma < 0.018f)
+            ? std::min(0.015f, c1Chroma)
+            : std::clamp(c1Chroma * 0.88f, 0.03f, 0.130f);
+        lavLab = FromLch(
+            std::clamp(blueLab.L + 0.05f, 0.34f, 0.78f),
+            shiftChroma,
+            c1Hue + 0.40f
+        );
+    }
+
+    // 3. Accent filament: peach (~10% presence)
+    OklabColor peachLab{};
+    if (hasC3) {
+        peachLab = LerpLab(c3.center, c1.center, 0.10f);
+        peachLab = SoftClampChroma(peachLab, peachMaxChroma);
+        peachLab.L = std::clamp(peachLab.L, 0.48f, 0.87f);
+    } else if (hasC2) {
+        const float c2Chroma = OklabChroma(c2.center);
+        const float c2Hue = (c2Chroma > 1e-4f) ? std::atan2(c2.center.b, c2.center.a) : c1Hue;
+        peachLab = FromLch(
+            std::clamp(c2.center.L + 0.14f, 0.56f, 0.88f),
+            std::clamp(c2Chroma * 0.92f, 0.0f, 0.140f),
+            c2Hue
+        );
+    } else {
+        const float accentChroma = (c1Chroma < 0.018f)
+            ? std::min(0.018f, c1Chroma)
+            : std::clamp(c1Chroma * 0.82f, 0.03f, 0.130f);
+        peachLab = FromLch(
+            std::clamp(blueLab.L + 0.18f, 0.58f, 0.88f),
+            accentChroma,
+            c1Hue - 0.45f
+        );
+    }
+
+    return WallpaperPalette{
+        OklabToSrgb(deepLab),
+        OklabToSrgb(blueLab),
+        OklabToSrgb(skyLab),
+        OklabToSrgb(lavLab),
+        OklabToSrgb(peachLab)
+    };
+}
+
+WallpaperPalette ExtractWallpaperPalette(
+    const std::vector<SamplePixel>& pixels,
+    WallpaperSampleMode mode
+) {
     if (pixels.empty()) {
         return WallpaperPalette{};
     }
 
     std::vector<LabSample> samples;
     samples.reserve(pixels.size());
+    double totalWeight = 0.0;
     for (const auto& p : pixels) {
         if (p.weight > 0.0f && std::isfinite(p.weight)) {
             samples.push_back(LabSample{SrgbToOklab(RgbColor{p.r, p.g, p.b}), p.weight});
+            totalWeight += static_cast<double>(p.weight);
         }
     }
-    if (samples.empty()) {
+    if (samples.empty() || totalWeight <= 1e-6) {
         return WallpaperPalette{};
+    }
+
+    if (mode == WallpaperSampleMode::Focal) {
+        // 1. 72-bin (5 deg/bin) OKLCh chromatic hue histogram with +-15 deg neighborhood smoothing
+        constexpr std::size_t kHueHistBins = 72;
+        std::array<double, kHueHistBins> huePop{};
+        double totalChromaticWeight = 0.0;
+        double chromaticRawWeight = 0.0;
+
+        for (const auto& s : samples) {
+            const float c = OklabChroma(s.lab);
+            if (c < 0.030f || s.lab.L < 0.14f || s.lab.L > 0.94f) {
+                continue;
+            }
+            float hue = std::atan2(s.lab.b, s.lab.a);
+            if (hue < 0.0f) {
+                hue += kTwoPi;
+            }
+            const std::size_t hBin = static_cast<std::size_t>(
+                std::clamp(static_cast<int>((hue / kTwoPi) * static_cast<float>(kHueHistBins)), 0, static_cast<int>(kHueHistBins) - 1)
+            );
+            const double chromaWeight = static_cast<double>(s.weight) * (0.35 + 0.65 * std::min(1.0, static_cast<double>(c) / 0.14));
+            huePop[hBin] += chromaWeight;
+            totalChromaticWeight += chromaWeight;
+            chromaticRawWeight += static_cast<double>(s.weight);
+        }
+
+        // Only run focal scoring when the wallpaper actually contains meaningful chromatic content (>= 3% area)
+        if (totalChromaticWeight > 1e-6 && (chromaticRawWeight / totalWeight) >= 0.03) {
+            std::array<float, kHueHistBins> excitedHueProp{};
+            constexpr std::array<double, 4> kKernel = {1.0, 0.80, 0.55, 0.30}; // 0, +-5, +-10, +-15 deg
+            for (std::size_t i = 0; i < kHueHistBins; ++i) {
+                double acc = huePop[i] * kKernel[0];
+                for (std::size_t d = 1; d < kKernel.size(); ++d) {
+                    const std::size_t left = (i + kHueHistBins - d) % kHueHistBins;
+                    const std::size_t right = (i + d) % kHueHistBins;
+                    acc += (huePop[left] + huePop[right]) * kKernel[d];
+                }
+                excitedHueProp[i] = static_cast<float>(std::clamp(acc / totalChromaticWeight, 0.0, 1.0));
+            }
+
+            // Finer clustering (up to 10 clusters, smaller merge radius) so vivid focal subjects aren't swallowed by muted backgrounds
+            const std::vector<ColorCluster> focalClusters = ClusterLabSamples(samples, 10, 0.085f);
+            struct ScoredCluster {
+                std::size_t idx = 0;
+                float score = 0.0f;
+            };
+            std::vector<ScoredCluster> scored;
+            scored.reserve(focalClusters.size());
+
+            for (std::size_t i = 0; i < focalClusters.size(); ++i) {
+                const auto& cc = focalClusters[i];
+                const float c = OklabChroma(cc.center);
+                if (cc.share < 0.012f || c < 0.025f || cc.center.L < 0.12f || cc.center.L > 0.96f) {
+                    continue;
+                }
+                float hue = std::atan2(cc.center.b, cc.center.a);
+                if (hue < 0.0f) {
+                    hue += kTwoPi;
+                }
+                const std::size_t hBin = static_cast<std::size_t>(
+                    std::clamp(static_cast<int>((hue / kTwoPi) * static_cast<float>(kHueHistBins)), 0, static_cast<int>(kHueHistBins) - 1)
+                );
+
+                const float chromaNorm = std::clamp((c - 0.025f) / 0.145f, 0.0f, 1.0f);
+                const float lightnessBell = 1.0f - std::clamp(std::abs(cc.center.L - 0.56f) / 0.48f, 0.0f, 1.0f);
+                const float areaFactor = std::min(1.0f, std::sqrt(cc.share / 0.18f));
+                const float hueExcite = excitedHueProp[hBin];
+
+                const float score =
+                    (0.45f * chromaNorm + 0.35f * hueExcite + 0.20f * areaFactor) *
+                    (0.55f + 0.45f * lightnessBell) *
+                    (0.40f + 0.60f * areaFactor);
+                scored.push_back(ScoredCluster{i, score});
+            }
+
+            if (!scored.empty()) {
+                std::sort(scored.begin(), scored.end(), [](const ScoredCluster& a, const ScoredCluster& b) {
+                    return a.score > b.score;
+                });
+
+                const ColorCluster& c1 = focalClusters[scored[0].idx];
+                bool hasC2 = false;
+                ColorCluster c2{};
+                std::size_t c2Pos = 0;
+                for (std::size_t k = 1; k < scored.size(); ++k) {
+                    const auto& cand = focalClusters[scored[k].idx];
+                    if (cand.share >= 0.030f && LabDist(c1.center, cand.center) >= 0.11f) {
+                        hasC2 = true;
+                        c2 = cand;
+                        c2Pos = k;
+                        break;
+                    }
+                }
+
+                bool hasC3 = false;
+                ColorCluster c3{};
+                if (hasC2) {
+                    for (std::size_t k = c2Pos + 1; k < scored.size(); ++k) {
+                        const auto& cand = focalClusters[scored[k].idx];
+                        if (cand.share >= 0.025f &&
+                            LabDist(c1.center, cand.center) >= 0.11f &&
+                            LabDist(c2.center, cand.center) >= 0.10f) {
+                            hasC3 = true;
+                            c3 = cand;
+                            break;
+                        }
+                    }
+                }
+
+                return BuildWallpaperPaletteFromClusters(samples, c1, hasC2, c2, hasC3, c3, true);
+            }
+        }
+        // Monochrome / ultra-muted wallpaper: fall through cleanly to standard area-dominant extraction.
     }
 
     const std::vector<ColorCluster> clusters = ClusterLabSamples(samples);
@@ -481,93 +706,7 @@ WallpaperPalette ExtractWallpaperPalette(const std::vector<SamplePixel>& pixels)
         }
     }
 
-    // Collect pixels belonging to dominant family C1 to measure real dark/mid/light range
-    std::vector<LabSample> c1Samples;
-    c1Samples.reserve(samples.size());
-    for (const auto& s : samples) {
-        if (LabDist(s.lab, c1.center) <= 0.16f) {
-            c1Samples.push_back(s);
-        }
-    }
-    if (c1Samples.empty()) {
-        c1Samples.push_back(LabSample{c1.center, c1.weight});
-    }
-    std::sort(c1Samples.begin(), c1Samples.end(), [](const LabSample& x, const LabSample& y) {
-        return x.lab.L < y.lab.L;
-    });
-
-    const OklabColor rawDeep = WeightedQuantileBand(c1Samples, 0.05f, 0.30f, c1.center);
-    const OklabColor rawBlue = WeightedQuantileBand(c1Samples, 0.35f, 0.65f, c1.center);
-    const OklabColor rawSky = WeightedQuantileBand(c1Samples, 0.72f, 0.95f, c1.center);
-
-    const float c1Chroma = OklabChroma(c1.center);
-    const float c1Hue = (c1Chroma > 1e-4f) ? std::atan2(c1.center.b, c1.center.a) : 4.25f; // gentle cool-blue default hue if pure gray
-
-    // 1. Dominant family: deep / blue / skyMist (anchors ~65% of river presence)
-    OklabColor blueLab = SoftClampChroma(rawBlue, 0.150f);
-    blueLab.L = std::clamp(blueLab.L, 0.32f, 0.76f);
-
-    OklabColor deepLab = SoftClampChroma(rawDeep, 0.135f);
-    const float maxDeepL = blueLab.L - 0.08f;
-    const float targetDeepL = std::min(deepLab.L, blueLab.L - 0.11f);
-    deepLab.L = std::clamp(targetDeepL, 0.20f, std::max(0.20f, maxDeepL));
-
-    OklabColor skyLab = SoftClampChroma(rawSky, 0.125f);
-    const float minSkyL = blueLab.L + 0.11f;
-    const float targetSkyL = std::max(skyLab.L, blueLab.L + 0.15f);
-    skyLab.L = std::clamp(targetSkyL, std::min(0.89f, minSkyL), 0.89f);
-    // Keep skyMist slightly airier than base bed
-    skyLab = SoftClampChroma(skyLab, std::min(0.120f, std::max(0.035f, OklabChroma(blueLab) * 0.92f)));
-
-    // 2. Secondary weave: lavender (~25% presence)
-    OklabColor lavLab{};
-    if (hasC2) {
-        lavLab = LerpLab(c2.center, c1.center, 0.15f);
-        lavLab = SoftClampChroma(lavLab, 0.145f);
-        lavLab.L = std::clamp(lavLab.L, 0.34f, 0.80f);
-    } else {
-        const float shiftChroma = (c1Chroma < 0.018f)
-            ? std::min(0.015f, c1Chroma)
-            : std::clamp(c1Chroma * 0.88f, 0.03f, 0.130f);
-        lavLab = FromLch(
-            std::clamp(blueLab.L + 0.05f, 0.34f, 0.78f),
-            shiftChroma,
-            c1Hue + 0.40f
-        );
-    }
-
-    // 3. Accent filament: peach (~10% presence)
-    OklabColor peachLab{};
-    if (hasC3) {
-        peachLab = LerpLab(c3.center, c1.center, 0.10f);
-        peachLab = SoftClampChroma(peachLab, 0.150f);
-        peachLab.L = std::clamp(peachLab.L, 0.48f, 0.87f);
-    } else if (hasC2) {
-        const float c2Chroma = OklabChroma(c2.center);
-        const float c2Hue = (c2Chroma > 1e-4f) ? std::atan2(c2.center.b, c2.center.a) : c1Hue;
-        peachLab = FromLch(
-            std::clamp(c2.center.L + 0.14f, 0.56f, 0.88f),
-            std::clamp(c2Chroma * 0.92f, 0.0f, 0.140f),
-            c2Hue
-        );
-    } else {
-        const float accentChroma = (c1Chroma < 0.018f)
-            ? std::min(0.018f, c1Chroma)
-            : std::clamp(c1Chroma * 0.82f, 0.03f, 0.130f);
-        peachLab = FromLch(
-            std::clamp(blueLab.L + 0.18f, 0.58f, 0.88f),
-            accentChroma,
-            c1Hue - 0.45f
-        );
-    }
-
-    return WallpaperPalette{
-        OklabToSrgb(deepLab),
-        OklabToSrgb(blueLab),
-        OklabToSrgb(skyLab),
-        OklabToSrgb(lavLab),
-        OklabToSrgb(peachLab)
-    };
+    return BuildWallpaperPaletteFromClusters(samples, c1, hasC2, c2, hasC3, c3, false);
 }
 
 WindowPalette ExtractWindowPalette(
@@ -924,28 +1063,31 @@ std::int64_t IntersectRectArea(const SampleRectI& a, const SampleRectI& b) noexc
 
 } // namespace
 
+float ComputeFocalSpatialWeight(float normX, float normY) noexcept {
+    const float dx = 2.0f * Clamp01(normX) - 1.0f;
+    const float dy = 2.0f * Clamp01(normY) - 1.0f;
+    const float r2 = dx * dx + dy * dy;
+    return 0.72f + 0.68f * std::exp(-1.15f * r2);
+}
+
 WallpaperRoiPx ComputeDynamicWallpaperRoi(
     std::uint32_t frameW,
     std::uint32_t frameH,
     const SampleRectI& captureRootRect,
     const SampleRectI& monitorRect,
     const SampleRectI& taskbarRect,
-    bool sampleAboveTaskbar,
-    float aboveHeightRatio
+    WallpaperSampleMode mode
 ) noexcept {
     WallpaperRoiPx roi{};
     if (frameW == 0u || frameH == 0u || !captureRootRect.IsValid() || !monitorRect.IsValid() || !taskbarRect.IsValid()) {
         return roi;
     }
 
-    const std::int32_t tbH = std::max<std::int32_t>(1, taskbarRect.Height());
-    const std::int32_t abovePx = sampleAboveTaskbar
-        ? static_cast<std::int32_t>(std::lround(static_cast<double>(tbH) * std::max(0.0, static_cast<double>(aboveHeightRatio))))
-        : 0;
-    const std::int32_t sampleLeft = taskbarRect.left;
-    const std::int32_t sampleRight = taskbarRect.right;
-    const std::int32_t sampleTop = std::max(monitorRect.top, taskbarRect.top - abovePx);
-    const std::int32_t sampleBottom = taskbarRect.bottom;
+    const bool fullMonitor = (mode != WallpaperSampleMode::Taskbar);
+    const std::int32_t sampleLeft = fullMonitor ? monitorRect.left : taskbarRect.left;
+    const std::int32_t sampleRight = fullMonitor ? monitorRect.right : taskbarRect.right;
+    const std::int32_t sampleTop = fullMonitor ? monitorRect.top : taskbarRect.top;
+    const std::int32_t sampleBottom = fullMonitor ? monitorRect.bottom : taskbarRect.bottom;
 
     const std::int32_t interLeft = std::max(sampleLeft, captureRootRect.left);
     const std::int32_t interRight = std::min(sampleRight, captureRootRect.right);
@@ -980,19 +1122,13 @@ WallpaperRoiPx ComputeDynamicWallpaperRoi(
         top + 1,
         static_cast<int>(frameH)
     );
-    const std::int32_t splitScreenY = std::clamp(taskbarRect.top, interTop, interBottom);
-    const int splitY = std::clamp(
-        static_cast<int>(std::floor(static_cast<double>(splitScreenY - captureRootRect.top) * scaleY)),
-        top,
-        bottom
-    );
 
     roi.left = static_cast<std::uint32_t>(left);
     roi.right = static_cast<std::uint32_t>(right);
     roi.top = static_cast<std::uint32_t>(top);
     roi.bottom = static_cast<std::uint32_t>(bottom);
-    roi.taskbarSplitY = static_cast<std::uint32_t>(splitY);
-    roi.useSplitWeighting = sampleAboveTaskbar && (roi.taskbarSplitY > roi.top) && (roi.taskbarSplitY < roi.bottom);
+    roi.taskbarSplitY = roi.top;
+    roi.useSplitWeighting = false;
     roi.valid = true;
     return roi;
 }
@@ -1005,8 +1141,7 @@ WallpaperRoiPx ComputeStaticWallpaperCropRoi(
     const SampleRectI& virtualDesktopRect,
     bool isFillMode,
     bool isSpanMode,
-    bool sampleAboveTaskbar,
-    float aboveHeightRatio
+    WallpaperSampleMode mode
 ) noexcept {
     WallpaperRoiPx roi{};
     if (imgW == 0u || imgH == 0u || !monitorRect.IsValid() || !taskbarRect.IsValid()) {
@@ -1033,17 +1168,13 @@ WallpaperRoiPx ComputeStaticWallpaperCropRoi(
         }
     }
 
-    const std::int32_t tbH = std::max<std::int32_t>(1, taskbarRect.Height());
-    const std::int32_t abovePx = sampleAboveTaskbar
-        ? static_cast<std::int32_t>(std::lround(static_cast<double>(tbH) * std::max(0.0, static_cast<double>(aboveHeightRatio))))
-        : 0;
-    const std::int32_t sampleTopPx = std::max(monitorRect.top, taskbarRect.top - abovePx);
+    const bool fullMonitor = (mode != WallpaperSampleMode::Taskbar);
+    const SampleRectI targetRect = fullMonitor ? monitorRect : taskbarRect;
 
-    const double x0Norm = std::clamp(static_cast<double>(taskbarRect.left - refRect.left) / refW, 0.0, 1.0);
-    const double x1Norm = std::clamp(static_cast<double>(taskbarRect.right - refRect.left) / refW, x0Norm, 1.0);
-    const double y0Norm = std::clamp(static_cast<double>(sampleTopPx - refRect.top) / refH, 0.0, 1.0);
-    const double y1Norm = std::clamp(static_cast<double>(taskbarRect.bottom - refRect.top) / refH, y0Norm, 1.0);
-    const double tbTopNorm = std::clamp(static_cast<double>(taskbarRect.top - refRect.top) / refH, y0Norm, y1Norm);
+    const double x0Norm = std::clamp(static_cast<double>(targetRect.left - refRect.left) / refW, 0.0, 1.0);
+    const double x1Norm = std::clamp(static_cast<double>(targetRect.right - refRect.left) / refW, x0Norm, 1.0);
+    const double y0Norm = std::clamp(static_cast<double>(targetRect.top - refRect.top) / refH, 0.0, 1.0);
+    const double y1Norm = std::clamp(static_cast<double>(targetRect.bottom - refRect.top) / refH, y0Norm, 1.0);
 
     const int maxX = static_cast<int>(imgW) - 1;
     const int maxY = static_cast<int>(imgH) - 1;
@@ -1051,14 +1182,13 @@ WallpaperRoiPx ComputeStaticWallpaperCropRoi(
     const int right = std::clamp(static_cast<int>(std::ceil(cropX0 + x1Norm * cropW)), left + 1, static_cast<int>(imgW));
     const int top = std::clamp(static_cast<int>(std::floor(cropY0 + y0Norm * cropH)), 0, maxY);
     const int bottom = std::clamp(static_cast<int>(std::ceil(cropY0 + y1Norm * cropH)), top + 1, static_cast<int>(imgH));
-    const int splitY = std::clamp(static_cast<int>(std::floor(cropY0 + tbTopNorm * cropH)), top, bottom);
 
     roi.left = static_cast<std::uint32_t>(left);
     roi.right = static_cast<std::uint32_t>(right);
     roi.top = static_cast<std::uint32_t>(top);
     roi.bottom = static_cast<std::uint32_t>(bottom);
-    roi.taskbarSplitY = static_cast<std::uint32_t>(splitY);
-    roi.useSplitWeighting = sampleAboveTaskbar && (roi.taskbarSplitY > roi.top) && (roi.taskbarSplitY < roi.bottom);
+    roi.taskbarSplitY = roi.top;
+    roi.useSplitWeighting = false;
     roi.valid = true;
     return roi;
 }

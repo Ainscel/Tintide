@@ -54,7 +54,6 @@ constexpr DWORD kWgcFreshFrameWaitMs = 45;
 constexpr UINT kPrintWindowFullContentFlag = 0x00000002u; // PW_RENDERFULLCONTENT
 constexpr std::uint32_t kPrintWindowSentinelBgra = 0x01FE01FEu;
 
-constexpr float kAboveTaskbarHeightRatio = 0.65f;
 constexpr float kTaskbarInsideWeight = 2.6f;
 constexpr float kAboveTaskbarWeight = 1.0f;
 
@@ -429,7 +428,7 @@ bool SampleStaticWallpaperWithWic(
     const StaticWallpaperInfo& wpInfo,
     const TaskbarGeometry& geom,
     const SampleRectI& virtualDesktopRect,
-    bool sampleAboveTaskbar,
+    WallpaperSampleMode mode,
     std::vector<SamplePixel>& outPixels,
     std::string& outError
 ) {
@@ -510,8 +509,7 @@ bool SampleStaticWallpaperWithWic(
         virtualDesktopRect,
         wpInfo.position == DWPOS_FILL,
         wpInfo.position == DWPOS_SPAN,
-        sampleAboveTaskbar,
-        kAboveTaskbarHeightRatio
+        mode
     );
     if (!cropRoi.valid) {
         outError = "ComputeStaticWallpaperCropRoi returned invalid ROI.";
@@ -522,12 +520,80 @@ bool SampleStaticWallpaperWithWic(
     const INT srcY = static_cast<INT>(cropRoi.top);
     const INT srcW = std::max<INT>(1, static_cast<INT>(cropRoi.right - cropRoi.left));
     const INT srcH = std::max<INT>(1, static_cast<INT>(cropRoi.bottom - cropRoi.top));
-    const INT tbTopInSrc = std::clamp<INT>(static_cast<INT>(cropRoi.taskbarSplitY) - srcY, 0, srcH);
+    WICRect wicRect{srcX, srcY, srcW, srcH};
+
+    if (mode != WallpaperSampleMode::Taskbar) {
+        // Clip to the monitor's exact wallpaper region, then downscale via WIC Fant filter
+        // to at most 96x54 (~20 KB buffer) instead of copying a full 4K/8K bitmap into RAM.
+        ComPtr<IWICBitmapClipper> clipper;
+        hr = wicFactory->CreateBitmapClipper(&clipper);
+        if (FAILED(hr) || !clipper) {
+            outError = "WIC CreateBitmapClipper failed: " + Logger::FormatHResult(hr);
+            return false;
+        }
+        hr = clipper->Initialize(converter.Get(), &wicRect);
+        if (FAILED(hr)) {
+            outError = "WIC BitmapClipper::Initialize failed: " + Logger::FormatHResult(hr);
+            return false;
+        }
+
+        constexpr double kMaxScaledW = 96.0;
+        constexpr double kMaxScaledH = 54.0;
+        const double scale = std::min(1.0, std::min(kMaxScaledW / static_cast<double>(srcW), kMaxScaledH / static_cast<double>(srcH)));
+        const UINT scaledW = std::max<UINT>(1u, static_cast<UINT>(std::lround(static_cast<double>(srcW) * scale)));
+        const UINT scaledH = std::max<UINT>(1u, static_cast<UINT>(std::lround(static_cast<double>(srcH) * scale)));
+
+        ComPtr<IWICBitmapScaler> scaler;
+        hr = wicFactory->CreateBitmapScaler(&scaler);
+        if (FAILED(hr) || !scaler) {
+            outError = "WIC CreateBitmapScaler failed: " + Logger::FormatHResult(hr);
+            return false;
+        }
+        hr = scaler->Initialize(clipper.Get(), scaledW, scaledH, WICBitmapInterpolationModeFant);
+        if (FAILED(hr)) {
+            hr = scaler->Initialize(clipper.Get(), scaledW, scaledH, WICBitmapInterpolationModeLinear);
+        }
+        if (FAILED(hr)) {
+            outError = "WIC BitmapScaler::Initialize failed: " + Logger::FormatHResult(hr);
+            return false;
+        }
+
+        const UINT stride = scaledW * 4u;
+        std::vector<std::uint8_t> buf(static_cast<std::size_t>(stride) * static_cast<std::size_t>(scaledH));
+        WICRect scaledRect{0, 0, static_cast<INT>(scaledW), static_cast<INT>(scaledH)};
+        hr = scaler->CopyPixels(&scaledRect, stride, static_cast<UINT>(buf.size()), buf.data());
+        if (FAILED(hr)) {
+            outError = "WIC scaled CopyPixels failed: " + Logger::FormatHResult(hr);
+            return false;
+        }
+
+        const bool applyFocalWeight = (mode == WallpaperSampleMode::Focal);
+        outPixels.reserve(static_cast<std::size_t>(scaledW) * static_cast<std::size_t>(scaledH));
+        const float invW = 1.0f / static_cast<float>(scaledW);
+        const float invH = 1.0f / static_cast<float>(scaledH);
+        for (UINT y = 0; y < scaledH; ++y) {
+            const float normY = (static_cast<float>(y) + 0.5f) * invH;
+            const std::uint8_t* row = buf.data() + static_cast<std::size_t>(y) * stride;
+            for (UINT x = 0; x < scaledW; ++x) {
+                const float normX = (static_cast<float>(x) + 0.5f) * invW;
+                const float weight = applyFocalWeight ? ComputeFocalSpatialWeight(normX, normY) : 1.0f;
+                const std::uint8_t b = row[static_cast<std::size_t>(x) * 4u + 0u];
+                const std::uint8_t g = row[static_cast<std::size_t>(x) * 4u + 1u];
+                const std::uint8_t r = row[static_cast<std::size_t>(x) * 4u + 2u];
+                outPixels.push_back(SamplePixel{
+                    static_cast<float>(r) / 255.0f,
+                    static_cast<float>(g) / 255.0f,
+                    static_cast<float>(b) / 255.0f,
+                    weight
+                });
+            }
+        }
+        return !outPixels.empty();
+    }
 
     const UINT stride = static_cast<UINT>(srcW) * 4u;
     std::vector<std::uint8_t> buf(static_cast<std::size_t>(stride) * static_cast<std::size_t>(srcH));
 
-    WICRect wicRect{srcX, srcY, srcW, srcH};
     hr = converter->CopyPixels(&wicRect, stride, static_cast<UINT>(buf.size()), buf.data());
     if (FAILED(hr)) {
         outError = "WIC CopyPixels failed: " + Logger::FormatHResult(hr);
@@ -538,8 +604,6 @@ bool SampleStaticWallpaperWithWic(
     const INT stepY = std::max<INT>(1, srcH / 18);
     outPixels.reserve(1280);
     for (INT y = 0; y < srcH; y += stepY) {
-        const bool insideTaskbar = !cropRoi.useSplitWeighting || (y >= tbTopInSrc);
-        const float weight = insideTaskbar ? kTaskbarInsideWeight : kAboveTaskbarWeight;
         const std::uint8_t* row = buf.data() + static_cast<std::size_t>(y) * stride;
         for (INT x = 0; x < srcW; x += stepX) {
             const std::uint8_t b = row[static_cast<std::size_t>(x) * 4u + 0u];
@@ -549,7 +613,7 @@ bool SampleStaticWallpaperWithWic(
                 static_cast<float>(r) / 255.0f,
                 static_cast<float>(g) / 255.0f,
                 static_cast<float>(b) / 255.0f,
-                weight
+                1.0f
             });
         }
     }
@@ -569,8 +633,10 @@ struct RoiRectPx {
     UINT top = 0;
     UINT right = 0;
     UINT bottom = 0;
-    UINT taskbarSplitY = 0; // For wallpaper weighting: y >= taskbarSplitY uses kTaskbarInsideWeight
+    UINT taskbarSplitY = 0;
     bool useSplitWeighting = false;
+    bool fullFrameGrid = false;
+    bool applyFocalWeight = false;
 };
 
 class ScopedGdiSelect {
@@ -1537,19 +1603,21 @@ public:
             return CaptureStatus::Failed;
         }
 
-        const UINT stepX = std::max<UINT>(1u, roiW / 56u);
-        const UINT stepY = std::max<UINT>(1u, roiH / 16u);
-        outPixels.reserve(1024);
+        const UINT targetGridX = roi.fullFrameGrid ? 80u : 56u;
+        const UINT targetGridY = roi.fullFrameGrid ? 45u : 16u;
+        const UINT stepX = std::max<UINT>(1u, roiW / targetGridX);
+        const UINT stepY = std::max<UINT>(1u, roiH / targetGridY);
+        outPixels.reserve(roi.fullFrameGrid ? 4096u : 1024u);
 
         std::uint64_t totalSamples = 0;
         std::uint64_t zeroAlphaAndZeroRgb = 0;
         const auto* basePtr = static_cast<const std::uint8_t*>(mapped.pData);
+        const float invRoiW = 1.0f / static_cast<float>(std::max<UINT>(1u, roiW));
+        const float invRoiH = 1.0f / static_cast<float>(std::max<UINT>(1u, roiH));
 
         for (UINT y = 0; y < roiH; y += stepY) {
             const UINT absY = roi.top + y;
-            const float weight = (roi.useSplitWeighting && absY >= roi.taskbarSplitY)
-                ? kTaskbarInsideWeight
-                : kAboveTaskbarWeight;
+            const float normY = (static_cast<float>(y) + 0.5f) * invRoiH;
             const auto* row = basePtr + static_cast<std::size_t>(y) * mapped.RowPitch;
             for (UINT x = 0; x < roiW; x += stepX) {
                 const std::uint8_t b = row[static_cast<std::size_t>(x) * 4u + 0u];
@@ -1560,6 +1628,15 @@ public:
                 if (a == 0u && r == 0u && g == 0u && b == 0u) {
                     ++zeroAlphaAndZeroRgb;
                     continue;
+                }
+                float weight = 1.0f;
+                if (roi.applyFocalWeight) {
+                    const float normX = (static_cast<float>(x) + 0.5f) * invRoiW;
+                    weight = ComputeFocalSpatialWeight(normX, normY);
+                } else if (roi.useSplitWeighting && absY >= roi.taskbarSplitY) {
+                    weight = kTaskbarInsideWeight;
+                } else if (roi.useSplitWeighting) {
+                    weight = kAboveTaskbarWeight;
                 }
                 outPixels.push_back(SamplePixel{
                     static_cast<float>(r) / 255.0f,
@@ -1744,7 +1821,7 @@ RoiRectPx BuildWallpaperRoi(
     UINT frameH,
     const SampleRectI& captureRootRect,
     const TaskbarGeometry& geom,
-    bool sampleAboveTaskbar
+    WallpaperSampleMode mode
 ) noexcept {
     const WallpaperRoiPx mapped = ComputeDynamicWallpaperRoi(
         frameW,
@@ -1752,10 +1829,11 @@ RoiRectPx BuildWallpaperRoi(
         captureRootRect,
         ToSampleRect(geom.monitorRect),
         ToSampleRect(geom.taskbarRect),
-        sampleAboveTaskbar,
-        kAboveTaskbarHeightRatio
+        mode
     );
     RoiRectPx roi{};
+    roi.fullFrameGrid = (mode != WallpaperSampleMode::Taskbar);
+    roi.applyFocalWeight = (mode == WallpaperSampleMode::Focal);
     if (mapped.valid) {
         roi.left = mapped.left;
         roi.top = mapped.top;
@@ -1766,11 +1844,11 @@ RoiRectPx BuildWallpaperRoi(
         return roi;
     }
 
-    // Degenerate fallback if rootRect was stale: sample bottom strip of frame
+    // Degenerate fallback if rootRect was stale: sample bottom strip or full frame
     roi.left = 0;
     roi.right = frameW;
     roi.bottom = frameH;
-    roi.top = (frameH > 64u) ? (frameH - 64u) : 0u;
+    roi.top = (mode == WallpaperSampleMode::Taskbar && frameH > 64u) ? (frameH - 64u) : 0u;
     roi.taskbarSplitY = roi.top;
     roi.useSplitWeighting = false;
     return roi;
@@ -1910,7 +1988,7 @@ void ColorSampler::UpdateRequest(
 ) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        const bool aboveChanged = (request_.sampleAboveTaskbar != request.sampleAboveTaskbar);
+        const bool wpModeChanged = (request_.wallpaperSampleMode != request.wallpaperSampleMode);
         const bool winSamplingChanged =
             (request_.windowSampleMode != request.windowSampleMode) ||
             (request_.windowBorderStartPx != request.windowBorderStartPx) ||
@@ -1965,7 +2043,7 @@ void ColorSampler::UpdateRequest(
                     flags.agileSecondaryCommit = true;
                 }
             }
-            if (forceImmediateWallpaper || aboveChanged || wokeFromOff || unSuppressed || geomChanged) {
+            if (forceImmediateWallpaper || wpModeChanged || wokeFromOff || unSuppressed || geomChanged) {
                 flags.forceImmediateWallpaper = true;
             }
         }
@@ -1978,13 +2056,13 @@ void ColorSampler::UpdateRequest(
             }
         }
 
-        if (aboveChanged) {
+        if (wpModeChanged) {
             staticWallpaperDirty_ = true;
         }
         if (forceImmediateWindow) {
             forceImmediateAllWindows_ = true;
         }
-        if (forceImmediateWallpaper || aboveChanged || wokeFromOff) {
+        if (forceImmediateWallpaper || wpModeChanged || wokeFromOff) {
             forceImmediateAllWallpapers_ = true;
         }
 
@@ -2088,7 +2166,7 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
         SampleRectI boundDynamicRootRect{};
         std::wstring cachedStaticPath;
         DESKTOP_WALLPAPER_POSITION cachedStaticPos = DWPOS_FILL;
-        bool cachedAboveSetting = true;
+        WallpaperSampleMode cachedWallpaperMode = WallpaperSampleMode::Taskbar;
         SampleRectI cachedTaskbarRect{};
         SampleRectI cachedMonitorRect{};
         SampleRectI cachedVirtualRect{};
@@ -2319,13 +2397,13 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                         const auto status = wgc.ReadRoiSamples(
                             frame,
                             [&rt, s, &req](UINT fw, UINT fh) {
-                                return BuildWallpaperRoi(fw, fh, rt.boundDynamicRootRect, s->taskbarGeom, req.sampleAboveTaskbar);
+                                return BuildWallpaperRoi(fw, fh, rt.boundDynamicRootRect, s->taskbarGeom, req.wallpaperSampleMode);
                             },
                             pixelScratch,
                             roiErr
                         );
                         if (status == CaptureStatus::Ok) {
-                            const WallpaperPalette extracted = ExtractWallpaperPalette(pixelScratch);
+                            const WallpaperPalette extracted = ExtractWallpaperPalette(pixelScratch, req.wallpaperSampleMode);
                             const float wpDelta = rt.hasWallpaper ? WallpaperPaletteMaxDelta(extracted, rt.currentWallpaper) : 1.0f;
                             if (!rt.hasWallpaper || wpDelta >= 0.008f) {
                                 const bool significantLog = !rt.hasWallpaper || wpDelta >= 0.045f;
@@ -2379,7 +2457,7 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                 !SampleRectsEqual(rt.cachedTaskbarRect, tbRect) ||
                 !SampleRectsEqual(rt.cachedMonitorRect, monRect) ||
                 (rt.cachedStaticPos == DWPOS_SPAN && !SampleRectsEqual(rt.cachedVirtualRect, virtualDesktopRect));
-            if (!rt.hasWallpaper || staticDirty || screenImmediateWp || rt.cachedAboveSetting != req.sampleAboveTaskbar || geomChanged) {
+            if (!rt.hasWallpaper || staticDirty || screenImmediateWp || rt.cachedWallpaperMode != req.wallpaperSampleMode || geomChanged) {
                 anyStaticNeedsCheck = true;
                 break;
             }
@@ -2407,7 +2485,7 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                     staticDirty ||
                     wpInfo.path != rt.cachedStaticPath ||
                     wpInfo.position != rt.cachedStaticPos ||
-                    req.sampleAboveTaskbar != rt.cachedAboveSetting ||
+                    req.wallpaperSampleMode != rt.cachedWallpaperMode ||
                     geomChanged;
 
                 if (needDecode) {
@@ -2417,13 +2495,13 @@ void ColorSampler::WorkerMain(std::stop_token stopToken) {
                             wpInfo,
                             s.taskbarGeom,
                             virtualDesktopRect,
-                            req.sampleAboveTaskbar,
+                            req.wallpaperSampleMode,
                             pixelScratch,
                             err)) {
-                        const WallpaperPalette extracted = ExtractWallpaperPalette(pixelScratch);
+                        const WallpaperPalette extracted = ExtractWallpaperPalette(pixelScratch, req.wallpaperSampleMode);
                         rt.cachedStaticPath = wpInfo.path;
                         rt.cachedStaticPos = wpInfo.position;
-                        rt.cachedAboveSetting = req.sampleAboveTaskbar;
+                        rt.cachedWallpaperMode = req.wallpaperSampleMode;
                         rt.cachedTaskbarRect = tbRect;
                         rt.cachedMonitorRect = monRect;
                         rt.cachedVirtualRect = virtualDesktopRect;

@@ -647,7 +647,7 @@ void SettingsWindow::BuildRowDescriptors() {
     addInt(NavTab::Color, L"", SettingId::ColorDebounceLevel, L"防频繁换色", L"数值越高，越不容易因页面滚动或画面微动而误换色", 0, 10);
     addSeg(NavTab::Color, L"文字清晰度", SettingId::TrayReadabilityMode, L"托盘与时间文字保护", L"避免右侧托盘图标和时间文字在亮色背景下看不清", {L"关闭", L"文字阴影", L"柔化背景"});
     addCollapsible(NavTab::Color, CollapsibleGroup::ColorFineTune, L"取色微调");
-    addSeg(NavTab::Color, L"", SettingId::WallpaperSampleAboveTaskbar, L"壁纸取色范围", L"取色时是否带上任务栏正上方一小条壁纸颜色", {L"仅任务栏", L"含上方边缘"}, CollapsibleGroup::ColorFineTune);
+    addSeg(NavTab::Color, L"", SettingId::WallpaperSampleMode, L"壁纸取色范围", L"仅取任务栏区域、整张壁纸主色，或自动提取壁纸的视觉焦点色", {L"仅任务栏", L"整个壁纸", L"视觉重点"}, CollapsibleGroup::ColorFineTune);
     addSeg(NavTab::Color, L"", SettingId::WindowSampleMode, L"带边框窗口取色", L"窗口外框与内容颜色不同时，是否混入内部页面颜色", {L"边框 + 内容", L"仅取边框"}, CollapsibleGroup::ColorFineTune);
     addSeg(NavTab::Color, L"", SettingId::WindowBorderStartPx, L"跳过窗口底边描边", L"取色时避开窗口最底端 1 像素细边，减少杂色干扰", {L"不跳过", L"跳过 1 px"}, CollapsibleGroup::ColorFineTune);
     addFloat(NavTab::Color, L"", SettingId::WindowPigmentStartTide, L"全屏窗口色出现时机", L"涨潮超过该高度后，再开始流入窗口颜色", 0.20f, 0.70f, 0.01f, CollapsibleGroup::ColorFineTune);
@@ -904,7 +904,7 @@ bool SettingsWindow::IsRowVisible(const RowLayout& row) const noexcept {
     }
     if (config_.colorMode == "preset" &&
         (row.id == SettingId::ColorDebounceLevel ||
-         row.id == SettingId::WallpaperSampleAboveTaskbar ||
+         row.id == SettingId::WallpaperSampleMode ||
          row.id == SettingId::WindowSampleMode ||
          row.id == SettingId::WindowBorderStartPx)) {
         return false;
@@ -941,7 +941,7 @@ bool SettingsWindow::IsGroupModified(CollapsibleGroup group) const noexcept {
             continue;
         }
         if (config_.colorMode == "preset" &&
-            (r.id == SettingId::WallpaperSampleAboveTaskbar ||
+            (r.id == SettingId::WallpaperSampleMode ||
              r.id == SettingId::WindowSampleMode ||
              r.id == SettingId::WindowBorderStartPx)) {
             continue;
@@ -977,7 +977,7 @@ bool SettingsWindow::IsRowModified(SettingId id) const noexcept {
         case SettingId::EnableRendering: return config_.enableRendering != def.enableRendering;
         case SettingId::PerformanceMode: return config_.performanceMode != def.performanceMode;
         case SettingId::EnableVerboseLogs: return config_.enableVerboseLogs != def.enableVerboseLogs;
-        case SettingId::WallpaperSampleAboveTaskbar: return config_.wallpaperSampleAboveTaskbar != def.wallpaperSampleAboveTaskbar;
+        case SettingId::WallpaperSampleMode: return config_.wallpaperSampleMode != def.wallpaperSampleMode;
         case SettingId::WindowSampleMode: return config_.windowSampleMode != def.windowSampleMode;
         case SettingId::WindowBorderStartPx: return config_.windowBorderStartPx != def.windowBorderStartPx;
         case SettingId::SubmergedFullDepth: return !NearlyEqual(config_.submergedFullDepth, def.submergedFullDepth);
@@ -1062,8 +1062,10 @@ int SettingsWindow::GetRowSegmentIndex(SettingId id) const noexcept {
             if (config_.colorPreset == "dark") return 2;
             if (config_.colorPreset == "mint") return 3;
             return 0;
-        case SettingId::WallpaperSampleAboveTaskbar:
-            return config_.wallpaperSampleAboveTaskbar ? 1 : 0;
+        case SettingId::WallpaperSampleMode:
+            if (config_.wallpaperSampleMode == "whole") return 1;
+            if (config_.wallpaperSampleMode == "focal") return 2;
+            return 0;
         case SettingId::WindowSampleMode:
             return (config_.windowSampleMode == "edge") ? 1 : 0;
         case SettingId::WindowBorderStartPx:
@@ -1255,10 +1257,11 @@ void SettingsWindow::ApplySegmentClick(int rowIndex, int segmentIndex) {
             config_.colorPreset = target;
             break;
         }
-        case SettingId::WallpaperSampleAboveTaskbar: {
-            const bool target = (segmentIndex == 1);
-            changed = (config_.wallpaperSampleAboveTaskbar != target);
-            config_.wallpaperSampleAboveTaskbar = target;
+        case SettingId::WallpaperSampleMode: {
+            static constexpr const char* kModes[3] = {"taskbar", "whole", "focal"};
+            const std::string target = kModes[std::clamp(segmentIndex, 0, 2)];
+            changed = (config_.wallpaperSampleMode != target);
+            config_.wallpaperSampleMode = target;
             break;
         }
         case SettingId::WindowSampleMode: {
@@ -1443,7 +1446,7 @@ void SettingsWindow::ResetSingleSetting(SettingId id) {
         case SettingId::WindowDipTriggerMode: config_.windowDipTriggerMode = def.windowDipTriggerMode; break;
         case SettingId::EnableBowWave: config_.enableBowWave = def.enableBowWave; break;
         case SettingId::TrayReadabilityMode: config_.trayReadabilityMode = def.trayReadabilityMode; break;
-        case SettingId::WallpaperSampleAboveTaskbar: config_.wallpaperSampleAboveTaskbar = def.wallpaperSampleAboveTaskbar; break;
+        case SettingId::WallpaperSampleMode: config_.wallpaperSampleMode = def.wallpaperSampleMode; break;
         case SettingId::WindowSampleMode: config_.windowSampleMode = def.windowSampleMode; break;
         case SettingId::WindowBorderStartPx: config_.windowBorderStartPx = def.windowBorderStartPx; break;
         case SettingId::SubmergedFullDepth: config_.submergedFullDepth = def.submergedFullDepth; break;

@@ -28,7 +28,7 @@ struct ScreenColorSamplerRequest {
 struct ColorSamplerRequest {
     bool liveEnabled = true;
     bool isSleeping = false; // Global sleep (user paused, lock screen, display off, suspend)
-    bool sampleAboveTaskbar = true;
+    WallpaperSampleMode wallpaperSampleMode = WallpaperSampleMode::Taskbar;
     WindowSampleMode windowSampleMode = WindowSampleMode::Hybrid;
     int windowBorderStartPx = 1;
     int colorDebounceLevel = 4;
