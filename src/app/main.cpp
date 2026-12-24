@@ -285,14 +285,17 @@ struct HostContext {
     bool shutdownTapOnExit = false;
     std::atomic<bool> renderRecoveryPending{false};
 
-    // Live palette bridge (written on ColorSampler MTA thread, read on UI thread)
+    // Per-screen live palette bridge (written on ColorSampler MTA thread, read on UI thread)
+    struct ScreenLiveColors {
+        bool hasWallpaperPalette = false;
+        tintide::WallpaperPalette wallpaperPalette{};
+        bool hasWindowPalette = false;
+        tintide::WindowPalette windowPalette{};
+        bool hasSecondaryWindowPalette = false;
+        tintide::WindowPalette secondaryWindowPalette{};
+    };
     mutable std::mutex liveColorMutex;
-    bool hasLiveWallpaperPalette = false;
-    tintide::WallpaperPalette liveWallpaperPalette{};
-    bool hasLiveWindowPalette = false;
-    tintide::WindowPalette liveWindowPalette{};
-    bool hasLiveSecondaryWindowPalette = false;
-    tintide::WindowPalette liveSecondaryWindowPalette{};
+    std::unordered_map<std::uint64_t, ScreenLiveColors> liveColorsByScreen;
 
     // Thread-safe UI -> Render snapshot bridge & adaptive event-sleep pacer
     tintide::SnapshotChannel snapshotChannel;
@@ -334,19 +337,6 @@ const tintide::sensors::DesktopClassification* FindScreenClassification(
         }
     }
     return nullptr;
-}
-
-const tintide::sensors::DesktopClassification& PrimaryScreenClassification(const HostContext& ctx) noexcept {
-    static const tintide::sensors::DesktopClassification kEmpty{};
-    for (const auto& sc : ctx.latestClassifications) {
-        if (sc.isPrimary) {
-            return sc.classification;
-        }
-    }
-    if (!ctx.latestClassifications.empty()) {
-        return ctx.latestClassifications.front().classification;
-    }
-    return kEmpty;
 }
 
 bool RepaintSavedFramesLocked(
@@ -471,26 +461,57 @@ void SyncColorSamplerRequest(HostContext& ctx, bool forceImmediateWindow = false
     const tintide::AppConfig cfg = (ctx.configStore != nullptr)
         ? ctx.configStore->CurrentConfig()
         : ctx.lastConfig;
-    const auto& primaryCls = PrimaryScreenClassification(ctx);
+    const auto& allMetrics = ctx.taskbarTracker.AllMetrics();
     const bool globalFrozen =
         ctx.suppression.sessionLocked ||
         ctx.suppression.displayOff ||
         ctx.suppression.systemSuspended;
-    const bool primaryFrozen = globalFrozen || primaryCls.isSuppressed;
 
     req.liveEnabled = (cfg.colorMode == "live");
-    req.isSleeping = primaryFrozen || ctx.suppression.IsUserPaused();
+    req.isSleeping = globalFrozen || ctx.suppression.IsUserPaused();
     req.sampleAboveTaskbar = cfg.wallpaperSampleAboveTaskbar;
     req.windowSampleMode = (cfg.windowSampleMode == "edge")
         ? tintide::sensors::WindowSampleMode::EdgeOnly
         : tintide::sensors::WindowSampleMode::Hybrid;
     req.windowBorderStartPx = cfg.windowBorderStartPx;
     req.colorDebounceLevel = cfg.colorDebounceLevel;
-    req.taskbarGeom = tintide::TaskbarTracker::ToGeometry(ctx.taskbarTracker.CurrentMetrics());
-    req.primaryWindow = primaryCls.primaryPigmentTarget;
-    req.secondaryWindow = primaryCls.hasDualSplit
-        ? primaryCls.secondaryPigmentTarget
-        : tintide::sensors::PigmentTargetWindow{};
+    req.screens.reserve(allMetrics.size());
+
+    for (const auto& m : allMetrics) {
+        const std::uint64_t key = m.TaskbarKey();
+        const auto* cls = FindScreenClassification(ctx, key);
+        tintide::sensors::ScreenColorSamplerRequest screenReq{};
+        screenReq.taskbarKey = key;
+        screenReq.isPrimary = m.isPrimary;
+        screenReq.isSuppressed = globalFrozen || ((cls != nullptr) ? cls->isSuppressed : false);
+        screenReq.taskbarGeom = tintide::TaskbarTracker::ToGeometry(m);
+        if (cls != nullptr) {
+            screenReq.primaryWindow = cls->primaryPigmentTarget;
+            screenReq.secondaryWindow = cls->hasDualSplit
+                ? cls->secondaryPigmentTarget
+                : tintide::sensors::PigmentTargetWindow{};
+        }
+        req.screens.push_back(std::move(screenReq));
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(ctx.liveColorMutex);
+        for (auto it = ctx.liveColorsByScreen.begin(); it != ctx.liveColorsByScreen.end();) {
+            bool stillExists = false;
+            for (const auto& m : allMetrics) {
+                if (m.TaskbarKey() == it->first) {
+                    stillExists = true;
+                    break;
+                }
+            }
+            if (!stillExists) {
+                it = ctx.liveColorsByScreen.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
     ctx.colorSampler.UpdateRequest(req, forceImmediateWindow, forceImmediateWallpaper);
 }
 
@@ -503,20 +524,10 @@ void PublishCurrentSnapshot(HostContext& ctx) {
     const bool isUserPaused = ctx.suppression.IsUserPaused();
     const bool isLightTheme = ctx.themeSensor.IsLightTheme();
 
-    bool hasLiveWallpaper = false;
-    tintide::WallpaperPalette liveWallpaper{};
-    bool hasLiveWindow = false;
-    tintide::WindowPalette liveWindow{};
-    bool hasLiveSecondaryWindow = false;
-    tintide::WindowPalette liveSecondaryWindow{};
+    std::unordered_map<std::uint64_t, HostContext::ScreenLiveColors> liveColorsCopy;
     {
         std::lock_guard<std::mutex> lock(ctx.liveColorMutex);
-        hasLiveWallpaper = ctx.hasLiveWallpaperPalette;
-        liveWallpaper = ctx.liveWallpaperPalette;
-        hasLiveWindow = ctx.hasLiveWindowPalette;
-        liveWindow = ctx.liveWindowPalette;
-        hasLiveSecondaryWindow = ctx.hasLiveSecondaryWindowPalette;
-        liveSecondaryWindow = ctx.liveSecondaryWindowPalette;
+        liveColorsCopy = ctx.liveColorsByScreen;
     }
 
     std::vector<tintide::MonitorSnapshot> monitorSnapshots;
@@ -541,13 +552,14 @@ void PublishCurrentSnapshot(HostContext& ctx) {
             snap.hasDualSplit = cls->hasDualSplit;
             snap.splitBoundaryX = cls->splitBoundaryX;
         }
-        snap.hasLiveWallpaperPalette = hasLiveWallpaper;
-        snap.liveWallpaperPalette = liveWallpaper;
-        if (m.isPrimary) {
-            snap.hasLiveWindowPalette = hasLiveWindow;
-            snap.liveWindowPalette = liveWindow;
-            snap.hasLiveSecondaryWindowPalette = hasLiveSecondaryWindow;
-            snap.liveSecondaryWindowPalette = liveSecondaryWindow;
+        if (const auto colorIt = liveColorsCopy.find(key); colorIt != liveColorsCopy.end()) {
+            const auto& colors = colorIt->second;
+            snap.hasLiveWallpaperPalette = colors.hasWallpaperPalette;
+            snap.liveWallpaperPalette = colors.wallpaperPalette;
+            snap.hasLiveWindowPalette = colors.hasWindowPalette;
+            snap.liveWindowPalette = colors.windowPalette;
+            snap.hasLiveSecondaryWindowPalette = colors.hasSecondaryWindowPalette;
+            snap.liveSecondaryWindowPalette = colors.secondaryWindowPalette;
         }
         snap.mouseX = 0.5f;
         snap.mouseEnergy = 0.0f;
@@ -1835,21 +1847,27 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         tintide::LogInfo("Main", "Starting in pure transparent taskbar mode (enableRendering=false).");
     }
 
-    // Start live MTA color sampler (WIC static wallpaper + borderless WGC dynamic wallpaper & active window)
+    // Start live MTA color sampler (per-screen WIC static wallpaper + borderless WGC dynamic wallpaper & active window)
     ctx.colorSampler.Start([hostHwnd, &ctx](const tintide::sensors::LiveColorUpdate& update) {
+        if (update.screens.empty()) {
+            return;
+        }
         {
             std::lock_guard<std::mutex> lock(ctx.liveColorMutex);
-            if (update.hasWallpaperPalette) {
-                ctx.hasLiveWallpaperPalette = true;
-                ctx.liveWallpaperPalette = update.wallpaperPalette;
-            }
-            if (update.hasWindowPalette) {
-                ctx.hasLiveWindowPalette = true;
-                ctx.liveWindowPalette = update.windowPalette;
-            }
-            if (update.hasSecondaryWindowPalette) {
-                ctx.hasLiveSecondaryWindowPalette = true;
-                ctx.liveSecondaryWindowPalette = update.secondaryWindowPalette;
+            for (const auto& sc : update.screens) {
+                auto& dst = ctx.liveColorsByScreen[sc.taskbarKey];
+                if (sc.hasWallpaperPalette) {
+                    dst.hasWallpaperPalette = true;
+                    dst.wallpaperPalette = sc.wallpaperPalette;
+                }
+                if (sc.hasWindowPalette) {
+                    dst.hasWindowPalette = true;
+                    dst.windowPalette = sc.windowPalette;
+                }
+                if (sc.hasSecondaryWindowPalette) {
+                    dst.hasSecondaryWindowPalette = true;
+                    dst.secondaryWindowPalette = sc.secondaryWindowPalette;
+                }
             }
         }
         ::PostMessageW(hostHwnd, kMsgLiveColorsUpdated, 0, 0);

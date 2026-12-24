@@ -16,6 +16,61 @@ struct SamplePixel {
     float weight = 1.0f; // Spatial importance weight (e.g., taskbar-inside > above-taskbar)
 };
 
+struct SampleRectI {
+    std::int32_t left = 0;
+    std::int32_t top = 0;
+    std::int32_t right = 0;
+    std::int32_t bottom = 0;
+
+    [[nodiscard]] std::int32_t Width() const noexcept { return right - left; }
+    [[nodiscard]] std::int32_t Height() const noexcept { return bottom - top; }
+    [[nodiscard]] bool IsValid() const noexcept { return right > left && bottom > top; }
+};
+
+struct WallpaperRoiPx {
+    std::uint32_t left = 0;
+    std::uint32_t top = 0;
+    std::uint32_t right = 0;
+    std::uint32_t bottom = 0;
+    std::uint32_t taskbarSplitY = 0; // Full-frame/image Y coordinate dividing above-taskbar vs taskbar-inside
+    bool useSplitWeighting = false;
+    bool valid = false;
+};
+
+// Maps a monitor's taskbar + optional above-taskbar sampling band from virtual desktop coordinates
+// into a captured top-level wallpaper root frame (e.g., Progman spanning negative/mixed-DPI coordinates).
+[[nodiscard]] WallpaperRoiPx ComputeDynamicWallpaperRoi(
+    std::uint32_t frameW,
+    std::uint32_t frameH,
+    const SampleRectI& captureRootRect,
+    const SampleRectI& monitorRect,
+    const SampleRectI& taskbarRect,
+    bool sampleAboveTaskbar,
+    float aboveHeightRatio = 0.65f
+) noexcept;
+
+// Maps a monitor's taskbar + optional above-taskbar sampling band into a static wallpaper image,
+// honoring single-monitor Fill cropping and multi-monitor Span virtual-desktop cropping.
+[[nodiscard]] WallpaperRoiPx ComputeStaticWallpaperCropRoi(
+    std::uint32_t imgW,
+    std::uint32_t imgH,
+    const SampleRectI& monitorRect,
+    const SampleRectI& taskbarRect,
+    const SampleRectI& virtualDesktopRect,
+    bool isFillMode,
+    bool isSpanMode,
+    bool sampleAboveTaskbar,
+    float aboveHeightRatio = 0.65f
+) noexcept;
+
+// Returns true when a dynamic wallpaper child window covers a significant share (>= 50%)
+// of the target monitor or its taskbar area (enables mixed dynamic + static multi-monitor setups).
+[[nodiscard]] bool DoesWindowCoverMonitorWallpaper(
+    const SampleRectI& windowRect,
+    const SampleRectI& monitorRect,
+    const SampleRectI& taskbarRect
+) noexcept;
+
 struct OklabColor {
     float L = 0.0f;
     float a = 0.0f;

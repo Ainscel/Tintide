@@ -906,4 +906,184 @@ DebounceOutcome WindowPaletteDebouncer::Observe(
     return out;
 }
 
+namespace {
+
+std::int64_t IntersectRectArea(const SampleRectI& a, const SampleRectI& b) noexcept {
+    if (!a.IsValid() || !b.IsValid()) {
+        return 0;
+    }
+    const std::int32_t l = std::max(a.left, b.left);
+    const std::int32_t t = std::max(a.top, b.top);
+    const std::int32_t r = std::min(a.right, b.right);
+    const std::int32_t bt = std::min(a.bottom, b.bottom);
+    if (r <= l || bt <= t) {
+        return 0;
+    }
+    return static_cast<std::int64_t>(r - l) * static_cast<std::int64_t>(bt - t);
+}
+
+} // namespace
+
+WallpaperRoiPx ComputeDynamicWallpaperRoi(
+    std::uint32_t frameW,
+    std::uint32_t frameH,
+    const SampleRectI& captureRootRect,
+    const SampleRectI& monitorRect,
+    const SampleRectI& taskbarRect,
+    bool sampleAboveTaskbar,
+    float aboveHeightRatio
+) noexcept {
+    WallpaperRoiPx roi{};
+    if (frameW == 0u || frameH == 0u || !captureRootRect.IsValid() || !monitorRect.IsValid() || !taskbarRect.IsValid()) {
+        return roi;
+    }
+
+    const std::int32_t tbH = std::max<std::int32_t>(1, taskbarRect.Height());
+    const std::int32_t abovePx = sampleAboveTaskbar
+        ? static_cast<std::int32_t>(std::lround(static_cast<double>(tbH) * std::max(0.0, static_cast<double>(aboveHeightRatio))))
+        : 0;
+    const std::int32_t sampleLeft = taskbarRect.left;
+    const std::int32_t sampleRight = taskbarRect.right;
+    const std::int32_t sampleTop = std::max(monitorRect.top, taskbarRect.top - abovePx);
+    const std::int32_t sampleBottom = taskbarRect.bottom;
+
+    const std::int32_t interLeft = std::max(sampleLeft, captureRootRect.left);
+    const std::int32_t interRight = std::min(sampleRight, captureRootRect.right);
+    const std::int32_t interTop = std::max(sampleTop, captureRootRect.top);
+    const std::int32_t interBottom = std::min(sampleBottom, captureRootRect.bottom);
+    if (interRight <= interLeft || interBottom <= interTop) {
+        return roi;
+    }
+
+    const double scaleX = static_cast<double>(frameW) / static_cast<double>(captureRootRect.Width());
+    const double scaleY = static_cast<double>(frameH) / static_cast<double>(captureRootRect.Height());
+
+    const int maxX = static_cast<int>(frameW) - 1;
+    const int maxY = static_cast<int>(frameH) - 1;
+    const int left = std::clamp(
+        static_cast<int>(std::floor(static_cast<double>(interLeft - captureRootRect.left) * scaleX)),
+        0,
+        maxX
+    );
+    const int right = std::clamp(
+        static_cast<int>(std::ceil(static_cast<double>(interRight - captureRootRect.left) * scaleX)),
+        left + 1,
+        static_cast<int>(frameW)
+    );
+    const int top = std::clamp(
+        static_cast<int>(std::floor(static_cast<double>(interTop - captureRootRect.top) * scaleY)),
+        0,
+        maxY
+    );
+    const int bottom = std::clamp(
+        static_cast<int>(std::ceil(static_cast<double>(interBottom - captureRootRect.top) * scaleY)),
+        top + 1,
+        static_cast<int>(frameH)
+    );
+    const std::int32_t splitScreenY = std::clamp(taskbarRect.top, interTop, interBottom);
+    const int splitY = std::clamp(
+        static_cast<int>(std::floor(static_cast<double>(splitScreenY - captureRootRect.top) * scaleY)),
+        top,
+        bottom
+    );
+
+    roi.left = static_cast<std::uint32_t>(left);
+    roi.right = static_cast<std::uint32_t>(right);
+    roi.top = static_cast<std::uint32_t>(top);
+    roi.bottom = static_cast<std::uint32_t>(bottom);
+    roi.taskbarSplitY = static_cast<std::uint32_t>(splitY);
+    roi.useSplitWeighting = sampleAboveTaskbar && (roi.taskbarSplitY > roi.top) && (roi.taskbarSplitY < roi.bottom);
+    roi.valid = true;
+    return roi;
+}
+
+WallpaperRoiPx ComputeStaticWallpaperCropRoi(
+    std::uint32_t imgW,
+    std::uint32_t imgH,
+    const SampleRectI& monitorRect,
+    const SampleRectI& taskbarRect,
+    const SampleRectI& virtualDesktopRect,
+    bool isFillMode,
+    bool isSpanMode,
+    bool sampleAboveTaskbar,
+    float aboveHeightRatio
+) noexcept {
+    WallpaperRoiPx roi{};
+    if (imgW == 0u || imgH == 0u || !monitorRect.IsValid() || !taskbarRect.IsValid()) {
+        return roi;
+    }
+
+    const SampleRectI refRect = (isSpanMode && virtualDesktopRect.IsValid()) ? virtualDesktopRect : monitorRect;
+    const double refW = static_cast<double>(std::max<std::int32_t>(1, refRect.Width()));
+    const double refH = static_cast<double>(std::max<std::int32_t>(1, refRect.Height()));
+
+    double cropX0 = 0.0;
+    double cropY0 = 0.0;
+    double cropW = static_cast<double>(imgW);
+    double cropH = static_cast<double>(imgH);
+    if (isFillMode || isSpanMode) {
+        const double imgAspect = static_cast<double>(imgW) / static_cast<double>(imgH);
+        const double refAspect = refW / refH;
+        if (imgAspect > refAspect) {
+            cropW = static_cast<double>(imgH) * refAspect;
+            cropX0 = 0.5 * (static_cast<double>(imgW) - cropW);
+        } else if (imgAspect < refAspect) {
+            cropH = static_cast<double>(imgW) / refAspect;
+            cropY0 = 0.5 * (static_cast<double>(imgH) - cropH);
+        }
+    }
+
+    const std::int32_t tbH = std::max<std::int32_t>(1, taskbarRect.Height());
+    const std::int32_t abovePx = sampleAboveTaskbar
+        ? static_cast<std::int32_t>(std::lround(static_cast<double>(tbH) * std::max(0.0, static_cast<double>(aboveHeightRatio))))
+        : 0;
+    const std::int32_t sampleTopPx = std::max(monitorRect.top, taskbarRect.top - abovePx);
+
+    const double x0Norm = std::clamp(static_cast<double>(taskbarRect.left - refRect.left) / refW, 0.0, 1.0);
+    const double x1Norm = std::clamp(static_cast<double>(taskbarRect.right - refRect.left) / refW, x0Norm, 1.0);
+    const double y0Norm = std::clamp(static_cast<double>(sampleTopPx - refRect.top) / refH, 0.0, 1.0);
+    const double y1Norm = std::clamp(static_cast<double>(taskbarRect.bottom - refRect.top) / refH, y0Norm, 1.0);
+    const double tbTopNorm = std::clamp(static_cast<double>(taskbarRect.top - refRect.top) / refH, y0Norm, y1Norm);
+
+    const int maxX = static_cast<int>(imgW) - 1;
+    const int maxY = static_cast<int>(imgH) - 1;
+    const int left = std::clamp(static_cast<int>(std::floor(cropX0 + x0Norm * cropW)), 0, maxX);
+    const int right = std::clamp(static_cast<int>(std::ceil(cropX0 + x1Norm * cropW)), left + 1, static_cast<int>(imgW));
+    const int top = std::clamp(static_cast<int>(std::floor(cropY0 + y0Norm * cropH)), 0, maxY);
+    const int bottom = std::clamp(static_cast<int>(std::ceil(cropY0 + y1Norm * cropH)), top + 1, static_cast<int>(imgH));
+    const int splitY = std::clamp(static_cast<int>(std::floor(cropY0 + tbTopNorm * cropH)), top, bottom);
+
+    roi.left = static_cast<std::uint32_t>(left);
+    roi.right = static_cast<std::uint32_t>(right);
+    roi.top = static_cast<std::uint32_t>(top);
+    roi.bottom = static_cast<std::uint32_t>(bottom);
+    roi.taskbarSplitY = static_cast<std::uint32_t>(splitY);
+    roi.useSplitWeighting = sampleAboveTaskbar && (roi.taskbarSplitY > roi.top) && (roi.taskbarSplitY < roi.bottom);
+    roi.valid = true;
+    return roi;
+}
+
+bool DoesWindowCoverMonitorWallpaper(
+    const SampleRectI& windowRect,
+    const SampleRectI& monitorRect,
+    const SampleRectI& taskbarRect
+) noexcept {
+    if (!windowRect.IsValid() || !monitorRect.IsValid()) {
+        return false;
+    }
+    const std::int64_t monArea =
+        static_cast<std::int64_t>(monitorRect.Width()) * static_cast<std::int64_t>(monitorRect.Height());
+    if (monArea > 0 && IntersectRectArea(windowRect, monitorRect) * 2 >= monArea) {
+        return true;
+    }
+    if (taskbarRect.IsValid()) {
+        const std::int64_t tbArea =
+            static_cast<std::int64_t>(taskbarRect.Width()) * static_cast<std::int64_t>(taskbarRect.Height());
+        if (tbArea > 0 && IntersectRectArea(windowRect, taskbarRect) * 2 >= tbArea) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace tintide::sensors

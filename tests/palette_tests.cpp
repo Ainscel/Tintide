@@ -312,6 +312,109 @@ void TestDebounceLevel0To10MonotonicityAndBehavior() {
     Check(d10.Observe(100, darkPal).shouldCommit && !d10.HasPending(), "Level 10: sample 4 must commit.");
 }
 
+void TestDynamicWallpaperMultiMonitorRoiMapping() {
+    using tintide::sensors::ComputeDynamicWallpaperRoi;
+    using tintide::sensors::SampleRectI;
+
+    // Virtual desktop: left secondary [-2480, 0, 0, 2248], right primary [0, 0, 1920, 1080]
+    // Progman covers full virtual desktop [-2480, 0, 1920, 2248] => 4400 x 2248
+    const SampleRectI rootRect{-2480, 0, 1920, 2248};
+    const SampleRectI secMon{-2480, 0, 0, 2248};
+    const SampleRectI secTb{-2480, 2200, 0, 2248};
+    const SampleRectI priMon{0, 0, 1920, 1080};
+    const SampleRectI priTb{0, 1020, 1920, 1080};
+
+    const auto secRoi = ComputeDynamicWallpaperRoi(4400, 2248, rootRect, secMon, secTb, true, 0.65f);
+    Check(secRoi.valid, "Dynamic ROI (secondary): must be valid.");
+    Check(secRoi.left == 0u && secRoi.right == 2480u,
+          "Dynamic ROI (secondary): X span must map to [0, 2480].");
+    Check(secRoi.bottom == 2248u && secRoi.taskbarSplitY == 2200u && secRoi.top < 2200u && secRoi.useSplitWeighting,
+          "Dynamic ROI (secondary): Y span & taskbarSplitY must include above-taskbar band.");
+
+    const auto priRoi = ComputeDynamicWallpaperRoi(4400, 2248, rootRect, priMon, priTb, true, 0.65f);
+    Check(priRoi.valid, "Dynamic ROI (primary): must be valid.");
+    Check(priRoi.left == 2480u && priRoi.right == 4400u,
+          "Dynamic ROI (primary): X span must map to [2480, 4400] without overlapping secondary.");
+    Check(priRoi.bottom == 1080u && priRoi.taskbarSplitY == 1020u && priRoi.top < 1020u && priRoi.useSplitWeighting,
+          "Dynamic ROI (primary): Y span & taskbarSplitY must align with primary taskbar.");
+
+    // Without above-taskbar sampling, split weighting must be disabled and top == taskbar top
+    const auto priInsideOnly = ComputeDynamicWallpaperRoi(4400, 2248, rootRect, priMon, priTb, false, 0.65f);
+    Check(priInsideOnly.valid && !priInsideOnly.useSplitWeighting && priInsideOnly.top == 1020u && priInsideOnly.bottom == 1080u,
+          "Dynamic ROI (inside-only): top must match taskbar top with useSplitWeighting=false.");
+}
+
+void TestStaticWallpaperSpanVsFillCropRoi() {
+    using tintide::sensors::ComputeStaticWallpaperCropRoi;
+    using tintide::sensors::SampleRectI;
+
+    // Dual 1920x1080 horizontal monitors: left [0, 0, 1920, 1080], right [1920, 0, 3840, 1080]
+    const SampleRectI virtualRect{0, 0, 3840, 1080};
+    const SampleRectI leftMon{0, 0, 1920, 1080};
+    const SampleRectI leftTb{0, 1020, 1920, 1080};
+    const SampleRectI rightMon{1920, 0, 3840, 1080};
+    const SampleRectI rightTb{1920, 1020, 3840, 1080};
+
+    // 1. Span mode on a 3840x1080 panoramic image: left screen crops [0..1920], right screen crops [1920..3840]
+    const auto spanLeft = ComputeStaticWallpaperCropRoi(3840, 1080, leftMon, leftTb, virtualRect, false, true, true, 0.65f);
+    const auto spanRight = ComputeStaticWallpaperCropRoi(3840, 1080, rightMon, rightTb, virtualRect, false, true, true, 0.65f);
+    Check(spanLeft.valid && spanLeft.left == 0u && spanLeft.right == 1920u,
+          "Static Span (left): must crop left half [0, 1920].");
+    Check(spanRight.valid && spanRight.left == 1920u && spanRight.right == 3840u,
+          "Static Span (right): must crop right half [1920, 3840].");
+    Check(spanLeft.taskbarSplitY == 1020u && spanRight.taskbarSplitY == 1020u && spanLeft.useSplitWeighting,
+          "Static Span: both monitors must align taskbarSplitY at 1020.");
+
+    // 2. Fill mode on a 1920x1080 image for right monitor: maps full [0..1920] of its own wallpaper
+    const auto fillRight = ComputeStaticWallpaperCropRoi(1920, 1080, rightMon, rightTb, virtualRect, true, false, true, 0.65f);
+    Check(fillRight.valid && fillRight.left == 0u && fillRight.right == 1920u && fillRight.taskbarSplitY == 1020u,
+          "Static Fill (right): must map full width of monitor's own wallpaper.");
+}
+
+void TestDynamicWallpaperMonitorCoverageDetection() {
+    using tintide::sensors::DoesWindowCoverMonitorWallpaper;
+    using tintide::sensors::SampleRectI;
+
+    const SampleRectI priMon{0, 0, 1920, 1080};
+    const SampleRectI priTb{0, 1020, 1920, 1080};
+    const SampleRectI secMon{1920, 0, 3840, 1080};
+    const SampleRectI secTb{1920, 1020, 3840, 1080};
+
+    // Wallpaper Engine enabled ONLY on primary monitor
+    const SampleRectI wpePrimaryOnly{0, 0, 1920, 1080};
+    Check(DoesWindowCoverMonitorWallpaper(wpePrimaryOnly, priMon, priTb),
+          "Coverage: primary-only dynamic wallpaper must cover primary monitor.");
+    Check(!DoesWindowCoverMonitorWallpaper(wpePrimaryOnly, secMon, secTb),
+          "Coverage: primary-only dynamic wallpaper must NOT cover secondary monitor.");
+
+    // Spanning dynamic wallpaper across both monitors
+    const SampleRectI wpeSpan{0, 0, 3840, 1080};
+    Check(DoesWindowCoverMonitorWallpaper(wpeSpan, priMon, priTb) &&
+          DoesWindowCoverMonitorWallpaper(wpeSpan, secMon, secTb),
+          "Coverage: spanning dynamic wallpaper must cover both monitors.");
+}
+
+void TestIndependentMultiScreenWindowDebouncers() {
+    tintide::sensors::WindowPaletteDebouncer priDeb;
+    tintide::sensors::WindowPaletteDebouncer secDeb;
+
+    const tintide::WindowPalette lightPal{{0.96f, 0.96f, 0.98f}, {0.82f, 0.86f, 0.92f}};
+    const tintide::WindowPalette darkPal{{0.10f, 0.12f, 0.16f}, {0.22f, 0.28f, 0.40f}};
+    const tintide::WindowPalette warmPal{{0.95f, 0.84f, 0.72f}, {0.86f, 0.68f, 0.54f}};
+
+    // Primary commits light window, secondary commits dark window independently
+    Check(priDeb.Observe(101, lightPal).shouldCommit, "Multi-debouncer: primary initial commit.");
+    Check(secDeb.Observe(202, darkPal).shouldCommit, "Multi-debouncer: secondary initial commit.");
+
+    // Secondary begins a same-HWND pending transition -> must NOT affect primary's committed state
+    Check(!secDeb.Observe(202, warmPal).shouldCommit && secDeb.HasPending(),
+          "Multi-debouncer: secondary pending transition must wait for confirmation.");
+    Check(!priDeb.HasPending() && priDeb.CommittedWindowId() == 101,
+          "Multi-debouncer: primary debouncer must remain unaffected by secondary.");
+    Check(secDeb.Observe(202, warmPal).shouldCommit && secDeb.CommittedWindowId() == 202,
+          "Multi-debouncer: secondary commits independently on 2nd confirmation.");
+}
+
 } // namespace
 
 int main() {
@@ -323,9 +426,13 @@ int main() {
     TestDualThresholdOklabDebouncer();
     TestAdaptiveBorderDetectionHybridVsEdgeAndStartOffset();
     TestDebounceLevel0To10MonotonicityAndBehavior();
+    TestDynamicWallpaperMultiMonitorRoiMapping();
+    TestStaticWallpaperSpanVsFillCropRoi();
+    TestDynamicWallpaperMonitorCoverageDetection();
+    TestIndependentMultiScreenWindowDebouncers();
 
     if (gFailures == 0) {
-        std::cout << "[PASS] All palette_tests passed (8 suites).\n";
+        std::cout << "[PASS] All palette_tests passed (12 suites).\n";
         return 0;
     }
     std::cerr << "[FAIL] palette_tests failed with " << gFailures << " failure(s).\n";
