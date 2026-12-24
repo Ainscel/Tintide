@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace tintide {
 
@@ -17,6 +18,11 @@ struct ProbeResult {
     std::filesystem::path tapDllPath;
     std::filesystem::path tapLogPath;
     std::string endpointUsed;
+};
+
+struct TaskbarMountRequest {
+    TaskbarMetrics metrics{};
+    HANDLE sharedSurfaceHandle = nullptr;
 };
 
 class TapBridge {
@@ -37,14 +43,15 @@ public:
     );
     static std::filesystem::path GetTapLogPath();
 
-    bool Mount(
+    bool MountAll(
         const std::filesystem::path& exeDir,
-        HANDLE sharedSurfaceHandle,
-        const TaskbarMetrics& metrics
+        const std::vector<TaskbarMountRequest>& requests,
+        bool initialVisible = true
     );
-    bool SyncSizeAndHealth(float logicalWidth, float logicalHeight);
-    bool SetVisible(bool visible);
-    bool SetTrayShadow(bool enabled, bool lightTheme);
+    bool SyncSizeAndHealth(std::uint64_t taskbarHwnd, float logicalWidth, float logicalHeight);
+    bool UnmountSurface(std::uint64_t taskbarHwnd);
+    bool SetVisible(bool visible, std::uint64_t taskbarHwnd = 0);
+    bool SetTrayShadow(bool enabled, bool lightTheme, std::uint64_t taskbarHwnd = 0);
     void Detach(bool shutdownTapServer = false);
     static void ShutdownDormantTapIfRunning();
 

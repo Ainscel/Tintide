@@ -113,11 +113,45 @@ void TestDeviceLostClassification() {
 }
 
 void TestTapContractSyncSize() {
-    static_assert(sizeof(tintide::tap::TapMessage) == 48, "TapMessage size invariant");
+    static_assert(sizeof(tintide::tap::LegacyTapMessageV1) == 48, "LegacyTapMessageV1 size invariant");
+    static_assert(sizeof(tintide::tap::TapMessage) == 56, "TapMessage V2 size invariant");
     static_assert(sizeof(tintide::tap::TapReply) == 16, "TapReply size invariant");
     Expect(
         static_cast<std::uint32_t>(tintide::tap::TapCommand::SyncSize) == 6u,
         "TapCommand::SyncSize must have stable wire value 6"
+    );
+    Expect(
+        static_cast<std::uint32_t>(tintide::tap::TapCommand::UnmountSurface) == 8u,
+        "TapCommand::UnmountSurface must have stable wire value 8"
+    );
+}
+
+void TestSurfaceSpecListChanged() {
+    const std::vector<tintide::TaskbarSurfaceSpec> dualA = {
+        {0x2025Au, true, tintide::SurfaceSpec{1920u, 60u, 1536.0f, 48.0f}},
+        {0xD0194u, false, tintide::SurfaceSpec{1920u, 48u, 1920.0f, 48.0f}}
+    };
+    const std::vector<tintide::TaskbarSurfaceSpec> dualSame = dualA;
+    Expect(!tintide::SurfaceSpecListChanged(dualA, dualSame), "Identical multi-monitor spec list must not trigger change");
+
+    auto secondaryDpiChanged = dualA;
+    secondaryDpiChanged[1].spec.logicalWidth = 1536.0f;
+    Expect(
+        tintide::SurfaceSpecListChanged(dualA, secondaryDpiChanged),
+        "Secondary monitor logical width/DPI change must trigger change"
+    );
+
+    auto secondaryKeyChanged = dualA;
+    secondaryKeyChanged[1].taskbarKey = 0xE0200u;
+    Expect(
+        tintide::SurfaceSpecListChanged(dualA, secondaryKeyChanged),
+        "Secondary taskbar HWND replacement must trigger change"
+    );
+
+    const std::vector<tintide::TaskbarSurfaceSpec> singleOnly = {dualA[0]};
+    Expect(
+        tintide::SurfaceSpecListChanged(dualA, singleOnly),
+        "Monitor disconnect reducing list size must trigger change"
     );
 }
 
@@ -125,6 +159,7 @@ void TestTapContractSyncSize() {
 
 int main() {
     TestSurfaceSpecChanged();
+    TestSurfaceSpecListChanged();
     TestGeometrySettleScheduler();
     TestRecoveryBackoff();
     TestDeviceLostClassification();

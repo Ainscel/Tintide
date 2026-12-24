@@ -15,6 +15,7 @@ bool TaskbarTracker::RectsEqual(const RECT& a, const RECT& b) noexcept {
 void TaskbarTracker::LogMetrics(const char* prefix, const TaskbarMetrics& m) {
     std::ostringstream oss;
     oss << prefix
+        << (m.isPrimary ? " [Primary]" : " [Secondary]")
         << " HWND=0x" << std::hex << reinterpret_cast<std::uintptr_t>(m.hwnd) << std::dec
         << " explorerPid=" << m.explorerPid
         << " rect=[" << m.physicalRect.left << "," << m.physicalRect.top
@@ -29,36 +30,42 @@ void TaskbarTracker::LogMetrics(const char* prefix, const TaskbarMetrics& m) {
     LogInfo("TaskbarTracker", oss.str());
 }
 
-bool TaskbarTracker::QueryPrimaryTaskbar(TaskbarMetrics& outMetrics) {
-    HWND shellTrayWnd = ::FindWindowW(L"Shell_TrayWnd", nullptr);
-    if (shellTrayWnd == nullptr) {
+bool TaskbarTracker::QueryTaskbarByHwnd(HWND hwnd, bool isPrimary, TaskbarMetrics& outMetrics) {
+    if (hwnd == nullptr || !::IsWindow(hwnd)) {
         return false;
     }
 
     DWORD explorerPid = 0;
-    ::GetWindowThreadProcessId(shellTrayWnd, &explorerPid);
+    ::GetWindowThreadProcessId(hwnd, &explorerPid);
     if (explorerPid == 0) {
         return false;
     }
 
     RECT rect{};
-    if (!::GetWindowRect(shellTrayWnd, &rect)) {
+    if (!::GetWindowRect(hwnd, &rect)) {
         LogWarn(
             "TaskbarTracker",
-            "GetWindowRect(Shell_TrayWnd) failed: " + Logger::FormatWin32Error(::GetLastError())
+            std::string("GetWindowRect(") + (isPrimary ? "Shell_TrayWnd" : "Shell_SecondaryTrayWnd") +
+                ") failed: " + Logger::FormatWin32Error(::GetLastError())
         );
         return false;
     }
 
-    const UINT dpi = ::GetDpiForWindow(shellTrayWnd);
+    const LONG rawW = rect.right - rect.left;
+    const LONG rawH = rect.bottom - rect.top;
+    if (!isPrimary && (rawW <= 1 || rawH <= 1)) {
+        return false;
+    }
+
+    const UINT dpi = ::GetDpiForWindow(hwnd);
     const std::uint32_t safeDpi = (dpi > 0) ? dpi : 96u;
     const float scale = static_cast<float>(safeDpi) / 96.0f;
-    const std::uint32_t widthPx = static_cast<std::uint32_t>(std::max<LONG>(1, rect.right - rect.left));
-    const std::uint32_t heightPx = static_cast<std::uint32_t>(std::max<LONG>(1, rect.bottom - rect.top));
+    const std::uint32_t widthPx = static_cast<std::uint32_t>(std::max<LONG>(1, rawW));
+    const std::uint32_t heightPx = static_cast<std::uint32_t>(std::max<LONG>(1, rawH));
 
-    HMONITOR mon = ::MonitorFromWindow(shellTrayWnd, MONITOR_DEFAULTTOPRIMARY);
-    RECT monitorRect{0, 0, static_cast<LONG>(widthPx), rect.bottom};
-    RECT workAreaRect{0, 0, static_cast<LONG>(widthPx), rect.top};
+    HMONITOR mon = ::MonitorFromWindow(hwnd, isPrimary ? MONITOR_DEFAULTTOPRIMARY : MONITOR_DEFAULTTONEAREST);
+    RECT monitorRect{rect.left, rect.top, rect.right, rect.bottom};
+    RECT workAreaRect{rect.left, rect.top, rect.right, rect.top};
 
     if (mon != nullptr) {
         MONITORINFO mi{};
@@ -66,7 +73,6 @@ bool TaskbarTracker::QueryPrimaryTaskbar(TaskbarMetrics& outMetrics) {
         if (::GetMonitorInfoW(mon, &mi)) {
             monitorRect = mi.rcMonitor;
             workAreaRect = mi.rcWork;
-            // Fallback guard if work area transiently equals monitor rect during Explorer startup.
             if (workAreaRect.bottom >= rect.bottom && rect.top > monitorRect.top) {
                 workAreaRect.bottom = std::min(workAreaRect.bottom, rect.top);
             }
@@ -78,9 +84,10 @@ bool TaskbarTracker::QueryPrimaryTaskbar(TaskbarMetrics& outMetrics) {
         }
     }
 
-    outMetrics.hwnd = shellTrayWnd;
+    outMetrics.hwnd = hwnd;
     outMetrics.monitor = mon;
     outMetrics.explorerPid = explorerPid;
+    outMetrics.isPrimary = isPrimary;
     outMetrics.physicalRect = rect;
     outMetrics.monitorRect = monitorRect;
     outMetrics.workAreaRect = workAreaRect;
@@ -90,6 +97,68 @@ bool TaskbarTracker::QueryPrimaryTaskbar(TaskbarMetrics& outMetrics) {
     outMetrics.dpiScale = scale;
     outMetrics.logicalWidth = static_cast<float>(widthPx) / scale;
     outMetrics.logicalHeight = static_cast<float>(heightPx) / scale;
+    return true;
+}
+
+bool TaskbarTracker::QueryPrimaryTaskbar(TaskbarMetrics& outMetrics) {
+    HWND shellTrayWnd = ::FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (shellTrayWnd == nullptr) {
+        return false;
+    }
+    return QueryTaskbarByHwnd(shellTrayWnd, true, outMetrics);
+}
+
+bool TaskbarTracker::QueryAllTaskbars(std::vector<TaskbarMetrics>& outTaskbars) {
+    outTaskbars.clear();
+    TaskbarMetrics primary{};
+    if (!QueryPrimaryTaskbar(primary)) {
+        return false;
+    }
+    outTaskbars.push_back(primary);
+
+    struct SecondaryEnumCtx {
+        unsigned long explorerPid = 0;
+        std::vector<TaskbarMetrics> secondaries;
+    } ctx{primary.explorerPid, {}};
+
+    ::EnumWindows(
+        [](HWND hwnd, LPARAM lParam) -> BOOL {
+            auto* c = reinterpret_cast<SecondaryEnumCtx*>(lParam);
+            DWORD pid = 0;
+            ::GetWindowThreadProcessId(hwnd, &pid);
+            if (pid != c->explorerPid) {
+                return TRUE;
+            }
+            if (!::IsWindowVisible(hwnd)) {
+                return TRUE;
+            }
+            wchar_t cls[64]{};
+            if (::GetClassNameW(hwnd, cls, 64) <= 0) {
+                return TRUE;
+            }
+            if (std::wstring_view(cls) != L"Shell_SecondaryTrayWnd") {
+                return TRUE;
+            }
+            TaskbarMetrics sec{};
+            if (QueryTaskbarByHwnd(hwnd, false, sec)) {
+                c->secondaries.push_back(sec);
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx)
+    );
+
+    std::sort(
+        ctx.secondaries.begin(),
+        ctx.secondaries.end(),
+        [](const TaskbarMetrics& a, const TaskbarMetrics& b) {
+            return a.TaskbarKey() < b.TaskbarKey();
+        }
+    );
+
+    for (const auto& sec : ctx.secondaries) {
+        outTaskbars.push_back(sec);
+    }
     return true;
 }
 
@@ -126,53 +195,112 @@ SurfaceSpec TaskbarTracker::ToSurfaceSpec(const TaskbarMetrics& metrics) noexcep
     };
 }
 
+std::vector<TaskbarSurfaceSpec> TaskbarTracker::ToSurfaceSpecs(const std::vector<TaskbarMetrics>& taskbars) {
+    std::vector<TaskbarSurfaceSpec> specs;
+    specs.reserve(taskbars.size());
+    for (const auto& m : taskbars) {
+        specs.push_back(TaskbarSurfaceSpec{
+            m.TaskbarKey(),
+            m.isPrimary,
+            ToSurfaceSpec(m)
+        });
+    }
+    return specs;
+}
+
 bool TaskbarTracker::Initialize() {
-    TaskbarMetrics queried{};
-    if (!QueryPrimaryTaskbar(queried)) {
+    std::vector<TaskbarMetrics> queried;
+    if (!QueryAllTaskbars(queried) || queried.empty()) {
         LogError("TaskbarTracker", "Primary taskbar (Shell_TrayWnd) not found during Initialize.");
         hasMetrics_ = false;
+        allMetrics_.clear();
         return false;
     }
-    metrics_ = queried;
+    allMetrics_ = std::move(queried);
+    metrics_ = allMetrics_.front();
     hasMetrics_ = true;
-    LogMetrics("Primary taskbar initialized:", metrics_);
+    LogInfo("TaskbarTracker", "Initialized " + std::to_string(allMetrics_.size()) + " active taskbar(s).");
+    for (const auto& m : allMetrics_) {
+        LogMetrics("Taskbar initialized:", m);
+    }
     return true;
 }
 
 bool TaskbarTracker::Refresh(bool& outSizeOrDpiChanged, bool& outExplorerChanged) {
+    bool ignoredTopologyChanged = false;
+    return Refresh(outSizeOrDpiChanged, outExplorerChanged, ignoredTopologyChanged);
+}
+
+bool TaskbarTracker::Refresh(bool& outSizeOrDpiChanged, bool& outExplorerChanged, bool& outTopologyChanged) {
     outSizeOrDpiChanged = false;
     outExplorerChanged = false;
+    outTopologyChanged = false;
 
-    TaskbarMetrics queried{};
-    if (!QueryPrimaryTaskbar(queried)) {
+    std::vector<TaskbarMetrics> queried;
+    if (!QueryAllTaskbars(queried) || queried.empty()) {
         return false;
     }
 
     if (!hasMetrics_) {
-        metrics_ = queried;
+        allMetrics_ = std::move(queried);
+        metrics_ = allMetrics_.front();
         hasMetrics_ = true;
         outSizeOrDpiChanged = true;
         outExplorerChanged = true;
-        LogMetrics("Primary taskbar acquired:", metrics_);
+        outTopologyChanged = true;
+        for (const auto& m : allMetrics_) {
+            LogMetrics("Taskbar acquired:", m);
+        }
         return true;
     }
 
-    const bool explorerChanged = (queried.explorerPid != metrics_.explorerPid) || (queried.hwnd != metrics_.hwnd);
-    const bool sizeOrDpiChanged =
-        (queried.widthPx != metrics_.widthPx) ||
-        (queried.heightPx != metrics_.heightPx) ||
-        (queried.dpi != metrics_.dpi);
-    const bool rectChanged =
-        !RectsEqual(queried.physicalRect, metrics_.physicalRect) ||
-        !RectsEqual(queried.monitorRect, metrics_.monitorRect) ||
-        !RectsEqual(queried.workAreaRect, metrics_.workAreaRect);
+    const TaskbarMetrics& nextPrimary = queried.front();
+    const bool explorerChanged =
+        (nextPrimary.explorerPid != metrics_.explorerPid) ||
+        (nextPrimary.hwnd != metrics_.hwnd);
 
-    metrics_ = queried;
+    bool topologyChanged = (queried.size() != allMetrics_.size());
+    bool sizeOrDpiChanged = false;
+    bool rectChanged = false;
+
+    if (!topologyChanged) {
+        for (std::size_t i = 0; i < queried.size(); ++i) {
+            const auto& cur = allMetrics_[i];
+            const auto& nxt = queried[i];
+            if (cur.TaskbarKey() != nxt.TaskbarKey() || cur.isPrimary != nxt.isPrimary) {
+                topologyChanged = true;
+                break;
+            }
+            if (cur.widthPx != nxt.widthPx || cur.heightPx != nxt.heightPx || cur.dpi != nxt.dpi) {
+                sizeOrDpiChanged = true;
+            }
+            if (!RectsEqual(cur.physicalRect, nxt.physicalRect) ||
+                !RectsEqual(cur.monitorRect, nxt.monitorRect) ||
+                !RectsEqual(cur.workAreaRect, nxt.workAreaRect)) {
+                rectChanged = true;
+            }
+        }
+    } else {
+        sizeOrDpiChanged = true;
+    }
+
+    allMetrics_ = std::move(queried);
+    metrics_ = allMetrics_.front();
     outSizeOrDpiChanged = sizeOrDpiChanged;
     outExplorerChanged = explorerChanged;
+    outTopologyChanged = topologyChanged;
 
-    if (explorerChanged || sizeOrDpiChanged || rectChanged) {
-        LogMetrics("Primary taskbar updated:", metrics_);
+    if (explorerChanged || topologyChanged || sizeOrDpiChanged || rectChanged) {
+        LogInfo(
+            "TaskbarTracker",
+            "Taskbar topology/metrics updated (count=" + std::to_string(allMetrics_.size()) +
+                ", explorerChanged=" + (explorerChanged ? "true" : "false") +
+                ", topologyChanged=" + (topologyChanged ? "true" : "false") +
+                ", sizeOrDpiChanged=" + (sizeOrDpiChanged ? "true" : "false") + ")."
+        );
+        for (const auto& m : allMetrics_) {
+            LogMetrics("Taskbar active:", m);
+        }
     }
     return true;
 }

@@ -511,17 +511,23 @@ ProbeResult TapBridge::RunReadOnlyProbe(const std::filesystem::path& exeDir) {
     return result;
 }
 
-bool TapBridge::Mount(
+bool TapBridge::MountAll(
     const std::filesystem::path& exeDir,
-    HANDLE sharedSurfaceHandle,
-    const TaskbarMetrics& metrics
+    const std::vector<TaskbarMountRequest>& requests,
+    bool initialVisible
 ) {
     Detach();
     lastMountHResult_ = S_OK;
     lastAclFixFailed_ = false;
 
-    if (sharedSurfaceHandle == nullptr) {
-        LogError("TapBridge", "Mount called with null sharedSurfaceHandle.");
+    if (requests.empty()) {
+        LogError("TapBridge", "MountAll called with empty taskbar request list.");
+        return false;
+    }
+
+    const TaskbarMetrics& primaryMetrics = requests.front().metrics;
+    if (primaryMetrics.explorerPid == 0 || requests.front().sharedSurfaceHandle == nullptr) {
+        LogError("TapBridge", "MountAll called with invalid primary taskbar metrics or null surface.");
         return false;
     }
 
@@ -531,87 +537,109 @@ bool TapBridge::Mount(
         return false;
     }
 
-    LogOsAndTaskbarEnvironment(metrics);
+    LogOsAndTaskbarEnvironment(primaryMetrics);
 
+    const unsigned long explorerPid = primaryMetrics.explorerPid;
     const std::uint64_t hostDllHash = ComputeFileFnv1a64(tapDllPath);
-    const std::wstring pipeName = std::wstring(tap::kTapServerPipePrefix) + std::to_wstring(metrics.explorerPid);
+    const std::wstring v2PipeName = std::wstring(tap::kTapServerPipePrefix) + std::to_wstring(explorerPid);
+    const std::wstring legacyPipeName = std::wstring(tap::kLegacyTapServerPipePrefix) + std::to_wstring(explorerPid);
 
-    // 1. Reconnect-first: check if our persistent dormant TAP server is already running inside this explorer.exe.
-    UniqueHandle pipe = TryOpenTapPipe(pipeName, 2, 40);
-    bool needsInject = true;
+    // Gracefully retire any pre-V2 48-byte dormant TAP server before using V2 56-byte protocol.
+    if (UniqueHandle legacyPipe = TryOpenTapPipe(legacyPipeName, 1, 10)) {
+        LogInfo("TapBridge", "Detected legacy v1 dormant TAP server; sending 48-byte ShutdownTap for seamless upgrade.");
+        tap::LegacyTapMessageV1 legacyShutdown{};
+        legacyShutdown.magic = tap::kTapMessageMagic;
+        legacyShutdown.command = tap::TapCommand::ShutdownTap;
+        tap::TapReply legacyReply{};
+        WriteExact(legacyPipe.Get(), &legacyShutdown, static_cast<DWORD>(sizeof(legacyShutdown)));
+        ReadExact(legacyPipe.Get(), &legacyReply, static_cast<DWORD>(sizeof(legacyReply)));
+        legacyPipe.Reset();
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
 
-    if (pipe) {
-        tap::TapMessage hello{};
-        hello.magic = tap::kTapMessageMagic;
-        hello.command = tap::TapCommand::Hello;
-        hello.dllHash = hostDllHash;
+    auto connectOrInjectV2 = [&](bool forceFreshInject, UniqueHandle& outPipe, bool& outWasReused) -> bool {
+        outPipe.Reset();
+        outWasReused = false;
+        bool needsInject = true;
 
-        tap::TapReply reply{};
-        if (TransactTap(pipe.Get(), hello, reply)) {
-            if (reply.status == tap::TapStatus::Ok) {
-                LogInfo("TapBridge", "Reconnected to existing dormant TAP server in explorer.exe (0 re-injection!).");
-                needsInject = false;
-            } else if (reply.status == tap::TapStatus::HashMismatch) {
-                LogInfo("TapBridge", "Dormant TAP DLL hash differs (newer build detected); requesting graceful TAP upgrade.");
-                tap::TapMessage shutdownMsg{};
-                shutdownMsg.magic = tap::kTapMessageMagic;
-                shutdownMsg.command = tap::TapCommand::ShutdownTap;
-                tap::TapReply shutdownReply{};
-                TransactTap(pipe.Get(), shutdownMsg, shutdownReply);
-                pipe.Reset();
-                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        UniqueHandle pipe = TryOpenTapPipe(v2PipeName, 2, 40);
+        if (pipe) {
+            tap::TapMessage hello{};
+            hello.magic = tap::kTapMessageMagic;
+            hello.command = tap::TapCommand::Hello;
+            hello.dllHash = hostDllHash;
+
+            tap::TapReply reply{};
+            if (TransactTap(pipe.Get(), hello, reply)) {
+                if (!forceFreshInject && reply.status == tap::TapStatus::Ok) {
+                    LogInfo("TapBridge", "Reconnected to existing dormant TAP V2 server in explorer.exe (0 re-injection!).");
+                    needsInject = false;
+                    outWasReused = true;
+                } else {
+                    LogInfo(
+                        "TapBridge",
+                        forceFreshInject
+                            ? "Requesting dormant TAP V2 refresh to discover newly attached monitor taskbars."
+                            : "Dormant TAP V2 DLL hash differs (newer build detected); requesting graceful TAP upgrade."
+                    );
+                    tap::TapMessage shutdownMsg{};
+                    shutdownMsg.magic = tap::kTapMessageMagic;
+                    shutdownMsg.command = tap::TapCommand::ShutdownTap;
+                    tap::TapReply shutdownReply{};
+                    TransactTap(pipe.Get(), shutdownMsg, shutdownReply);
+                    pipe.Reset();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                }
             } else {
-                LogWarn("TapBridge", "Existing TAP replied with unexpected status; will re-inject.");
+                LogWarn("TapBridge", "Hello handshake on existing V2 pipe failed; will re-inject.");
                 pipe.Reset();
             }
-        } else {
-            LogWarn("TapBridge", "Hello handshake on existing pipe failed; will re-inject.");
-            pipe.Reset();
-        }
-    }
-
-    // 2. First-time injection on a fresh explorer.exe (or after a dev TAP DLL upgrade).
-    if (needsInject) {
-        bool stagedAclOk = false;
-        const std::filesystem::path stagedDll = StageTapDllForSession(exeDir, tapDllPath, stagedAclOk);
-        if (!stagedAclOk) {
-            lastAclFixFailed_ = true;
-            LogWarn(
-                "TapBridge",
-                "Could not guarantee ALL APPLICATION PACKAGES (S-1-15-2-1) RX ACL on staged TAP DLL; attempting injection anyway."
-            );
         }
 
-        const std::wstring initData = std::wstring(tap::kServeInitPrefix) + FormatHex64(hostDllHash);
+        if (needsInject) {
+            bool stagedAclOk = false;
+            const std::filesystem::path stagedDll = StageTapDllForSession(exeDir, tapDllPath, stagedAclOk);
+            if (!stagedAclOk) {
+                lastAclFixFailed_ = true;
+                LogWarn(
+                    "TapBridge",
+                    "Could not guarantee ALL APPLICATION PACKAGES (S-1-15-2-1) RX ACL on staged TAP DLL; attempting injection anyway."
+                );
+            }
 
-        HRESULT hrInject = E_FAIL;
-        std::string endpointUsed;
-        if (!InjectTapDll(metrics.explorerPid, stagedDll, initData, hrInject, endpointUsed)) {
-            lastMountHResult_ = hrInject;
-            return false;
+            const std::wstring initData = std::wstring(tap::kServeInitPrefix) + FormatHex64(hostDllHash);
+
+            HRESULT hrInject = E_FAIL;
+            std::string endpointUsed;
+            if (!InjectTapDll(explorerPid, stagedDll, initData, hrInject, endpointUsed)) {
+                lastMountHResult_ = hrInject;
+                return false;
+            }
+
+            LogInfo("TapBridge", "Waiting for newly injected persistent TAP V2 pipe server " + Logger::WideToUtf8(v2PipeName) + "...");
+            pipe = TryOpenTapPipe(v2PipeName, 80, 50);
+            if (!pipe) {
+                LogError("TapBridge", "Timed out waiting for TAP V2 pipe server to start.");
+                return false;
+            }
+
+            tap::TapMessage hello{};
+            hello.magic = tap::kTapMessageMagic;
+            hello.command = tap::TapCommand::Hello;
+            hello.dllHash = hostDllHash;
+            tap::TapReply reply{};
+            if (!TransactTap(pipe.Get(), hello, reply) || reply.status != tap::TapStatus::Ok) {
+                LogError("TapBridge", "Hello handshake failed after fresh TAP V2 injection.");
+                return false;
+            }
+            LogInfo("TapBridge", "Connected & verified newly injected persistent TAP V2 server.");
         }
 
-        LogInfo("TapBridge", "Waiting for newly injected persistent TAP pipe server " + Logger::WideToUtf8(pipeName) + "...");
-        pipe = TryOpenTapPipe(pipeName, 80, 50);
-        if (!pipe) {
-            LogError("TapBridge", "Timed out waiting for TAP pipe server to start.");
-            return false;
-        }
+        outPipe = std::move(pipe);
+        return true;
+    };
 
-        tap::TapMessage hello{};
-        hello.magic = tap::kTapMessageMagic;
-        hello.command = tap::TapCommand::Hello;
-        hello.dllHash = hostDllHash;
-        tap::TapReply reply{};
-        if (!TransactTap(pipe.Get(), hello, reply) || reply.status != tap::TapStatus::Ok) {
-            LogError("TapBridge", "Hello handshake failed after fresh TAP injection.");
-            return false;
-        }
-        LogInfo("TapBridge", "Connected & verified newly injected persistent TAP server.");
-    }
-
-    // 3. Duplicate DComp shared surface handle & host process handle (for 10ms Watchdog) into explorer.exe.
-    UniqueHandle explorerProc(::OpenProcess(PROCESS_DUP_HANDLE, FALSE, metrics.explorerPid));
+    UniqueHandle explorerProc(::OpenProcess(PROCESS_DUP_HANDLE, FALSE, explorerPid));
     if (!explorerProc) {
         LogError(
             "TapBridge",
@@ -620,52 +648,122 @@ bool TapBridge::Mount(
         return false;
     }
 
-    HANDLE dupSurface = nullptr;
-    if (!::DuplicateHandle(
-            ::GetCurrentProcess(),
-            sharedSurfaceHandle,
-            explorerProc.Get(),
-            &dupSurface,
-            0,
-            FALSE,
-            DUPLICATE_SAME_ACCESS)) {
-        LogError("TapBridge", "DuplicateHandle(surfaceHandle) failed: " + Logger::FormatWin32Error(::GetLastError()));
-        return false;
+    for (int pass = 0; pass < 2; ++pass) {
+        UniqueHandle pipe;
+        bool wasReused = false;
+        if (!connectOrInjectV2(pass > 0, pipe, wasReused)) {
+            return false;
+        }
+
+        bool primaryMounted = false;
+        bool anySlotNotReady = false;
+        bool watchdogAttached = false;
+        std::size_t mountedCount = 0;
+
+        for (const auto& req : requests) {
+            if (req.sharedSurfaceHandle == nullptr || req.metrics.hwnd == nullptr) {
+                continue;
+            }
+
+            HANDLE dupSurface = nullptr;
+            if (!::DuplicateHandle(
+                    ::GetCurrentProcess(),
+                    req.sharedSurfaceHandle,
+                    explorerProc.Get(),
+                    &dupSurface,
+                    0,
+                    FALSE,
+                    DUPLICATE_SAME_ACCESS)) {
+                LogError("TapBridge", "DuplicateHandle(surfaceHandle) failed: " + Logger::FormatWin32Error(::GetLastError()));
+                continue;
+            }
+
+            HANDLE dupHostProc = nullptr;
+            if (!watchdogAttached) {
+                if (!::DuplicateHandle(
+                        ::GetCurrentProcess(),
+                        ::GetCurrentProcess(),
+                        explorerProc.Get(),
+                        &dupHostProc,
+                        SYNCHRONIZE,
+                        FALSE,
+                        0)) {
+                    LogError("TapBridge", "DuplicateHandle(hostProcess) failed: " + Logger::FormatWin32Error(::GetLastError()));
+                }
+            }
+
+            tap::TapMessage mountMsg{};
+            mountMsg.magic = tap::kTapMessageMagic;
+            mountMsg.command = tap::TapCommand::MountSurface;
+            mountMsg.targetTaskbarHwnd = req.metrics.TaskbarKey();
+            mountMsg.surfaceHandleValue = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(dupSurface));
+            mountMsg.hostProcessHandleValue = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(dupHostProc));
+            mountMsg.dllHash = hostDllHash;
+            mountMsg.logicalWidth = req.metrics.logicalWidth;
+            mountMsg.logicalHeight = req.metrics.logicalHeight;
+            mountMsg.visible = initialVisible ? 1u : 0u;
+
+            tap::TapReply mountReply{};
+            const bool transacted = TransactTap(pipe.Get(), mountMsg, mountReply);
+            if (!transacted) {
+                LogError("TapBridge", "MountSurface pipe transaction failed.");
+                return false;
+            }
+            if (mountReply.status == tap::TapStatus::Ok) {
+                ++mountedCount;
+                if (dupHostProc != nullptr) {
+                    watchdogAttached = true;
+                }
+                if (req.metrics.isPrimary) {
+                    primaryMounted = true;
+                }
+                std::ostringstream oss;
+                oss << "Mounted taskbar=0x" << std::hex << req.metrics.TaskbarKey()
+                    << std::dec << (req.metrics.isPrimary ? " [Primary]" : " [Secondary]")
+                    << " logical=" << req.metrics.logicalWidth << "x" << req.metrics.logicalHeight;
+                LogInfo("TapBridge", oss.str());
+            } else if (mountReply.status == tap::TapStatus::NotReady) {
+                anySlotNotReady = true;
+                std::ostringstream oss;
+                oss << "TAP reported NotReady for taskbar=0x" << std::hex << req.metrics.TaskbarKey()
+                    << (req.metrics.isPrimary ? " [Primary]" : " [Secondary]");
+                LogWarn("TapBridge", oss.str());
+            } else {
+                LogWarn(
+                    "TapBridge",
+                    "MountSurface failed for taskbar with status=" +
+                        std::to_string(static_cast<std::uint32_t>(mountReply.status))
+                );
+            }
+        }
+
+        // If we reused an older dormant V2 TAP that missed a newly attached monitor, refresh it once.
+        if (wasReused && anySlotNotReady && pass == 0) {
+            tap::TapMessage detachMsg{};
+            detachMsg.magic = tap::kTapMessageMagic;
+            detachMsg.command = tap::TapCommand::Detach;
+            tap::TapReply detachReply{};
+            TransactTap(pipe.Get(), detachMsg, detachReply);
+            pipe.Reset();
+            continue;
+        }
+
+        if (!primaryMounted && mountedCount == 0) {
+            LogError("TapBridge", "MountAll failed: zero taskbar surfaces mounted.");
+            return false;
+        }
+
+        pipeHandle_ = std::move(pipe);
+        connectedExplorerPid_ = explorerPid;
+        LogInfo(
+            "TapBridge",
+            "MountAll acknowledged by persistent TAP V2 server (" + std::to_string(mountedCount) +
+                "/" + std::to_string(requests.size()) + " taskbar(s) mounted)."
+        );
+        return true;
     }
 
-    HANDLE dupHostProc = nullptr;
-    if (!::DuplicateHandle(
-            ::GetCurrentProcess(),
-            ::GetCurrentProcess(),
-            explorerProc.Get(),
-            &dupHostProc,
-            SYNCHRONIZE,
-            FALSE,
-            0)) {
-        LogError("TapBridge", "DuplicateHandle(hostProcess) failed: " + Logger::FormatWin32Error(::GetLastError()));
-        return false;
-    }
-
-    tap::TapMessage mountMsg{};
-    mountMsg.magic = tap::kTapMessageMagic;
-    mountMsg.command = tap::TapCommand::MountSurface;
-    mountMsg.surfaceHandleValue = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(dupSurface));
-    mountMsg.hostProcessHandleValue = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(dupHostProc));
-    mountMsg.dllHash = hostDllHash;
-    mountMsg.logicalWidth = metrics.logicalWidth;
-    mountMsg.logicalHeight = metrics.logicalHeight;
-    mountMsg.visible = 1;
-
-    tap::TapReply mountReply{};
-    if (!TransactTap(pipe.Get(), mountMsg, mountReply) || mountReply.status != tap::TapStatus::Ok) {
-        LogError("TapBridge", "MountSurface transaction failed.");
-        return false;
-    }
-
-    pipeHandle_ = std::move(pipe);
-    connectedExplorerPid_ = metrics.explorerPid;
-    LogInfo("TapBridge", "MountSurface acknowledged by persistent TAP server.");
-    return true;
+    return false;
 }
 
 bool TapBridge::WritePipeMessage(const void* data, std::uint32_t size) {
@@ -675,7 +773,7 @@ bool TapBridge::WritePipeMessage(const void* data, std::uint32_t size) {
     return WriteExact(pipeHandle_.Get(), data, static_cast<DWORD>(size));
 }
 
-bool TapBridge::SyncSizeAndHealth(float logicalWidth, float logicalHeight) {
+bool TapBridge::SyncSizeAndHealth(std::uint64_t taskbarHwnd, float logicalWidth, float logicalHeight) {
     if (!pipeHandle_) {
         LogWarn("TapBridge", "SyncSizeAndHealth called while pipe is disconnected.");
         return false;
@@ -684,6 +782,7 @@ bool TapBridge::SyncSizeAndHealth(float logicalWidth, float logicalHeight) {
     tap::TapMessage msg{};
     msg.magic = tap::kTapMessageMagic;
     msg.command = tap::TapCommand::SyncSize;
+    msg.targetTaskbarHwnd = taskbarHwnd;
     msg.logicalWidth = logicalWidth;
     msg.logicalHeight = logicalHeight;
 
@@ -696,35 +795,48 @@ bool TapBridge::SyncSizeAndHealth(float logicalWidth, float logicalHeight) {
     }
 
     if (reply.status != tap::TapStatus::Ok) {
-        LogWarn(
-            "TapBridge",
-            "SyncSizeAndHealth rejected by TAP (status=" +
-                std::to_string(static_cast<std::uint32_t>(reply.status)) + "); remount required."
-        );
+        std::ostringstream oss;
+        oss << "SyncSizeAndHealth rejected by TAP for taskbar=0x" << std::hex << taskbarHwnd
+            << std::dec << " (status=" << static_cast<std::uint32_t>(reply.status) << "); remount required.";
+        LogWarn("TapBridge", oss.str());
         return false;
     }
     return true;
 }
 
-bool TapBridge::SetVisible(bool visible) {
+bool TapBridge::UnmountSurface(std::uint64_t taskbarHwnd) {
+    if (!pipeHandle_ || taskbarHwnd == 0) {
+        return false;
+    }
+    tap::TapMessage msg{};
+    msg.magic = tap::kTapMessageMagic;
+    msg.command = tap::TapCommand::UnmountSurface;
+    msg.targetTaskbarHwnd = taskbarHwnd;
+    tap::TapReply reply{};
+    return TransactTap(pipeHandle_.Get(), msg, reply) && reply.status == tap::TapStatus::Ok;
+}
+
+bool TapBridge::SetVisible(bool visible, std::uint64_t taskbarHwnd) {
     if (!pipeHandle_) {
         return false;
     }
     tap::TapMessage msg{};
     msg.magic = tap::kTapMessageMagic;
     msg.command = tap::TapCommand::SetVisible;
+    msg.targetTaskbarHwnd = taskbarHwnd;
     msg.visible = visible ? 1u : 0u;
     tap::TapReply reply{};
     return TransactTap(pipeHandle_.Get(), msg, reply) && reply.status == tap::TapStatus::Ok;
 }
 
-bool TapBridge::SetTrayShadow(bool enabled, bool lightTheme) {
+bool TapBridge::SetTrayShadow(bool enabled, bool lightTheme, std::uint64_t taskbarHwnd) {
     if (!pipeHandle_) {
         return false;
     }
     tap::TapMessage msg{};
     msg.magic = tap::kTapMessageMagic;
     msg.command = tap::TapCommand::SetTrayShadow;
+    msg.targetTaskbarHwnd = taskbarHwnd;
     msg.visible = enabled ? 1u : 0u;
     msg.reserved = lightTheme ? 1u : 0u;
     tap::TapReply reply{};
@@ -743,7 +855,7 @@ void TapBridge::Detach(bool shutdownTapServer) {
     pipeHandle_.Reset();
     connectedExplorerPid_ = 0;
     if (shutdownTapServer) {
-        LogInfo("TapBridge", "Sent ShutdownTap command (TAP restored taskbar and stopped pipe server).");
+        LogInfo("TapBridge", "Sent ShutdownTap command (TAP restored all taskbars and stopped pipe server).");
     } else {
         LogInfo("TapBridge", "Sent Detach command (TAP returned to dormant sleep) and closed host pipe handle.");
     }
@@ -754,19 +866,29 @@ void TapBridge::ShutdownDormantTapIfRunning() {
     if (!QueryPrimaryTaskbar(metrics) || metrics.explorerPid == 0) {
         return;
     }
-    const std::wstring pipeName = std::wstring(tap::kTapServerPipePrefix) + std::to_wstring(metrics.explorerPid);
-    UniqueHandle pipe = TryOpenTapPipe(pipeName, 2, 40);
-    if (!pipe) {
-        return;
+
+    const std::wstring v2PipeName = std::wstring(tap::kTapServerPipePrefix) + std::to_wstring(metrics.explorerPid);
+    if (UniqueHandle pipe = TryOpenTapPipe(v2PipeName, 2, 40)) {
+        tap::TapMessage msg{};
+        msg.magic = tap::kTapMessageMagic;
+        msg.command = tap::TapCommand::ShutdownTap;
+        tap::TapReply reply{};
+        if (TransactTap(pipe.Get(), msg, reply)) {
+            LogInfo("TapBridge", "Sent ShutdownTap to dormant TAP V2 server in explorer.exe.");
+        } else {
+            LogWarn("TapBridge", "Failed to transact ShutdownTap with dormant TAP V2 server.");
+        }
     }
-    tap::TapMessage msg{};
-    msg.magic = tap::kTapMessageMagic;
-    msg.command = tap::TapCommand::ShutdownTap;
-    tap::TapReply reply{};
-    if (TransactTap(pipe.Get(), msg, reply)) {
-        LogInfo("TapBridge", "Sent ShutdownTap to dormant TAP server in explorer.exe.");
-    } else {
-        LogWarn("TapBridge", "Failed to transact ShutdownTap with dormant TAP server.");
+
+    const std::wstring legacyPipeName = std::wstring(tap::kLegacyTapServerPipePrefix) + std::to_wstring(metrics.explorerPid);
+    if (UniqueHandle legacyPipe = TryOpenTapPipe(legacyPipeName, 1, 20)) {
+        tap::LegacyTapMessageV1 legacyMsg{};
+        legacyMsg.magic = tap::kTapMessageMagic;
+        legacyMsg.command = tap::TapCommand::ShutdownTap;
+        tap::TapReply reply{};
+        WriteExact(legacyPipe.Get(), &legacyMsg, static_cast<DWORD>(sizeof(legacyMsg)));
+        ReadExact(legacyPipe.Get(), &reply, static_cast<DWORD>(sizeof(reply)));
+        LogInfo("TapBridge", "Sent legacy ShutdownTap to pre-V2 dormant TAP server in explorer.exe.");
     }
 }
 

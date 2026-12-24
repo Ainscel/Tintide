@@ -4,6 +4,7 @@
 #include "tap/tap_logger.hpp"
 
 #include <windows.ui.composition.interop.h>
+#include <windows.ui.xaml.hosting.desktopwindowxamlsource.h>
 #include <winstring.h>
 #include <wrl/client.h>
 
@@ -16,6 +17,7 @@
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Composition.h>
 #include <winrt/Windows.UI.Core.h>
+#include <winrt/Windows.UI.Xaml.Automation.Peers.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Hosting.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
@@ -242,19 +244,24 @@ HRESULT STDMETHODCALLTYPE VisualTreeTap::SetSite(IUnknown* pUnkSite) noexcept {
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 parentMap_.clear();
-                backgroundControlHandle_ = 0;
-                backgroundFillHandle_ = 0;
-                backgroundStrokeHandle_ = 0;
+                scannedBackgroundControls_.clear();
+                scannedBackgroundFills_.clear();
+                scannedBackgroundStrokes_.clear();
+                scannedSystemTrayFrames_.clear();
+                readySlotKeys_.clear();
+                pendingMounts_.clear();
             }
+            slots_.clear();
 
             // 1. One-shot zero-reentrancy handle scan on the SetSite thread.
             const HRESULT hrAdvise = vts3->AdviseVisualTreeChange(this);
-            log.Info("IVisualTreeService3::AdviseVisualTreeChange (zero-reentrancy scan) -> " + TapLogger::FormatHResult(hrAdvise));
+            log.Info("IVisualTreeService3::AdviseVisualTreeChange (zero-reentrancy multi-monitor scan) -> " + TapLogger::FormatHResult(hrAdvise));
             if (FAILED(hrAdvise)) {
                 return hrAdvise;
             }
 
-            // 2. Resolve the 3 captured handles AFTER AdviseVisualTreeChange returns (outside callback).
+            // 2. Resolve all captured taskbar subtrees & pair each to Shell_*TrayWnd via
+            //    IDesktopWindowXamlSourceNative AFTER AdviseVisualTreeChange returns (outside callback).
             const bool resolvedOk = ResolveCapturedTargetsAfterScan(diag.get());
 
             // 3. Immediately Unadvise on the EXACT SAME thread and do NOT retain site_/vts3/diag,
@@ -265,15 +272,19 @@ HRESULT STDMETHODCALLTYPE VisualTreeTap::SetSite(IUnknown* pUnkSite) noexcept {
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 parentMap_.clear();
+                scannedBackgroundControls_.clear();
+                scannedBackgroundFills_.clear();
+                scannedBackgroundStrokes_.clear();
+                scannedSystemTrayFrames_.clear();
             }
 
             if (!resolvedOk) {
-                log.Warn("Taskbar BackgroundControl not ready during initial scan; exiting cleanly for host retry.");
+                log.Warn("No taskbar BackgroundControl ready during initial scan; exiting cleanly for host retry.");
                 return S_OK;
             }
 
             // 4. Launch persistent dormant Named Pipe server inside explorer.exe so Tintide.exe can
-            //    reconnect indefinitely without ever calling InitializeXamlDiagnosticsEx again.
+            //    mount & reconnect all monitors without re-injecting.
             StartPersistentPipeServerThread();
             return S_OK;
         }
@@ -333,22 +344,19 @@ HRESULT STDMETHODCALLTYPE VisualTreeTap::GetSite(REFIID riid, void** ppvSite) no
     return site_->QueryInterface(riid, ppvSite);
 }
 
-bool VisualTreeTap::IsDescendantOf(InstanceHandle node, InstanceHandle ancestor) const {
-    if (node == 0 || ancestor == 0) {
-        return false;
+InstanceHandle VisualTreeTap::FindRootHandleLocked(InstanceHandle node) const {
+    if (node == 0) {
+        return 0;
     }
     InstanceHandle cur = node;
-    for (int depth = 0; depth < 16 && cur != 0; ++depth) {
-        if (cur == ancestor) {
-            return true;
-        }
+    for (int depth = 0; depth < 64 && cur != 0; ++depth) {
         const auto it = parentMap_.find(cur);
-        if (it == parentMap_.end()) {
-            return false;
+        if (it == parentMap_.end() || it->second == 0) {
+            return cur;
         }
         cur = it->second;
     }
-    return false;
+    return cur;
 }
 
 HRESULT STDMETHODCALLTYPE VisualTreeTap::OnVisualTreeChange(
@@ -368,19 +376,14 @@ HRESULT STDMETHODCALLTYPE VisualTreeTap::OnVisualTreeChange(
             std::lock_guard<std::mutex> lock(mutex_);
             parentMap_[element.Handle] = relation.Parent;
 
-            if (typeName == "Taskbar.TaskbarBackground" && elemName == "BackgroundControl" &&
-                backgroundControlHandle_ == 0) {
-                backgroundControlHandle_ = element.Handle;
-            } else if (elemName == "BackgroundFill" && backgroundControlHandle_ != 0 &&
-                       backgroundFillHandle_ == 0 &&
-                       IsDescendantOf(element.Handle, backgroundControlHandle_)) {
-                backgroundFillHandle_ = element.Handle;
-            } else if (elemName == "BackgroundStroke" && backgroundControlHandle_ != 0 &&
-                       backgroundStrokeHandle_ == 0 &&
-                       IsDescendantOf(element.Handle, backgroundControlHandle_)) {
-                backgroundStrokeHandle_ = element.Handle;
-            } else if (typeName == "SystemTray.SystemTrayFrame" && systemTrayFrameHandle_ == 0) {
-                systemTrayFrameHandle_ = element.Handle;
+            if (typeName == "Taskbar.TaskbarBackground" && elemName == "BackgroundControl") {
+                scannedBackgroundControls_.push_back(element.Handle);
+            } else if (elemName == "BackgroundFill") {
+                scannedBackgroundFills_.push_back(element.Handle);
+            } else if (elemName == "BackgroundStroke") {
+                scannedBackgroundStrokes_.push_back(element.Handle);
+            } else if (typeName == "SystemTray.SystemTrayFrame") {
+                scannedSystemTrayFrames_.push_back(element.Handle);
             }
             return S_OK;
         }
@@ -424,8 +427,17 @@ HRESULT STDMETHODCALLTYPE VisualTreeTap::OnVisualTreeChange(
             }
         }
 
+        const bool isKeyMultiMonitorNode =
+            (relation.Parent == 0) ||
+            (typeName == "Taskbar.TaskbarFrame") ||
+            (typeName == "Taskbar.TaskbarBackground" && elemName == "BackgroundControl") ||
+            (elemName == "BackgroundFill") ||
+            (elemName == "BackgroundStroke") ||
+            (typeName == "SystemTray.SystemTrayFrame");
+
         const bool shouldInspect =
             (!compositorProbed_.load() && (interesting || seq <= 12)) ||
+            (isKeyMultiMonitorNode && candidateInspectCount_.load() < 64) ||
             (interesting && candidateInspectCount_.load() < 12);
 
         if (shouldInspect) {
@@ -447,53 +459,158 @@ HRESULT STDMETHODCALLTYPE VisualTreeTap::OnVisualTreeChange(
 
 bool VisualTreeTap::ResolveCapturedTargetsAfterScan(IXamlDiagnostics* diag) noexcept {
     try {
-        InstanceHandle bgHandle = 0;
-        InstanceHandle fillHandle = 0;
-        InstanceHandle strokeHandle = 0;
-        InstanceHandle trayHandle = 0;
+        struct ScannedSubtree {
+            InstanceHandle rootHandle = 0;
+            InstanceHandle bgControlHandle = 0;
+            InstanceHandle bgFillHandle = 0;
+            InstanceHandle bgStrokeHandle = 0;
+            InstanceHandle trayFrameHandle = 0;
+        };
+
+        std::unordered_map<InstanceHandle, ScannedSubtree> subtreesByRoot;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            bgHandle = backgroundControlHandle_;
-            fillHandle = backgroundFillHandle_;
-            strokeHandle = backgroundStrokeHandle_;
-            trayHandle = systemTrayFrameHandle_;
+            for (InstanceHandle bgHandle : scannedBackgroundControls_) {
+                const InstanceHandle root = FindRootHandleLocked(bgHandle);
+                if (root == 0) {
+                    continue;
+                }
+                auto& sub = subtreesByRoot[root];
+                if (sub.bgControlHandle == 0) {
+                    sub.rootHandle = root;
+                    sub.bgControlHandle = bgHandle;
+                }
+            }
+            for (InstanceHandle fillHandle : scannedBackgroundFills_) {
+                const InstanceHandle root = FindRootHandleLocked(fillHandle);
+                auto it = subtreesByRoot.find(root);
+                if (it != subtreesByRoot.end() && it->second.bgFillHandle == 0) {
+                    it->second.bgFillHandle = fillHandle;
+                }
+            }
+            for (InstanceHandle strokeHandle : scannedBackgroundStrokes_) {
+                const InstanceHandle root = FindRootHandleLocked(strokeHandle);
+                auto it = subtreesByRoot.find(root);
+                if (it != subtreesByRoot.end() && it->second.bgStrokeHandle == 0) {
+                    it->second.bgStrokeHandle = strokeHandle;
+                }
+            }
+            for (InstanceHandle trayHandle : scannedSystemTrayFrames_) {
+                const InstanceHandle root = FindRootHandleLocked(trayHandle);
+                auto it = subtreesByRoot.find(root);
+                if (it != subtreesByRoot.end() && it->second.trayFrameHandle == 0) {
+                    it->second.trayFrameHandle = trayHandle;
+                }
+            }
         }
 
-        std::ostringstream scanMsg;
-        scanMsg << "Scan handles: BackgroundControl=0x" << std::hex << bgHandle
-                << " BackgroundFill=0x" << fillHandle
-                << " BackgroundStroke=0x" << strokeHandle
-                << " SystemTrayFrame=0x" << trayHandle;
-        TapLogger::Instance().Info(scanMsg.str());
+        auto& log = TapLogger::Instance();
+        log.Info("Multi-monitor scan discovered " + std::to_string(subtreesByRoot.size()) + " taskbar XAML subtree(s).");
 
-        if (bgHandle == 0) {
+        if (subtreesByRoot.empty()) {
             return false;
         }
 
-        auto bgControl = TryResolveUiElement(diag, bgHandle, "BackgroundControl");
-        if (!bgControl) {
-            return false;
-        }
-        auto bgFill = TryResolveUiElement(diag, fillHandle, "BackgroundFill");
-        auto bgStroke = TryResolveUiElement(diag, strokeHandle, "BackgroundStroke");
-        auto trayFrame = (trayHandle != 0) ? TryResolveUiElement(diag, trayHandle, "SystemTrayFrame") : nullptr;
+        winrt::Windows::UI::Core::CoreDispatcher sharedDispatcher{nullptr};
+        slots_.clear();
+        std::unordered_set<std::uint64_t> resolvedKeys;
 
-        auto dispatcher = bgControl.Dispatcher();
-        if (!dispatcher) {
-            TapLogger::Instance().Error("BackgroundControl.Dispatcher() returned null.");
+        for (const auto& [rootHandle, sub] : subtreesByRoot) {
+            Microsoft::WRL::ComPtr<::IInspectable> rootInsp;
+            const HRESULT hrRoot = diag->GetIInspectableFromHandle(rootHandle, rootInsp.GetAddressOf());
+            if (FAILED(hrRoot) || !rootInsp) {
+                log.Warn("Failed to resolve DesktopWindowXamlSource root handle: " + TapLogger::FormatHResult(hrRoot));
+                continue;
+            }
+
+            Microsoft::WRL::ComPtr<IDesktopWindowXamlSourceNative> dwxsNative;
+            const HRESULT hrNative = rootInsp.As(&dwxsNative);
+            if (FAILED(hrNative) || !dwxsNative) {
+                log.Warn("Root handle does not implement IDesktopWindowXamlSourceNative: " + TapLogger::FormatHResult(hrNative));
+                continue;
+            }
+
+            HWND islandHwnd = nullptr;
+            const HRESULT hrHwnd = dwxsNative->get_WindowHandle(&islandHwnd);
+            if (FAILED(hrHwnd) || islandHwnd == nullptr) {
+                log.Warn("IDesktopWindowXamlSourceNative::get_WindowHandle failed: " + TapLogger::FormatHResult(hrHwnd));
+                continue;
+            }
+
+            HWND parentTaskbarHwnd = ::GetParent(islandHwnd);
+            if (parentTaskbarHwnd == nullptr) {
+                log.Warn("DesktopWindowContentBridge has null parent HWND; skipping subtree.");
+                continue;
+            }
+
+            wchar_t clsBuf[64]{};
+            if (::GetClassNameW(parentTaskbarHwnd, clsBuf, 64) <= 0) {
+                continue;
+            }
+            const std::wstring clsName(clsBuf);
+            const bool isPrimary = (clsName == L"Shell_TrayWnd");
+            const bool isSecondary = (clsName == L"Shell_SecondaryTrayWnd");
+            if (!isPrimary && !isSecondary) {
+                continue;
+            }
+
+            auto bgControl = TryResolveUiElement(diag, sub.bgControlHandle, "BackgroundControl");
+            if (!bgControl) {
+                continue;
+            }
+            auto bgFill = TryResolveUiElement(diag, sub.bgFillHandle, "BackgroundFill");
+            auto bgStroke = TryResolveUiElement(diag, sub.bgStrokeHandle, "BackgroundStroke");
+            auto trayFrame = (sub.trayFrameHandle != 0)
+                ? TryResolveUiElement(diag, sub.trayFrameHandle, "SystemTrayFrame")
+                : nullptr;
+
+            auto dispatcher = bgControl.Dispatcher();
+            if (!dispatcher) {
+                log.Error("BackgroundControl.Dispatcher() returned null for taskbar slot.");
+                continue;
+            }
+            if (!sharedDispatcher) {
+                sharedDispatcher = dispatcher;
+            }
+
+            const std::uint64_t taskbarKey =
+                static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(parentTaskbarHwnd));
+
+            TaskbarSlot slot{};
+            slot.taskbarHwnd = taskbarKey;
+            slot.isPrimary = isPrimary;
+            slot.backgroundControl = std::move(bgControl);
+            slot.backgroundFill = std::move(bgFill);
+            slot.backgroundStroke = std::move(bgStroke);
+            slot.systemTrayFrame = std::move(trayFrame);
+
+            slots_[taskbarKey] = std::move(slot);
+            resolvedKeys.insert(taskbarKey);
+
+            std::ostringstream pairMsg;
+            pairMsg << "Paired XAML subtree root=0x" << std::hex << rootHandle
+                    << " -> bridge=0x" << reinterpret_cast<std::uintptr_t>(islandHwnd)
+                    << " -> " << (isPrimary ? "Shell_TrayWnd" : "Shell_SecondaryTrayWnd")
+                    << " HWND=0x" << taskbarKey
+                    << " (BG=0x" << sub.bgControlHandle
+                    << ", Fill=0x" << sub.bgFillHandle
+                    << ", Stroke=0x" << sub.bgStrokeHandle
+                    << ", Tray=0x" << sub.trayFrameHandle << ")";
+            log.Info(pairMsg.str());
+        }
+
+        if (slots_.empty() || !sharedDispatcher) {
+            log.Warn("No valid Shell_TrayWnd / Shell_SecondaryTrayWnd XAML slots paired.");
             return false;
         }
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            backgroundControl_ = bgControl;
-            backgroundFill_ = bgFill;
-            backgroundStroke_ = bgStroke;
-            systemTrayFrame_ = trayFrame;
-            taskbarDispatcher_ = dispatcher;
+            taskbarDispatcher_ = sharedDispatcher;
+            readySlotKeys_ = std::move(resolvedKeys);
         }
 
-        TapLogger::Instance().Info("Resolved taskbar XAML targets & CoreDispatcher cleanly outside callback.");
+        log.Info("Resolved & paired " + std::to_string(slots_.size()) + " taskbar XAML slot(s) cleanly outside callback.");
         return true;
     } catch (const winrt::hresult_error& ex) {
         TapLogger::Instance().Error(
@@ -520,8 +637,8 @@ void VisualTreeTap::StartPersistentPipeServerThread() noexcept {
             PIPE_ACCESS_DUPLEX,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
             1,
-            4096,
-            4096,
+            8192,
+            8192,
             0,
             nullptr
         ));
@@ -533,7 +650,7 @@ void VisualTreeTap::StartPersistentPipeServerThread() noexcept {
             return;
         }
 
-        log.Info("Persistent dormant TAP pipe server listening on " + TapLogger::WideToUtf8(pipeName));
+        log.Info("Persistent dormant TAP V2 pipe server listening on " + TapLogger::WideToUtf8(pipeName));
 
         while (!selfKeepAlive->shutdownRequested_.load()) {
             const BOOL connected = ::ConnectNamedPipe(pipe.Get(), nullptr);
@@ -546,7 +663,7 @@ void VisualTreeTap::StartPersistentPipeServerThread() noexcept {
                 }
             }
 
-            log.Info("Tintide host connected to persistent TAP pipe server.");
+            log.Info("Tintide host connected to persistent TAP V2 pipe server.");
             std::uint64_t currentSessionGen = 0;
 
             while (!selfKeepAlive->shutdownRequested_.load()) {
@@ -555,7 +672,7 @@ void VisualTreeTap::StartPersistentPipeServerThread() noexcept {
                     if (currentSessionGen != 0) {
                         LARGE_INTEGER qpc{};
                         ::QueryPerformanceCounter(&qpc);
-                        log.Warn("Host pipe disconnected unexpectedly; triggering immediate taskbar recovery.");
+                        log.Warn("Host pipe disconnected unexpectedly; triggering immediate all-taskbar recovery.");
                         selfKeepAlive->watchdog_.Stop();
                         selfKeepAlive->RestoreSessionAsync(currentSessionGen, "pipe-closed", qpc.QuadPart, false);
                         currentSessionGen = 0;
@@ -582,18 +699,41 @@ void VisualTreeTap::StartPersistentPipeServerThread() noexcept {
                         << " -> " << (match ? "MATCH (instant reconnect)" : "MISMATCH (upgrade required)");
                     log.Info(oss.str());
                 } else if (msg.command == TapCommand::MountSurface) {
-                    if (currentSessionGen != 0) {
-                        selfKeepAlive->watchdog_.Stop();
-                    }
-                    const std::uint64_t gen = selfKeepAlive->nextSessionGen_.fetch_add(1) + 1;
-                    selfKeepAlive->activeSessionGen_.store(gen);
-                    currentSessionGen = gen;
+                    UniqueHandle surfHandle(reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(msg.surfaceHandleValue)));
+                    UniqueHandle procHandle(reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(msg.hostProcessHandleValue)));
+                    const std::uint64_t targetHwnd = msg.targetTaskbarHwnd;
 
-                    HANDLE surfHandle = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(msg.surfaceHandleValue));
-                    HANDLE procHandle = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(msg.hostProcessHandleValue));
+                    bool slotReady = false;
+                    {
+                        std::lock_guard<std::mutex> lock(selfKeepAlive->mutex_);
+                        slotReady = (targetHwnd != 0) && (selfKeepAlive->readySlotKeys_.count(targetHwnd) > 0);
+                    }
+
+                    TapReply reply{};
+                    reply.magic = kTapMessageMagic;
+                    reply.dllHash = selfKeepAlive->dllHash_;
+
+                    if (!slotReady || !surfHandle) {
+                        std::ostringstream warnMsg;
+                        warnMsg << "MountSurface rejected (NotReady): targetHwnd=0x" << std::hex << targetHwnd
+                                << " slotReady=" << std::dec << (slotReady ? 1 : 0)
+                                << " hasSurface=" << (surfHandle ? 1 : 0);
+                        log.Warn(warnMsg.str());
+                        reply.status = TapStatus::NotReady;
+                        WriteExactBytes(pipe.Get(), &reply, static_cast<DWORD>(sizeof(reply)));
+                        continue;
+                    }
+
+                    if (currentSessionGen == 0) {
+                        const std::uint64_t gen = selfKeepAlive->nextSessionGen_.fetch_add(1) + 1;
+                        selfKeepAlive->activeSessionGen_.store(gen);
+                        currentSessionGen = gen;
+                    }
+                    const std::uint64_t gen = currentSessionGen;
 
                     std::ostringstream oss;
-                    oss << "Received MountSurface (gen=" << gen << "): surface=0x" << std::hex << msg.surfaceHandleValue
+                    oss << "Received MountSurface (gen=" << gen << ", taskbar=0x" << std::hex << targetHwnd
+                        << "): surface=0x" << msg.surfaceHandleValue
                         << " hostProc=0x" << msg.hostProcessHandleValue
                         << std::dec << " logical=" << msg.logicalWidth << "x" << msg.logicalHeight
                         << " visible=" << msg.visible;
@@ -601,42 +741,59 @@ void VisualTreeTap::StartPersistentPipeServerThread() noexcept {
 
                     {
                         std::lock_guard<std::mutex> lock(selfKeepAlive->mutex_);
-                        selfKeepAlive->pendingSurfaceHandle_.Reset(surfHandle);
-                        selfKeepAlive->requestedLogicalWidth_ = msg.logicalWidth;
-                        selfKeepAlive->requestedLogicalHeight_ = msg.logicalHeight;
-                        selfKeepAlive->desiredVisible_ = (msg.visible != 0);
+                        PendingMount pm{};
+                        pm.surfaceHandle = std::move(surfHandle);
+                        pm.logicalWidth = msg.logicalWidth;
+                        pm.logicalHeight = msg.logicalHeight;
+                        pm.visible = (msg.visible != 0);
+                        selfKeepAlive->pendingMounts_[targetHwnd] = std::move(pm);
+                        selfKeepAlive->desiredGlobalVisible_ = (msg.visible != 0);
                     }
 
-                    if (procHandle != nullptr) {
+                    if (procHandle) {
+                        selfKeepAlive->watchdog_.Stop();
                         winrt::com_ptr<VisualTreeTap> wdKeepAlive = selfKeepAlive;
                         selfKeepAlive->watchdog_.Start(
-                            UniqueHandle(procHandle),
+                            std::move(procHandle),
                             [wdKeepAlive, gen](std::int64_t triggerQpc) {
                                 wdKeepAlive->RestoreSessionAsync(gen, "watchdog-host-exited", triggerQpc, false);
                             }
                         );
                     }
 
-                    selfKeepAlive->DispatchMountOnUiThread(gen);
+                    selfKeepAlive->DispatchMountOnUiThread(gen, targetHwnd);
 
+                    reply.status = TapStatus::Ok;
+                    WriteExactBytes(pipe.Get(), &reply, static_cast<DWORD>(sizeof(reply)));
+                } else if (msg.command == TapCommand::UnmountSurface) {
+                    const std::uint64_t targetHwnd = msg.targetTaskbarHwnd;
+                    winrt::Windows::UI::Core::CoreDispatcher dispatcher{nullptr};
+                    {
+                        std::lock_guard<std::mutex> lock(selfKeepAlive->mutex_);
+                        selfKeepAlive->pendingMounts_.erase(targetHwnd);
+                        dispatcher = selfKeepAlive->taskbarDispatcher_;
+                    }
+                    if (dispatcher && targetHwnd != 0) {
+                        dispatcher.RunAsync(
+                            winrt::Windows::UI::Core::CoreDispatcherPriority::Normal,
+                            winrt::Windows::UI::Core::DispatchedHandler([selfKeepAlive, targetHwnd]() {
+                                selfKeepAlive->UnmountSlotOnUiThread(targetHwnd);
+                            })
+                        );
+                    }
                     TapReply reply{};
                     reply.magic = kTapMessageMagic;
                     reply.status = TapStatus::Ok;
                     reply.dllHash = selfKeepAlive->dllHash_;
                     WriteExactBytes(pipe.Get(), &reply, static_cast<DWORD>(sizeof(reply)));
                 } else if (msg.command == TapCommand::SyncSize) {
+                    const std::uint64_t targetHwnd = msg.targetTaskbarHwnd;
                     winrt::Windows::UI::Core::CoreDispatcher dispatcher{nullptr};
                     bool hasTarget = false;
                     {
                         std::lock_guard<std::mutex> lock(selfKeepAlive->mutex_);
                         dispatcher = selfKeepAlive->taskbarDispatcher_;
-                        hasTarget = static_cast<bool>(selfKeepAlive->backgroundControl_);
-                        if (msg.logicalWidth > 0.0f) {
-                            selfKeepAlive->requestedLogicalWidth_ = msg.logicalWidth;
-                        }
-                        if (msg.logicalHeight > 0.0f) {
-                            selfKeepAlive->requestedLogicalHeight_ = msg.logicalHeight;
-                        }
+                        hasTarget = (targetHwnd != 0) && (selfKeepAlive->readySlotKeys_.count(targetHwnd) > 0);
                     }
 
                     const bool sessionActive =
@@ -650,15 +807,18 @@ void VisualTreeTap::StartPersistentPipeServerThread() noexcept {
 
                     if (!sessionActive || !dispatcher || !hasTarget) {
                         reply.status = TapStatus::NotReady;
-                        log.Warn("SyncSize requested but TAP session/target is not ready; reporting NotReady.");
+                        std::ostringstream warnMsg;
+                        warnMsg << "SyncSize requested for taskbar=0x" << std::hex << targetHwnd
+                                << " but TAP session/slot is not ready; reporting NotReady.";
+                        log.Warn(warnMsg.str());
                     } else {
                         const std::uint64_t gen = currentSessionGen;
                         const float fallbackW = msg.logicalWidth;
                         const float fallbackH = msg.logicalHeight;
                         dispatcher.RunAsync(
                             winrt::Windows::UI::Core::CoreDispatcherPriority::Normal,
-                            winrt::Windows::UI::Core::DispatchedHandler([selfKeepAlive, gen, fallbackW, fallbackH]() {
-                                selfKeepAlive->SyncSpriteSizeOnUiThread(gen, fallbackW, fallbackH);
+                            winrt::Windows::UI::Core::DispatchedHandler([selfKeepAlive, gen, targetHwnd, fallbackW, fallbackH]() {
+                                selfKeepAlive->SyncSpriteSizeOnUiThread(gen, targetHwnd, fallbackW, fallbackH);
                             })
                         );
                         reply.status = TapStatus::Ok;
@@ -666,17 +826,20 @@ void VisualTreeTap::StartPersistentPipeServerThread() noexcept {
                     WriteExactBytes(pipe.Get(), &reply, static_cast<DWORD>(sizeof(reply)));
                 } else if (msg.command == TapCommand::SetVisible) {
                     const bool visible = (msg.visible != 0);
+                    const std::uint64_t targetHwnd = msg.targetTaskbarHwnd;
                     winrt::Windows::UI::Core::CoreDispatcher dispatcher{nullptr};
                     {
                         std::lock_guard<std::mutex> lock(selfKeepAlive->mutex_);
-                        selfKeepAlive->desiredVisible_ = visible;
+                        if (targetHwnd == 0) {
+                            selfKeepAlive->desiredGlobalVisible_ = visible;
+                        }
                         dispatcher = selfKeepAlive->taskbarDispatcher_;
                     }
                     if (dispatcher) {
                         dispatcher.RunAsync(
                             winrt::Windows::UI::Core::CoreDispatcherPriority::Normal,
-                            winrt::Windows::UI::Core::DispatchedHandler([selfKeepAlive, visible]() {
-                                selfKeepAlive->SetVisualVisibleOnUiThread(visible);
+                            winrt::Windows::UI::Core::DispatchedHandler([selfKeepAlive, visible, targetHwnd]() {
+                                selfKeepAlive->SetVisualVisibleOnUiThread(visible, targetHwnd);
                             })
                         );
                     }
@@ -688,18 +851,21 @@ void VisualTreeTap::StartPersistentPipeServerThread() noexcept {
                 } else if (msg.command == TapCommand::SetTrayShadow) {
                     const bool enabled = (msg.visible != 0);
                     const bool lightTheme = (msg.reserved != 0);
+                    const std::uint64_t targetHwnd = msg.targetTaskbarHwnd;
                     winrt::Windows::UI::Core::CoreDispatcher dispatcher{nullptr};
                     {
                         std::lock_guard<std::mutex> lock(selfKeepAlive->mutex_);
-                        selfKeepAlive->desiredTrayShadow_ = enabled;
-                        selfKeepAlive->desiredTrayShadowLightTheme_ = lightTheme;
+                        if (targetHwnd == 0) {
+                            selfKeepAlive->desiredTrayShadow_ = enabled;
+                            selfKeepAlive->desiredTrayShadowLightTheme_ = lightTheme;
+                        }
                         dispatcher = selfKeepAlive->taskbarDispatcher_;
                     }
                     if (dispatcher) {
                         dispatcher.RunAsync(
                             winrt::Windows::UI::Core::CoreDispatcherPriority::Normal,
-                            winrt::Windows::UI::Core::DispatchedHandler([selfKeepAlive, enabled, lightTheme]() {
-                                selfKeepAlive->SetTrayShadowOnUiThread(enabled, lightTheme);
+                            winrt::Windows::UI::Core::DispatchedHandler([selfKeepAlive, enabled, lightTheme, targetHwnd]() {
+                                selfKeepAlive->SetTrayShadowOnUiThread(enabled, lightTheme, targetHwnd);
                             })
                         );
                     }
@@ -711,7 +877,7 @@ void VisualTreeTap::StartPersistentPipeServerThread() noexcept {
                 } else if (msg.command == TapCommand::Detach) {
                     LARGE_INTEGER qpc{};
                     ::QueryPerformanceCounter(&qpc);
-                    log.Info("Received graceful Detach; restoring native taskbar and returning to dormant sleep.");
+                    log.Info("Received graceful Detach; restoring all native taskbars and returning to dormant sleep.");
                     selfKeepAlive->watchdog_.Stop();
                     if (currentSessionGen != 0) {
                         selfKeepAlive->RestoreSessionAsync(currentSessionGen, "host-detach", qpc.QuadPart, false);
@@ -726,7 +892,7 @@ void VisualTreeTap::StartPersistentPipeServerThread() noexcept {
                 } else if (msg.command == TapCommand::ShutdownTap) {
                     LARGE_INTEGER qpc{};
                     ::QueryPerformanceCounter(&qpc);
-                    log.Info("Received ShutdownTap (DLL upgrade); restoring taskbar and stopping pipe server.");
+                    log.Info("Received ShutdownTap (DLL upgrade); restoring all taskbars and stopping pipe server.");
                     selfKeepAlive->shutdownRequested_.store(true);
                     selfKeepAlive->watchdog_.Stop();
                     const std::uint64_t genToStop = (currentSessionGen != 0)
@@ -749,11 +915,11 @@ void VisualTreeTap::StartPersistentPipeServerThread() noexcept {
             ::DisconnectNamedPipe(pipe.Get());
         }
 
-        log.Info("Persistent TAP pipe server stopped cleanly.");
+        log.Info("Persistent TAP V2 pipe server stopped cleanly.");
     }).detach();
 }
 
-void VisualTreeTap::DispatchMountOnUiThread(std::uint64_t sessionGen) noexcept {
+void VisualTreeTap::DispatchMountOnUiThread(std::uint64_t sessionGen, std::uint64_t targetHwnd) noexcept {
     winrt::Windows::UI::Core::CoreDispatcher dispatcher{nullptr};
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -768,66 +934,62 @@ void VisualTreeTap::DispatchMountOnUiThread(std::uint64_t sessionGen) noexcept {
     selfKeepAlive.copy_from(this);
     dispatcher.RunAsync(
         winrt::Windows::UI::Core::CoreDispatcherPriority::Normal,
-        winrt::Windows::UI::Core::DispatchedHandler([selfKeepAlive, sessionGen]() {
-            selfKeepAlive->MountSurfaceOnUiThread(sessionGen);
+        winrt::Windows::UI::Core::DispatchedHandler([selfKeepAlive, sessionGen, targetHwnd]() {
+            selfKeepAlive->MountSurfaceOnUiThread(sessionGen, targetHwnd);
         })
     );
 }
 
-void VisualTreeTap::MountSurfaceOnUiThread(std::uint64_t sessionGen) noexcept {
+void VisualTreeTap::MountSurfaceOnUiThread(std::uint64_t sessionGen, std::uint64_t targetHwnd) noexcept {
     try {
         if (activeSessionGen_.load() != sessionGen || shutdownRequested_.load()) {
             return;
         }
 
         auto& log = TapLogger::Instance();
-        winrt::Windows::UI::Xaml::UIElement bgControl{nullptr};
-        winrt::Windows::UI::Xaml::UIElement bgFill{nullptr};
-        winrt::Windows::UI::Xaml::UIElement bgStroke{nullptr};
-        UniqueHandle consumedSurface;
-        float fallbackW = 0.0f;
-        float fallbackH = 0.0f;
-        bool visible = true;
+        PendingMount pm{};
         bool shadowEnabled = false;
         bool shadowLightTheme = false;
-
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            bgControl = backgroundControl_;
-            bgFill = backgroundFill_;
-            bgStroke = backgroundStroke_;
-            consumedSurface = std::move(pendingSurfaceHandle_);
-            fallbackW = requestedLogicalWidth_;
-            fallbackH = requestedLogicalHeight_;
-            visible = desiredVisible_;
+            auto pmIt = pendingMounts_.find(targetHwnd);
+            if (pmIt == pendingMounts_.end()) {
+                return;
+            }
+            pm = std::move(pmIt->second);
+            pendingMounts_.erase(pmIt);
             shadowEnabled = desiredTrayShadow_;
             shadowLightTheme = desiredTrayShadowLightTheme_;
         }
 
-        if (!bgControl || !consumedSurface) {
-            log.Warn("MountSurfaceOnUiThread: missing BackgroundControl or surface handle.");
+        auto slotIt = slots_.find(targetHwnd);
+        if (slotIt == slots_.end() || slotIt->second.unloaded || !slotIt->second.backgroundControl || !pm.surfaceHandle) {
+            std::ostringstream warnMsg;
+            warnMsg << "MountSurfaceOnUiThread: missing/unloaded slot or surface handle for taskbar=0x"
+                    << std::hex << targetHwnd;
+            log.Warn(warnMsg.str());
             return;
         }
 
+        TaskbarSlot& slot = slotIt->second;
+
         // Save original Fill/Stroke state once before hiding.
-        if (bgFill && !savedFillState_) {
-            originalFillVisibility_ = bgFill.Visibility();
-            originalFillOpacity_ = bgFill.Opacity();
-            savedFillState_ = true;
-            bgFill.Opacity(0.0);
-            bgFill.Visibility(winrt::Windows::UI::Xaml::Visibility::Collapsed);
-            log.Info("Hid native BackgroundFill.");
+        if (slot.backgroundFill && !slot.savedFillState) {
+            slot.originalFillVisibility = slot.backgroundFill.Visibility();
+            slot.originalFillOpacity = slot.backgroundFill.Opacity();
+            slot.savedFillState = true;
+            slot.backgroundFill.Opacity(0.0);
+            slot.backgroundFill.Visibility(winrt::Windows::UI::Xaml::Visibility::Collapsed);
         }
-        if (bgStroke && !savedStrokeState_) {
-            originalStrokeVisibility_ = bgStroke.Visibility();
-            originalStrokeOpacity_ = bgStroke.Opacity();
-            savedStrokeState_ = true;
-            bgStroke.Opacity(0.0);
-            bgStroke.Visibility(winrt::Windows::UI::Xaml::Visibility::Collapsed);
-            log.Info("Hid native BackgroundStroke (1px top line).");
+        if (slot.backgroundStroke && !slot.savedStrokeState) {
+            slot.originalStrokeVisibility = slot.backgroundStroke.Visibility();
+            slot.originalStrokeOpacity = slot.backgroundStroke.Opacity();
+            slot.savedStrokeState = true;
+            slot.backgroundStroke.Opacity(0.0);
+            slot.backgroundStroke.Visibility(winrt::Windows::UI::Xaml::Visibility::Collapsed);
         }
 
-        auto hostVisual = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(bgControl);
+        auto hostVisual = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(slot.backgroundControl);
         auto compositor = hostVisual.Compositor();
 
         Microsoft::WRL::ComPtr<::IInspectable> compInsp;
@@ -843,7 +1005,7 @@ void VisualTreeTap::MountSurfaceOnUiThread(std::uint64_t sessionGen) noexcept {
         }
 
         Microsoft::WRL::ComPtr<ABI::Windows::UI::Composition::ICompositionSurface> abiSurface;
-        const HRESULT hrSurf = interop->CreateCompositionSurfaceForHandle(consumedSurface.Get(), abiSurface.GetAddressOf());
+        const HRESULT hrSurf = interop->CreateCompositionSurfaceForHandle(pm.surfaceHandle.Get(), abiSurface.GetAddressOf());
         if (FAILED(hrSurf) || !abiSurface) {
             log.Error("CreateCompositionSurfaceForHandle failed -> " + TapLogger::FormatHResult(hrSurf));
             return;
@@ -855,9 +1017,9 @@ void VisualTreeTap::MountSurfaceOnUiThread(std::uint64_t sessionGen) noexcept {
         auto brush = compositor.CreateSurfaceBrush(surface);
         brush.Stretch(winrt::Windows::UI::Composition::CompositionStretch::Fill);
 
-        float targetW = fallbackW;
-        float targetH = fallbackH;
-        auto fe = bgControl.try_as<winrt::Windows::UI::Xaml::FrameworkElement>();
+        float targetW = pm.logicalWidth;
+        float targetH = pm.logicalHeight;
+        auto fe = slot.backgroundControl.try_as<winrt::Windows::UI::Xaml::FrameworkElement>();
         if (fe) {
             if (fe.ActualWidth() > 0.0) {
                 targetW = static_cast<float>(fe.ActualWidth());
@@ -874,30 +1036,36 @@ void VisualTreeTap::MountSurfaceOnUiThread(std::uint64_t sessionGen) noexcept {
         sprite.RelativeSizeAdjustment(winrt::Windows::Foundation::Numerics::float2{0.0f, 0.0f});
         sprite.Size(winrt::Windows::Foundation::Numerics::float2{targetW, targetH});
         sprite.Offset(winrt::Windows::Foundation::Numerics::float3{0.0f, 0.0f, 0.0f});
-        sprite.IsVisible(visible);
+        sprite.IsVisible(pm.visible);
 
         if (fe) {
-            if (hasSizeChangedToken_) {
-                fe.SizeChanged(sizeChangedToken_);
-                hasSizeChangedToken_ = false;
+            if (slot.hasSizeChangedToken) {
+                fe.SizeChanged(slot.sizeChangedToken);
+                slot.hasSizeChangedToken = false;
+            }
+            if (slot.hasUnloadedToken) {
+                fe.Unloaded(slot.unloadedToken);
+                slot.hasUnloadedToken = false;
             }
             winrt::com_ptr<VisualTreeTap> selfKeepAlive;
             selfKeepAlive.copy_from(this);
-            sizeChangedToken_ = fe.SizeChanged(
-                [selfKeepAlive](
+            slot.sizeChangedToken = fe.SizeChanged(
+                [selfKeepAlive, targetHwnd](
                     const winrt::Windows::Foundation::IInspectable&,
                     const winrt::Windows::UI::Xaml::SizeChangedEventArgs& args
                 ) {
-                    if (selfKeepAlive->mountedSprite_) {
+                    auto it = selfKeepAlive->slots_.find(targetHwnd);
+                    if (it != selfKeepAlive->slots_.end() && !it->second.unloaded && it->second.mountedSprite) {
                         const auto sz = args.NewSize();
                         if (sz.Width > 0.0f && sz.Height > 0.0f) {
-                            const auto prev = selfKeepAlive->mountedSprite_.Size();
+                            const auto prev = it->second.mountedSprite.Size();
                             if (std::fabs(prev.x - sz.Width) > 0.25f || std::fabs(prev.y - sz.Height) > 0.25f) {
-                                selfKeepAlive->mountedSprite_.Size(
+                                it->second.mountedSprite.Size(
                                     winrt::Windows::Foundation::Numerics::float2{sz.Width, sz.Height}
                                 );
                                 std::ostringstream oss;
-                                oss << "FrameworkElement.SizeChanged synced SpriteVisual: "
+                                oss << "FrameworkElement.SizeChanged synced taskbar=0x" << std::hex << targetHwnd
+                                    << std::dec << " SpriteVisual: "
                                     << prev.x << "x" << prev.y << " -> " << sz.Width << "x" << sz.Height;
                                 TapLogger::Instance().Info(oss.str());
                             }
@@ -905,58 +1073,88 @@ void VisualTreeTap::MountSurfaceOnUiThread(std::uint64_t sessionGen) noexcept {
                     }
                 }
             );
-            hasSizeChangedToken_ = true;
+            slot.hasSizeChangedToken = true;
+
+            slot.unloadedToken = fe.Unloaded(
+                [selfKeepAlive, targetHwnd](
+                    const winrt::Windows::Foundation::IInspectable&,
+                    const winrt::Windows::UI::Xaml::RoutedEventArgs&
+                ) {
+                    std::ostringstream oss;
+                    oss << "Taskbar BackgroundControl.Unloaded fired for taskbar=0x" << std::hex << targetHwnd
+                        << "; clearing slot safely to prevent dangling WinRT references.";
+                    TapLogger::Instance().Warn(oss.str());
+                    {
+                        std::lock_guard<std::mutex> lock(selfKeepAlive->mutex_);
+                        selfKeepAlive->readySlotKeys_.erase(targetHwnd);
+                        selfKeepAlive->pendingMounts_.erase(targetHwnd);
+                    }
+                    auto it = selfKeepAlive->slots_.find(targetHwnd);
+                    if (it != selfKeepAlive->slots_.end()) {
+                        it->second.unloaded = true;
+                        selfKeepAlive->RestoreSlotOnUiThread(it->second, true);
+                    }
+                }
+            );
+            slot.hasUnloadedToken = true;
         }
 
         auto rootContainer = compositor.CreateContainerVisual();
         rootContainer.Children().InsertAtBottom(sprite);
 
         auto shadowContainer = compositor.CreateContainerVisual();
-        shadowContainer.IsVisible(visible && shadowEnabled);
+        shadowContainer.IsVisible(pm.visible && shadowEnabled);
         rootContainer.Children().InsertAtTop(shadowContainer);
 
-        winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::SetElementChildVisual(bgControl, rootContainer);
+        winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::SetElementChildVisual(slot.backgroundControl, rootContainer);
 
-        mountedSurface_ = surface;
-        mountedBrush_ = brush;
-        mountedSprite_ = sprite;
-        rootContainer_ = rootContainer;
-        trayShadowContainer_ = shadowContainer;
-        isMounted_ = true;
-        trayShadowEnabled_ = shadowEnabled;
-        trayShadowLightTheme_ = shadowLightTheme;
-        lastTrayShadowSignature_ = 0;
+        slot.mountedSurface = surface;
+        slot.mountedBrush = brush;
+        slot.mountedSprite = sprite;
+        slot.rootContainer = rootContainer;
+        slot.trayShadowContainer = shadowContainer;
+        slot.isMounted = true;
+        slot.desiredVisible = pm.visible;
+        slot.trayShadowEnabled = shadowEnabled;
+        slot.trayShadowLightTheme = shadowLightTheme;
+        slot.lastTrayShadowSignature = 0;
 
-        if (systemTrayFrame_) {
-            if (auto trayFe = systemTrayFrame_.try_as<winrt::Windows::UI::Xaml::FrameworkElement>()) {
-                if (hasTrayLayoutUpdatedToken_) {
-                    trayFe.LayoutUpdated(trayLayoutUpdatedToken_);
-                    hasTrayLayoutUpdatedToken_ = false;
+        if (slot.systemTrayFrame) {
+            if (auto trayFe = slot.systemTrayFrame.try_as<winrt::Windows::UI::Xaml::FrameworkElement>()) {
+                if (slot.hasTrayLayoutUpdatedToken) {
+                    trayFe.LayoutUpdated(slot.trayLayoutUpdatedToken);
+                    slot.hasTrayLayoutUpdatedToken = false;
                 }
                 winrt::com_ptr<VisualTreeTap> selfKeepAlive;
                 selfKeepAlive.copy_from(this);
-                trayLayoutUpdatedToken_ = trayFe.LayoutUpdated(
-                    [selfKeepAlive](
+                slot.trayLayoutUpdatedToken = trayFe.LayoutUpdated(
+                    [selfKeepAlive, targetHwnd](
                         const winrt::Windows::Foundation::IInspectable&,
                         const winrt::Windows::Foundation::IInspectable&
                     ) {
-                        if (selfKeepAlive->isMounted_ && selfKeepAlive->trayShadowEnabled_) {
-                            selfKeepAlive->RebuildTrayShadowsOnUiThread(false);
+                        auto it = selfKeepAlive->slots_.find(targetHwnd);
+                        if (it != selfKeepAlive->slots_.end() &&
+                            !it->second.unloaded &&
+                            it->second.isMounted &&
+                            it->second.trayShadowEnabled) {
+                            selfKeepAlive->RebuildTrayShadowsForSlotOnUiThread(it->second, false);
                         }
                     }
                 );
-                hasTrayLayoutUpdatedToken_ = true;
+                slot.hasTrayLayoutUpdatedToken = true;
             }
         }
 
-        if (trayShadowEnabled_) {
-            RebuildTrayShadowsOnUiThread(true);
+        if (slot.trayShadowEnabled) {
+            RebuildTrayShadowsForSlotOnUiThread(slot, true);
         }
 
         const auto hvSize = hostVisual.Size();
         std::ostringstream oss;
-        oss << "Mounted cross-process SpriteVisual (gen=" << sessionGen
-            << ", visible=" << (visible ? "true" : "false")
+        oss << "Mounted cross-process SpriteVisual for taskbar=0x" << std::hex << targetHwnd
+            << std::dec << (slot.isPrimary ? " [Primary]" : " [Secondary]")
+            << " (gen=" << sessionGen
+            << ", visible=" << (pm.visible ? "true" : "false")
             << ", spriteSize=" << targetW << "x" << targetH
             << ", hostVisualSize=" << hvSize.x << "x" << hvSize.y << ")";
         log.Info(oss.str());
@@ -970,8 +1168,20 @@ void VisualTreeTap::MountSurfaceOnUiThread(std::uint64_t sessionGen) noexcept {
     }
 }
 
+void VisualTreeTap::UnmountSlotOnUiThread(std::uint64_t targetHwnd) noexcept {
+    auto it = slots_.find(targetHwnd);
+    if (it == slots_.end()) {
+        return;
+    }
+    RestoreSlotOnUiThread(it->second, false);
+    std::ostringstream oss;
+    oss << "Unmounted & restored single taskbar slot 0x" << std::hex << targetHwnd;
+    TapLogger::Instance().Info(oss.str());
+}
+
 void VisualTreeTap::SyncSpriteSizeOnUiThread(
     std::uint64_t sessionGen,
+    std::uint64_t targetHwnd,
     float fallbackW,
     float fallbackH
 ) noexcept {
@@ -979,14 +1189,18 @@ void VisualTreeTap::SyncSpriteSizeOnUiThread(
         if (activeSessionGen_.load() != sessionGen || shutdownRequested_.load()) {
             return;
         }
-        if (!mountedSprite_ || !backgroundControl_) {
-            TapLogger::Instance().Warn("SyncSpriteSizeOnUiThread: mountedSprite_ or backgroundControl_ is null.");
+        auto it = slots_.find(targetHwnd);
+        if (it == slots_.end() || it->second.unloaded || !it->second.mountedSprite || !it->second.backgroundControl) {
+            std::ostringstream oss;
+            oss << "SyncSpriteSizeOnUiThread: slot 0x" << std::hex << targetHwnd << " is not mounted.";
+            TapLogger::Instance().Warn(oss.str());
             return;
         }
 
+        TaskbarSlot& slot = it->second;
         float targetW = fallbackW;
         float targetH = fallbackH;
-        if (auto fe = backgroundControl_.try_as<winrt::Windows::UI::Xaml::FrameworkElement>()) {
+        if (auto fe = slot.backgroundControl.try_as<winrt::Windows::UI::Xaml::FrameworkElement>()) {
             if (fe.ActualWidth() > 0.0) {
                 targetW = static_cast<float>(fe.ActualWidth());
             }
@@ -997,17 +1211,18 @@ void VisualTreeTap::SyncSpriteSizeOnUiThread(
         targetW = std::max(1.0f, targetW);
         targetH = std::max(1.0f, targetH);
 
-        const auto prev = mountedSprite_.Size();
+        const auto prev = slot.mountedSprite.Size();
         if (std::fabs(prev.x - targetW) > 0.25f || std::fabs(prev.y - targetH) > 0.25f) {
-            mountedSprite_.Size(winrt::Windows::Foundation::Numerics::float2{targetW, targetH});
+            slot.mountedSprite.Size(winrt::Windows::Foundation::Numerics::float2{targetW, targetH});
             std::ostringstream oss;
-            oss << "SyncSize updated SpriteVisual: " << prev.x << "x" << prev.y
+            oss << "SyncSize updated taskbar=0x" << std::hex << targetHwnd
+                << std::dec << " SpriteVisual: " << prev.x << "x" << prev.y
                 << " -> " << targetW << "x" << targetH
                 << " (hostHint=" << fallbackW << "x" << fallbackH << ")";
             TapLogger::Instance().Info(oss.str());
         }
-        if (trayShadowEnabled_) {
-            RebuildTrayShadowsOnUiThread(false);
+        if (slot.trayShadowEnabled) {
+            RebuildTrayShadowsForSlotOnUiThread(slot, false);
         }
     } catch (const winrt::hresult_error& ex) {
         TapLogger::Instance().Warn("SyncSpriteSizeOnUiThread exception: " + TapLogger::FormatHResult(ex.code()));
@@ -1016,13 +1231,30 @@ void VisualTreeTap::SyncSpriteSizeOnUiThread(
     }
 }
 
-void VisualTreeTap::SetVisualVisibleOnUiThread(bool visible) noexcept {
+void VisualTreeTap::SetVisualVisibleOnUiThread(bool visible, std::uint64_t targetHwnd) noexcept {
     try {
-        if (mountedSprite_) {
-            mountedSprite_.IsVisible(visible);
-        }
-        if (trayShadowContainer_) {
-            trayShadowContainer_.IsVisible(visible && trayShadowEnabled_);
+        auto applySlot = [&](TaskbarSlot& slot) {
+            if (slot.unloaded) {
+                return;
+            }
+            slot.desiredVisible = visible;
+            if (slot.mountedSprite) {
+                slot.mountedSprite.IsVisible(visible);
+            }
+            if (slot.trayShadowContainer) {
+                slot.trayShadowContainer.IsVisible(visible && slot.trayShadowEnabled);
+            }
+        };
+
+        if (targetHwnd == 0) {
+            for (auto& [key, slot] : slots_) {
+                applySlot(slot);
+            }
+        } else {
+            auto it = slots_.find(targetHwnd);
+            if (it != slots_.end()) {
+                applySlot(it->second);
+            }
         }
     } catch (const winrt::hresult_error& ex) {
         TapLogger::Instance().Warn("SetVisualVisibleOnUiThread exception: " + TapLogger::FormatHResult(ex.code()));
@@ -1031,36 +1263,49 @@ void VisualTreeTap::SetVisualVisibleOnUiThread(bool visible) noexcept {
     }
 }
 
-void VisualTreeTap::ClearTrayShadowsOnUiThread() noexcept {
+void VisualTreeTap::ClearTrayShadowsForSlotOnUiThread(TaskbarSlot& slot) noexcept {
     try {
-        if (trayShadowContainer_) {
-            trayShadowContainer_.Children().RemoveAll();
-            trayShadowContainer_.IsVisible(false);
+        if (slot.trayShadowContainer) {
+            slot.trayShadowContainer.Children().RemoveAll();
+            slot.trayShadowContainer.IsVisible(false);
         }
-        lastTrayShadowSignature_ = 0;
+        slot.lastTrayShadowSignature = 0;
     } catch (const winrt::hresult_error& ex) {
-        TapLogger::Instance().Warn("ClearTrayShadowsOnUiThread exception: " + TapLogger::FormatHResult(ex.code()));
+        TapLogger::Instance().Warn("ClearTrayShadowsForSlotOnUiThread exception: " + TapLogger::FormatHResult(ex.code()));
     } catch (...) {
-        TapLogger::Instance().Warn("ClearTrayShadowsOnUiThread unknown exception.");
+        TapLogger::Instance().Warn("ClearTrayShadowsForSlotOnUiThread unknown exception.");
     }
 }
 
-void VisualTreeTap::SetTrayShadowOnUiThread(bool enabled, bool lightTheme) noexcept {
+void VisualTreeTap::SetTrayShadowOnUiThread(bool enabled, bool lightTheme, std::uint64_t targetHwnd) noexcept {
     try {
-        const bool changed = (trayShadowEnabled_ != enabled) || (trayShadowLightTheme_ != lightTheme);
-        trayShadowEnabled_ = enabled;
-        trayShadowLightTheme_ = lightTheme;
-        if (!isMounted_ || !trayShadowContainer_) {
-            return;
-        }
-        if (!enabled) {
-            ClearTrayShadowsOnUiThread();
-            if (changed) {
-                TapLogger::Instance().Info("Tray shadows disabled and cleared.");
+        auto applySlot = [&](TaskbarSlot& slot) {
+            if (slot.unloaded) {
+                return;
             }
-            return;
+            const bool changed = (slot.trayShadowEnabled != enabled) || (slot.trayShadowLightTheme != lightTheme);
+            slot.trayShadowEnabled = enabled;
+            slot.trayShadowLightTheme = lightTheme;
+            if (!slot.isMounted || !slot.trayShadowContainer) {
+                return;
+            }
+            if (!enabled) {
+                ClearTrayShadowsForSlotOnUiThread(slot);
+                return;
+            }
+            RebuildTrayShadowsForSlotOnUiThread(slot, changed);
+        };
+
+        if (targetHwnd == 0) {
+            for (auto& [key, slot] : slots_) {
+                applySlot(slot);
+            }
+        } else {
+            auto it = slots_.find(targetHwnd);
+            if (it != slots_.end()) {
+                applySlot(it->second);
+            }
         }
-        RebuildTrayShadowsOnUiThread(changed);
     } catch (const winrt::hresult_error& ex) {
         TapLogger::Instance().Warn("SetTrayShadowOnUiThread exception: " + TapLogger::FormatHResult(ex.code()));
     } catch (...) {
@@ -1068,9 +1313,10 @@ void VisualTreeTap::SetTrayShadowOnUiThread(bool enabled, bool lightTheme) noexc
     }
 }
 
-void VisualTreeTap::RebuildTrayShadowsOnUiThread(bool forceRebuild) noexcept {
+void VisualTreeTap::RebuildTrayShadowsForSlotOnUiThread(TaskbarSlot& slot, bool forceRebuild) noexcept {
     try {
-        if (!isMounted_ || !trayShadowEnabled_ || !trayShadowContainer_ || !backgroundControl_ || !systemTrayFrame_) {
+        if (slot.unloaded || !slot.isMounted || !slot.trayShadowEnabled ||
+            !slot.trayShadowContainer || !slot.backgroundControl || !slot.systemTrayFrame) {
             return;
         }
 
@@ -1092,7 +1338,7 @@ void VisualTreeTap::RebuildTrayShadowsOnUiThread(bool forceRebuild) noexcept {
         };
         std::vector<WalkNode> stack;
         stack.reserve(64);
-        stack.push_back(WalkNode{systemTrayFrame_, 0});
+        stack.push_back(WalkNode{slot.systemTrayFrame, 0});
 
         int visited = 0;
         while (!stack.empty() && visited < 512) {
@@ -1112,7 +1358,6 @@ void VisualTreeTap::RebuildTrayShadowsOnUiThread(bool forceRebuild) noexcept {
             }
             if (auto fe = cur.obj.try_as<winrt::Windows::UI::Xaml::FrameworkElement>()) {
                 const auto name = fe.Name();
-                // AdaptiveTextBlock stacks Underlay / Base / AccentOverlay; shadow only Base to avoid triple-stacking.
                 if (name == L"Underlay" || name == L"AccentOverlay") {
                     continue;
                 }
@@ -1128,7 +1373,7 @@ void VisualTreeTap::RebuildTrayShadowsOnUiThread(bool forceRebuild) noexcept {
                     const float w = static_cast<float>(fe.ActualWidth());
                     const float h = static_cast<float>(fe.ActualHeight());
                     if (w >= 2.0f && h >= 2.0f && w <= 400.0f && h <= 120.0f) {
-                        const auto xform = uie.TransformToVisual(backgroundControl_);
+                        const auto xform = uie.TransformToVisual(slot.backgroundControl);
                         const auto pt = xform.TransformPoint(winrt::Windows::Foundation::Point{0.0f, 0.0f});
                         if (pt.X >= -16.0f && pt.Y >= -16.0f && pt.X < 16384.0f && pt.Y < 512.0f) {
                             ShadowTarget st{};
@@ -1154,13 +1399,12 @@ void VisualTreeTap::RebuildTrayShadowsOnUiThread(bool forceRebuild) noexcept {
             }
         }
 
-        // Compute fast layout signature so unchanged LayoutUpdated passes do zero Composition allocations.
         std::uint64_t sig = 14695981039346656037ull;
         auto mix = [&](std::uint64_t v) {
             sig ^= v;
             sig *= 1099511628211ull;
         };
-        mix(trayShadowLightTheme_ ? 1ull : 0ull);
+        mix(slot.trayShadowLightTheme ? 1ull : 0ull);
         mix(static_cast<std::uint64_t>(targets.size()));
         for (const auto& t : targets) {
             mix(static_cast<std::uint64_t>(t.textBlock ? 1 : 2));
@@ -1170,19 +1414,19 @@ void VisualTreeTap::RebuildTrayShadowsOnUiThread(bool forceRebuild) noexcept {
             mix(static_cast<std::uint64_t>(static_cast<std::int32_t>(std::lround(t.h * 2.0f))));
         }
 
-        if (!forceRebuild && sig == lastTrayShadowSignature_) {
+        if (!forceRebuild && sig == slot.lastTrayShadowSignature) {
             return;
         }
 
-        trayShadowContainer_.Children().RemoveAll();
-        auto compositor = trayShadowContainer_.Compositor();
+        slot.trayShadowContainer.Children().RemoveAll();
+        auto compositor = slot.trayShadowContainer.Compositor();
 
-        const winrt::Windows::UI::Color shadowColor = trayShadowLightTheme_
+        const winrt::Windows::UI::Color shadowColor = slot.trayShadowLightTheme
             ? winrt::Windows::UI::ColorHelper::FromArgb(255, 255, 255, 255)
             : winrt::Windows::UI::ColorHelper::FromArgb(255, 10, 14, 22);
-        const float blurRadius = trayShadowLightTheme_ ? 6.0f : 5.5f;
-        const float opacity = trayShadowLightTheme_ ? 0.78f : 0.62f;
-        const winrt::Windows::Foundation::Numerics::float3 offset = trayShadowLightTheme_
+        const float blurRadius = slot.trayShadowLightTheme ? 6.0f : 5.5f;
+        const float opacity = slot.trayShadowLightTheme ? 0.78f : 0.62f;
+        const winrt::Windows::Foundation::Numerics::float3 offset = slot.trayShadowLightTheme
             ? winrt::Windows::Foundation::Numerics::float3{0.0f, 0.0f, 0.0f}
             : winrt::Windows::Foundation::Numerics::float3{0.0f, 0.6f, 0.0f};
 
@@ -1210,7 +1454,7 @@ void VisualTreeTap::RebuildTrayShadowsOnUiThread(bool forceRebuild) noexcept {
             sv.Size(winrt::Windows::Foundation::Numerics::float2{t.w, t.h});
             sv.Offset(winrt::Windows::Foundation::Numerics::float3{t.x, t.y, 0.0f});
             sv.Shadow(shadow);
-            trayShadowContainer_.Children().InsertAtTop(sv);
+            slot.trayShadowContainer.Children().InsertAtTop(sv);
 
             if (t.textBlock) {
                 ++tbCount;
@@ -1219,24 +1463,78 @@ void VisualTreeTap::RebuildTrayShadowsOnUiThread(bool forceRebuild) noexcept {
             }
         }
 
-        bool hostVisible = true;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            hostVisible = desiredVisible_;
-        }
-        trayShadowContainer_.IsVisible(hostVisible && trayShadowEnabled_);
-        lastTrayShadowSignature_ = sig;
+        slot.trayShadowContainer.IsVisible(slot.desiredVisible && slot.trayShadowEnabled);
+        slot.lastTrayShadowSignature = sig;
 
         std::ostringstream oss;
-        oss << "Tray shadows rebuilt (total=" << (tbCount + imgCount)
+        oss << "Tray shadows rebuilt for taskbar=0x" << std::hex << slot.taskbarHwnd
+            << std::dec << " (total=" << (tbCount + imgCount)
             << ", textBlocks=" << tbCount
             << ", images=" << imgCount
-            << ", lightTheme=" << (trayShadowLightTheme_ ? 1 : 0) << ")";
+            << ", lightTheme=" << (slot.trayShadowLightTheme ? 1 : 0) << ")";
         TapLogger::Instance().Info(oss.str());
     } catch (const winrt::hresult_error& ex) {
-        TapLogger::Instance().Warn("RebuildTrayShadowsOnUiThread exception: " + TapLogger::FormatHResult(ex.code()));
+        TapLogger::Instance().Warn("RebuildTrayShadowsForSlotOnUiThread exception: " + TapLogger::FormatHResult(ex.code()));
     } catch (...) {
-        TapLogger::Instance().Warn("RebuildTrayShadowsOnUiThread unknown exception.");
+        TapLogger::Instance().Warn("RebuildTrayShadowsForSlotOnUiThread unknown exception.");
+    }
+}
+
+void VisualTreeTap::RestoreSlotOnUiThread(TaskbarSlot& slot, bool releaseTargets) noexcept {
+    try {
+        if (slot.systemTrayFrame && slot.hasTrayLayoutUpdatedToken) {
+            if (auto trayFe = slot.systemTrayFrame.try_as<winrt::Windows::UI::Xaml::FrameworkElement>()) {
+                trayFe.LayoutUpdated(slot.trayLayoutUpdatedToken);
+            }
+            slot.hasTrayLayoutUpdatedToken = false;
+        }
+        ClearTrayShadowsForSlotOnUiThread(slot);
+
+        if (slot.backgroundControl) {
+            if (auto fe = slot.backgroundControl.try_as<winrt::Windows::UI::Xaml::FrameworkElement>()) {
+                if (slot.hasSizeChangedToken) {
+                    fe.SizeChanged(slot.sizeChangedToken);
+                    slot.hasSizeChangedToken = false;
+                }
+                if (slot.hasUnloadedToken) {
+                    fe.Unloaded(slot.unloadedToken);
+                    slot.hasUnloadedToken = false;
+                }
+            }
+            winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::SetElementChildVisual(slot.backgroundControl, nullptr);
+        }
+        slot.trayShadowContainer = nullptr;
+        slot.rootContainer = nullptr;
+        slot.mountedSprite = nullptr;
+        slot.mountedBrush = nullptr;
+        slot.mountedSurface = nullptr;
+        slot.isMounted = false;
+        slot.trayShadowEnabled = false;
+        slot.lastTrayShadowSignature = 0;
+
+        if (!slot.unloaded) {
+            if (slot.backgroundFill && slot.savedFillState) {
+                slot.backgroundFill.Opacity(slot.originalFillOpacity);
+                slot.backgroundFill.Visibility(slot.originalFillVisibility);
+                slot.savedFillState = false;
+            }
+            if (slot.backgroundStroke && slot.savedStrokeState) {
+                slot.backgroundStroke.Opacity(slot.originalStrokeOpacity);
+                slot.backgroundStroke.Visibility(slot.originalStrokeVisibility);
+                slot.savedStrokeState = false;
+            }
+        }
+
+        if (releaseTargets) {
+            slot.backgroundControl = nullptr;
+            slot.backgroundFill = nullptr;
+            slot.backgroundStroke = nullptr;
+            slot.systemTrayFrame = nullptr;
+        }
+    } catch (const winrt::hresult_error& ex) {
+        TapLogger::Instance().Warn("RestoreSlotOnUiThread winrt exception: " + TapLogger::FormatHResult(ex.code()));
+    } catch (...) {
+        TapLogger::Instance().Warn("RestoreSlotOnUiThread unknown exception.");
     }
 }
 
@@ -1257,7 +1555,7 @@ void VisualTreeTap::RestoreSessionAsync(
     {
         std::lock_guard<std::mutex> lock(mutex_);
         dispatcher = taskbarDispatcher_;
-        pendingSurfaceHandle_.Reset();
+        pendingMounts_.clear();
     }
 
     if (!dispatcher) {
@@ -1292,57 +1590,24 @@ void VisualTreeTap::RestoreTaskbarOnUiThread(
 ) noexcept {
     try {
         auto& log = TapLogger::Instance();
+        const std::size_t slotCount = slots_.size();
 
-        if (systemTrayFrame_ && hasTrayLayoutUpdatedToken_) {
-            if (auto trayFe = systemTrayFrame_.try_as<winrt::Windows::UI::Xaml::FrameworkElement>()) {
-                trayFe.LayoutUpdated(trayLayoutUpdatedToken_);
-            }
-            hasTrayLayoutUpdatedToken_ = false;
-        }
-        ClearTrayShadowsOnUiThread();
-
-        if (backgroundControl_) {
-            if (hasSizeChangedToken_) {
-                if (auto fe = backgroundControl_.try_as<winrt::Windows::UI::Xaml::FrameworkElement>()) {
-                    fe.SizeChanged(sizeChangedToken_);
-                }
-                hasSizeChangedToken_ = false;
-            }
-            winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::SetElementChildVisual(backgroundControl_, nullptr);
-        }
-        trayShadowContainer_ = nullptr;
-        rootContainer_ = nullptr;
-        mountedSprite_ = nullptr;
-        mountedBrush_ = nullptr;
-        mountedSurface_ = nullptr;
-        isMounted_ = false;
-        trayShadowEnabled_ = false;
-        lastTrayShadowSignature_ = 0;
-
-        if (backgroundFill_ && savedFillState_) {
-            backgroundFill_.Opacity(originalFillOpacity_);
-            backgroundFill_.Visibility(originalFillVisibility_);
-            savedFillState_ = false;
-        }
-        if (backgroundStroke_ && savedStrokeState_) {
-            backgroundStroke_.Opacity(originalStrokeOpacity_);
-            backgroundStroke_.Visibility(originalStrokeVisibility_);
-            savedStrokeState_ = false;
+        for (auto& [key, slot] : slots_) {
+            RestoreSlotOnUiThread(slot, releaseTargets);
         }
 
         if (releaseTargets) {
+            slots_.clear();
             std::lock_guard<std::mutex> lock(mutex_);
-            backgroundControl_ = nullptr;
-            backgroundFill_ = nullptr;
-            backgroundStroke_ = nullptr;
-            systemTrayFrame_ = nullptr;
+            readySlotKeys_.clear();
+            pendingMounts_.clear();
             taskbarDispatcher_ = nullptr;
         }
 
         const double elapsedMs = ElapsedMsSinceQpc(triggerQpc);
         std::ostringstream oss;
         oss << std::fixed << std::setprecision(2)
-            << "Native taskbar restored cleanly (reason=" << reason
+            << "All " << slotCount << " native taskbar(s) restored cleanly (reason=" << reason
             << ", recoveryLatency=" << elapsedMs << " ms, dormant="
             << (releaseTargets ? "false" : "true") << ").";
         log.Info(oss.str());
@@ -1355,9 +1620,81 @@ void VisualTreeTap::RestoreTaskbarOnUiThread(
     }
 }
 
+void LogTaskbarHwndsInExplorer() noexcept {
+    try {
+        auto& log = TapLogger::Instance();
+        const DWORD selfPid = ::GetCurrentProcessId();
+        struct EnumCtx {
+            DWORD pid = 0;
+            int count = 0;
+        } ctx{selfPid, 0};
+
+        ::EnumWindows(
+            [](HWND hwnd, LPARAM lParam) -> BOOL {
+                auto* c = reinterpret_cast<EnumCtx*>(lParam);
+                DWORD pid = 0;
+                ::GetWindowThreadProcessId(hwnd, &pid);
+                if (pid != c->pid) {
+                    return TRUE;
+                }
+                wchar_t cls[128]{};
+                if (::GetClassNameW(hwnd, cls, 128) <= 0) {
+                    return TRUE;
+                }
+                const std::wstring clsStr(cls);
+                if (clsStr != L"Shell_TrayWnd" && clsStr != L"Shell_SecondaryTrayWnd") {
+                    return TRUE;
+                }
+                ++c->count;
+
+                RECT rc{};
+                ::GetWindowRect(hwnd, &rc);
+                const UINT dpi = ::GetDpiForWindow(hwnd);
+                const float scale = (dpi > 0) ? (static_cast<float>(dpi) / 96.0f) : 1.0f;
+                const HMONITOR mon = ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                MONITORINFOEXW mi{};
+                mi.cbSize = sizeof(mi);
+                std::string devName = "<unknown>";
+                RECT monRc{};
+                if (mon != nullptr && ::GetMonitorInfoW(mon, &mi)) {
+                    devName = TapLogger::WideToUtf8(mi.szDevice);
+                    monRc = mi.rcMonitor;
+                }
+
+                std::ostringstream oss;
+                oss << "[TASKBAR-HWND #" << c->count << "] class=" << TapLogger::WideToUtf8(clsStr)
+                    << " hwnd=0x" << std::hex << reinterpret_cast<std::uintptr_t>(hwnd)
+                    << " hmon=0x" << reinterpret_cast<std::uintptr_t>(mon)
+                    << std::dec << " dev=\"" << devName << "\""
+                    << " rect=(" << rc.left << "," << rc.top << "," << rc.right << "," << rc.bottom << ")"
+                    << " px=" << (rc.right - rc.left) << "x" << (rc.bottom - rc.top)
+                    << " dpi=" << dpi << " scale=" << std::fixed << std::setprecision(2) << scale
+                    << " logical=" << (static_cast<float>(rc.right - rc.left) / scale)
+                    << "x" << (static_cast<float>(rc.bottom - rc.top) / scale)
+                    << " monRect=(" << monRc.left << "," << monRc.top << "," << monRc.right << "," << monRc.bottom << ")";
+
+                HWND bridge = ::FindWindowExW(hwnd, nullptr, L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr);
+                if (bridge != nullptr) {
+                    RECT brc{};
+                    ::GetWindowRect(bridge, &brc);
+                    oss << " bridgeHwnd=0x" << std::hex << reinterpret_cast<std::uintptr_t>(bridge)
+                        << std::dec << " bridgeRect=(" << brc.left << "," << brc.top << "," << brc.right << "," << brc.bottom << ")";
+                }
+                TapLogger::Instance().Info(oss.str());
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(&ctx)
+        );
+        log.Info("[TASKBAR-HWND] Total explorer taskbar HWNDs enumerated: " + std::to_string(ctx.count));
+    } catch (...) {
+        TapLogger::Instance().Warn("LogTaskbarHwndsInExplorer exception.");
+    }
+}
+
 void VisualTreeTap::ProbeDispatcherAndApp() noexcept {
     try {
         auto& log = TapLogger::Instance();
+        LogTaskbarHwndsInExplorer();
         winrt::com_ptr<IXamlDiagnostics> diag;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -1394,7 +1731,7 @@ void VisualTreeTap::ProbeDispatcherAndApp() noexcept {
 
 void VisualTreeTap::ProbeInspectableOnUiThread(
     InstanceHandle handle,
-    const std::string& /*typeName*/,
+    const std::string& typeName,
     const std::string& elemName
 ) noexcept {
     try {
@@ -1414,6 +1751,23 @@ void VisualTreeTap::ProbeInspectableOnUiThread(
         }
 
         const std::string runtimeClass = GetInspectableClassName(inspectable.Get());
+
+        // Check if this handle itself implements IDesktopWindowXamlSourceNative
+        {
+            Microsoft::WRL::ComPtr<IDesktopWindowXamlSourceNative> dwxsNative;
+            if (SUCCEEDED(inspectable.As(&dwxsNative)) && dwxsNative) {
+                HWND islandHwnd = nullptr;
+                const HRESULT hrHwnd = dwxsNative->get_WindowHandle(&islandHwnd);
+                std::ostringstream oss;
+                oss << "[DWXS-NATIVE] handle=0x" << std::hex << handle
+                    << " type=\"" << typeName << "\" class=\"" << runtimeClass << "\""
+                    << " get_WindowHandle -> " << TapLogger::FormatHResult(hrHwnd)
+                    << " islandHwnd=0x" << reinterpret_cast<std::uintptr_t>(islandHwnd)
+                    << " parentHwnd=0x" << reinterpret_cast<std::uintptr_t>(islandHwnd ? ::GetParent(islandHwnd) : nullptr);
+                TapLogger::Instance().Info(oss.str());
+            }
+        }
+
         winrt::Windows::Foundation::IInspectable wfInspectable{nullptr};
         winrt::copy_from_abi(wfInspectable, inspectable.Get());
 
@@ -1427,17 +1781,230 @@ void VisualTreeTap::ProbeInspectableOnUiThread(
         }
 
         auto dispatcher = uiElement.Dispatcher();
-        auto inspectBody = [this, uiElement, elemName, runtimeClass]() {
+        auto inspectBody = [this, handle, typeName, uiElement, elemName, runtimeClass]() {
             try {
                 auto& innerLog = TapLogger::Instance();
                 std::ostringstream detail;
-                detail << "[UI-THREAD PROBE] name=\"" << elemName << "\" class=\"" << runtimeClass << "\"";
+                detail << "[UI-THREAD PROBE] handle=0x" << std::hex << handle
+                       << std::dec << " type=\"" << typeName << "\""
+                       << " name=\"" << elemName << "\" class=\"" << runtimeClass << "\"";
                 if (auto fe = uiElement.try_as<winrt::Windows::UI::Xaml::FrameworkElement>()) {
-                    detail << " ActualSize=" << fe.ActualWidth() << "x" << fe.ActualHeight()
+                    detail << " ActualSize=" << std::fixed << std::setprecision(2)
+                           << fe.ActualWidth() << "x" << fe.ActualHeight()
                            << " Opacity=" << fe.Opacity()
                            << " Visibility=" << static_cast<int>(fe.Visibility());
                 }
+
+                const auto offset = uiElement.ActualOffset();
+                detail << " ActualOffset=(" << std::fixed << std::setprecision(2)
+                       << offset.x << "," << offset.y << ")";
+
+                try {
+                    auto xf = uiElement.TransformToVisual(nullptr);
+                    if (xf) {
+                        const auto pt = xf.TransformPoint({0.0f, 0.0f});
+                        detail << " ToRoot=(" << pt.X << "," << pt.Y << ")";
+                    }
+                } catch (...) {
+                }
+
+                try {
+                    auto xamlRoot = uiElement.XamlRoot();
+                    if (xamlRoot) {
+                        const auto rootSize = xamlRoot.Size();
+                        const double scale = xamlRoot.RasterizationScale();
+                        const auto rootAbi = reinterpret_cast<std::uintptr_t>(winrt::get_abi(xamlRoot));
+                        detail << " XamlRoot=0x" << std::hex << rootAbi
+                               << std::dec << " rootSize=" << rootSize.Width << "x" << rootSize.Height
+                               << " scale=" << scale;
+                        if (auto rootContent = xamlRoot.Content()) {
+                            const auto contentAbi = reinterpret_cast<std::uintptr_t>(winrt::get_abi(rootContent));
+                            detail << " rootContent=0x" << std::hex << contentAbi << std::dec;
+                        }
+                    } else {
+                        detail << " XamlRoot=<null>";
+                    }
+                } catch (...) {
+                    detail << " XamlRoot=<exception>";
+                }
+
+                try {
+                    auto peer = winrt::Windows::UI::Xaml::Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(uiElement);
+                    if (peer) {
+                        const auto screenRect = peer.GetBoundingRectangle();
+                        detail << " UiaScreenRect=(" << std::fixed << std::setprecision(1)
+                               << screenRect.X << "," << screenRect.Y << ","
+                               << screenRect.Width << "x" << screenRect.Height << ")";
+                    } else {
+                        detail << " UiaScreenRect=<no-peer>";
+                    }
+                } catch (const winrt::hresult_error& ex) {
+                    detail << " UiaScreenRect=<hr=" << TapLogger::FormatHResult(ex.code()) << ">";
+                } catch (...) {
+                    detail << " UiaScreenRect=<exception>";
+                }
+
                 innerLog.Info(detail.str());
+
+                if (typeName == "Taskbar.TaskbarFrame") {
+                    try {
+                        winrt::com_ptr<IVisualTreeService3> vts3;
+                        {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            vts3 = visualTreeService_;
+                        }
+                        if (vts3) {
+                            unsigned int srcCount = 0;
+                            PropertyChainSource* sources = nullptr;
+                            unsigned int propCount = 0;
+                            PropertyChainValue* props = nullptr;
+                            const HRESULT hrProps = vts3->GetPropertyValuesChain(
+                                handle, &srcCount, &sources, &propCount, &props
+                            );
+                            if (SUCCEEDED(hrProps) && props != nullptr) {
+                                std::ostringstream propLog;
+                                propLog << "  [TaskbarFrame Props] handle=0x" << std::hex << handle
+                                        << std::dec << " totalProps=" << propCount;
+                                int shown = 0;
+                                for (unsigned int i = 0; i < propCount; ++i) {
+                                    const std::string pName = SafeBstrToUtf8(props[i].PropertyName);
+                                    const std::string pVal = SafeBstrToUtf8(props[i].Value);
+                                    const std::string pLower = ToLowerAscii(pName);
+                                    const bool interestingProp =
+                                        pLower.find("monitor") != std::string::npos ||
+                                        pLower.find("screen") != std::string::npos ||
+                                        pLower.find("primary") != std::string::npos ||
+                                        pLower.find("hwnd") != std::string::npos ||
+                                        pLower.find("window") != std::string::npos ||
+                                        pLower.find("display") != std::string::npos ||
+                                        pLower.find("rect") != std::string::npos ||
+                                        pLower.find("bound") != std::string::npos ||
+                                        pLower.find("position") != std::string::npos ||
+                                        pLower.find("alignment") != std::string::npos ||
+                                        pLower.find("tag") != std::string::npos ||
+                                        pLower.find("name") != std::string::npos ||
+                                        pLower.find("automation") != std::string::npos ||
+                                        pLower.find("taskbar") != std::string::npos ||
+                                        pLower.find("secondary") != std::string::npos;
+                                    if (interestingProp && shown < 40) {
+                                        propLog << "\n    - " << pName << " = \"" << pVal << "\"";
+                                        ++shown;
+                                    }
+                                    if (props[i].PropertyName) ::SysFreeString(props[i].PropertyName);
+                                    if (props[i].Value) ::SysFreeString(props[i].Value);
+                                    if (props[i].Type) ::SysFreeString(props[i].Type);
+                                    if (props[i].DeclaringType) ::SysFreeString(props[i].DeclaringType);
+                                    if (props[i].ValueType) ::SysFreeString(props[i].ValueType);
+                                    if (props[i].ItemType) ::SysFreeString(props[i].ItemType);
+                                }
+                                if (sources != nullptr) {
+                                    for (unsigned int i = 0; i < srcCount; ++i) {
+                                        if (sources[i].Name) ::SysFreeString(sources[i].Name);
+                                        if (sources[i].TargetType) ::SysFreeString(sources[i].TargetType);
+                                    }
+                                    ::CoTaskMemFree(sources);
+                                }
+                                ::CoTaskMemFree(props);
+                                innerLog.Info(propLog.str());
+                            }
+                        }
+
+                        if (auto xamlRoot = uiElement.XamlRoot()) {
+                            Microsoft::WRL::ComPtr<IUnknown> xrUnk;
+                            void* rawXr = nullptr;
+                            winrt::copy_to_abi(xamlRoot, rawXr);
+                            xrUnk.Attach(static_cast<IUnknown*>(rawXr));
+                            Microsoft::WRL::ComPtr<IDesktopWindowXamlSourceNative> xrNative;
+                            if (SUCCEEDED(xrUnk.As(&xrNative)) && xrNative) {
+                                HWND h = nullptr;
+                                const HRESULT hrH = xrNative->get_WindowHandle(&h);
+                                std::ostringstream oss;
+                                oss << "  [XamlRoot->DWXS-NATIVE] hr=" << TapLogger::FormatHResult(hrH)
+                                    << " hwnd=0x" << std::hex << reinterpret_cast<std::uintptr_t>(h);
+                                innerLog.Info(oss.str());
+                            }
+                        }
+
+                        if (auto fe = uiElement.try_as<winrt::Windows::UI::Xaml::FrameworkElement>()) {
+                            if (auto dc = fe.DataContext()) {
+                                Microsoft::WRL::ComPtr<::IInspectable> dcInsp;
+                                void* rawDc = nullptr;
+                                winrt::copy_to_abi(dc, rawDc);
+                                dcInsp.Attach(static_cast<::IInspectable*>(rawDc));
+                                innerLog.Info(
+                                    "  [TaskbarFrame DataContext] handle=0x" +
+                                    ([&]() { std::ostringstream s; s << std::hex << handle; return s.str(); })() +
+                                    " class=" + GetInspectableClassName(dcInsp.Get())
+                                );
+                            }
+                        }
+
+                        std::ostringstream chain;
+                        chain << "  [TaskbarFrame AncestorChain] handle=0x" << std::hex << handle;
+                        winrt::Windows::UI::Xaml::DependencyObject cur = uiElement;
+                        for (int depth = 0; depth < 12; ++depth) {
+                            auto parent = winrt::Windows::UI::Xaml::Media::VisualTreeHelper::GetParent(cur);
+                            if (!parent) {
+                                break;
+                            }
+                            Microsoft::WRL::ComPtr<::IInspectable> pInsp;
+                            void* rawP = nullptr;
+                            winrt::copy_to_abi(parent, rawP);
+                            pInsp.Attach(static_cast<::IInspectable*>(rawP));
+                            chain << "\n    [" << std::dec << (depth + 1) << "] abi=0x"
+                                  << std::hex << reinterpret_cast<std::uintptr_t>(winrt::get_abi(parent))
+                                  << " class=" << GetInspectableClassName(pInsp.Get());
+                            if (auto pFe = parent.try_as<winrt::Windows::UI::Xaml::FrameworkElement>()) {
+                                chain << " name=\"" << TapLogger::WideToUtf8(std::wstring_view(pFe.Name()))
+                                      << "\" size=" << std::dec << pFe.ActualWidth() << "x" << pFe.ActualHeight();
+                            }
+                            cur = parent;
+                        }
+                        innerLog.Info(chain.str());
+                    } catch (...) {
+                        innerLog.Warn("  [TaskbarFrame AncestorChain] exception.");
+                    }
+                }
+
+                if (typeName == "Taskbar.TaskbarBackground" && elemName == "BackgroundControl") {
+                    try {
+                        const int childCount = winrt::Windows::UI::Xaml::Media::VisualTreeHelper::GetChildrenCount(uiElement);
+                        std::ostringstream kids;
+                        kids << "  [BackgroundControl Children] handle=0x" << std::hex << handle
+                             << std::dec << " count=" << childCount;
+                        for (int i = 0; i < childCount; ++i) {
+                            auto child = winrt::Windows::UI::Xaml::Media::VisualTreeHelper::GetChild(uiElement, i);
+                            if (!child) {
+                                continue;
+                            }
+                            Microsoft::WRL::ComPtr<::IInspectable> cInsp;
+                            void* rawC = nullptr;
+                            winrt::copy_to_abi(child, rawC);
+                            cInsp.Attach(static_cast<::IInspectable*>(rawC));
+                            kids << "\n    [" << i << "] class=" << GetInspectableClassName(cInsp.Get());
+                            if (auto cFe = child.try_as<winrt::Windows::UI::Xaml::FrameworkElement>()) {
+                                kids << " name=\"" << TapLogger::WideToUtf8(std::wstring_view(cFe.Name()))
+                                     << "\" size=" << cFe.ActualWidth() << "x" << cFe.ActualHeight()
+                                     << " vis=" << static_cast<int>(cFe.Visibility())
+                                     << " op=" << cFe.Opacity();
+                            }
+                        }
+                        innerLog.Info(kids.str());
+                    } catch (...) {
+                        innerLog.Warn("  [BackgroundControl Children] exception.");
+                    }
+                }
+
+                if (typeName == "SystemTray.SystemTrayFrame") {
+                    try {
+                        const int childCount = winrt::Windows::UI::Xaml::Media::VisualTreeHelper::GetChildrenCount(uiElement);
+                        std::ostringstream tray;
+                        tray << "  [SystemTrayFrame Info] handle=0x" << std::hex << handle
+                             << std::dec << " directChildren=" << childCount;
+                        innerLog.Info(tray.str());
+                    } catch (...) {
+                    }
+                }
 
                 if (!compositorProbed_.exchange(true)) {
                     auto visual = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(uiElement);

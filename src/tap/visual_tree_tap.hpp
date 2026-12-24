@@ -21,16 +21,17 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace tintide::tap {
 
 // Supports two modes via InitializeXamlDiagnosticsEx wszInitializationData:
-// - "probe"         : Step 0A read-only visual tree & compositor diagnostic dump
-// - "serve:<hex64>" : One-shot zero-reentrancy handle scan, immediate Unadvise +
-//                     site release, followed by a persistent dormant Named Pipe
-//                     server (\\.\pipe\TintideTapServer_<explorerPid>) so Tintide.exe
-//                     can detach & reconnect indefinitely without re-injecting.
+// - "probe"         : Read-only visual tree & compositor diagnostic dump
+// - "serve:<hex64>" : One-shot zero-reentrancy multi-monitor handle scan, immediate
+//                     Unadvise + site release, followed by a persistent dormant Named Pipe
+//                     server (\\.\pipe\TintideTapServerV2_<explorerPid>) so Tintide.exe
+//                     can mount/detach/reconnect all monitors without re-injecting.
 class VisualTreeTap : public winrt::implements<VisualTreeTap, IObjectWithSite, IVisualTreeServiceCallback2> {
 public:
     VisualTreeTap() = default;
@@ -60,7 +61,54 @@ private:
         PersistentServe = 1
     };
 
-    // Step 0A Read-Only Probe helpers
+    // UI-thread-owned per-taskbar slot (ONLY mutated/released on taskbarDispatcher_ UI thread
+    // after initial single-threaded resolution in ResolveCapturedTargetsAfterScan).
+    struct TaskbarSlot {
+        std::uint64_t taskbarHwnd = 0;
+        bool isPrimary = false;
+        bool unloaded = false;
+
+        winrt::Windows::UI::Xaml::UIElement backgroundControl{nullptr};
+        winrt::Windows::UI::Xaml::UIElement backgroundFill{nullptr};
+        winrt::Windows::UI::Xaml::UIElement backgroundStroke{nullptr};
+        winrt::Windows::UI::Xaml::UIElement systemTrayFrame{nullptr};
+
+        bool savedFillState = false;
+        winrt::Windows::UI::Xaml::Visibility originalFillVisibility = winrt::Windows::UI::Xaml::Visibility::Visible;
+        double originalFillOpacity = 1.0;
+
+        bool savedStrokeState = false;
+        winrt::Windows::UI::Xaml::Visibility originalStrokeVisibility = winrt::Windows::UI::Xaml::Visibility::Visible;
+        double originalStrokeOpacity = 1.0;
+
+        winrt::Windows::UI::Composition::ICompositionSurface mountedSurface{nullptr};
+        winrt::Windows::UI::Composition::CompositionSurfaceBrush mountedBrush{nullptr};
+        winrt::Windows::UI::Composition::SpriteVisual mountedSprite{nullptr};
+        winrt::Windows::UI::Composition::ContainerVisual rootContainer{nullptr};
+        winrt::Windows::UI::Composition::ContainerVisual trayShadowContainer{nullptr};
+
+        winrt::event_token sizeChangedToken{};
+        bool hasSizeChangedToken = false;
+        winrt::event_token unloadedToken{};
+        bool hasUnloadedToken = false;
+        winrt::event_token trayLayoutUpdatedToken{};
+        bool hasTrayLayoutUpdatedToken = false;
+
+        bool isMounted = false;
+        bool desiredVisible = true;
+        bool trayShadowEnabled = false;
+        bool trayShadowLightTheme = false;
+        std::uint64_t lastTrayShadowSignature = 0;
+    };
+
+    struct PendingMount {
+        UniqueHandle surfaceHandle;
+        float logicalWidth = 0.0f;
+        float logicalHeight = 0.0f;
+        bool visible = true;
+    };
+
+    // Read-Only Probe helpers
     void ProbeDispatcherAndApp() noexcept;
     void ProbeInspectableOnUiThread(
         InstanceHandle handle,
@@ -69,17 +117,24 @@ private:
     ) noexcept;
     void FinalizeProbeAndUnadvise(const char* reason) noexcept;
 
-    // Step 0B+ Zero-Reentrancy Scan & Persistent Dormant Server helpers
-    bool IsDescendantOf(InstanceHandle node, InstanceHandle ancestor) const;
+    // Zero-Reentrancy Multi-Monitor Scan & Persistent Dormant Server helpers
+    InstanceHandle FindRootHandleLocked(InstanceHandle node) const;
     bool ResolveCapturedTargetsAfterScan(IXamlDiagnostics* diag) noexcept;
     void StartPersistentPipeServerThread() noexcept;
-    void DispatchMountOnUiThread(std::uint64_t sessionGen) noexcept;
-    void MountSurfaceOnUiThread(std::uint64_t sessionGen) noexcept;
-    void SyncSpriteSizeOnUiThread(std::uint64_t sessionGen, float fallbackW, float fallbackH) noexcept;
-    void SetVisualVisibleOnUiThread(bool visible) noexcept;
-    void SetTrayShadowOnUiThread(bool enabled, bool lightTheme) noexcept;
-    void RebuildTrayShadowsOnUiThread(bool forceRebuild) noexcept;
-    void ClearTrayShadowsOnUiThread() noexcept;
+    void DispatchMountOnUiThread(std::uint64_t sessionGen, std::uint64_t targetHwnd) noexcept;
+    void MountSurfaceOnUiThread(std::uint64_t sessionGen, std::uint64_t targetHwnd) noexcept;
+    void UnmountSlotOnUiThread(std::uint64_t targetHwnd) noexcept;
+    void SyncSpriteSizeOnUiThread(
+        std::uint64_t sessionGen,
+        std::uint64_t targetHwnd,
+        float fallbackW,
+        float fallbackH
+    ) noexcept;
+    void SetVisualVisibleOnUiThread(bool visible, std::uint64_t targetHwnd) noexcept;
+    void SetTrayShadowOnUiThread(bool enabled, bool lightTheme, std::uint64_t targetHwnd) noexcept;
+    void RebuildTrayShadowsForSlotOnUiThread(TaskbarSlot& slot, bool forceRebuild) noexcept;
+    void ClearTrayShadowsForSlotOnUiThread(TaskbarSlot& slot) noexcept;
+    void RestoreSlotOnUiThread(TaskbarSlot& slot, bool releaseTargets) noexcept;
     void RestoreSessionAsync(
         std::uint64_t sessionGen,
         const char* reason,
@@ -116,49 +171,23 @@ private:
     std::string detectedCompositor_ = "Unknown";
     std::vector<std::string> candidateNodes_;
 
-    // Pure-data handle scan results (protected by mutex_)
+    // Pure-data handle scan results (protected by mutex_, cleared immediately after scan)
     std::unordered_map<InstanceHandle, InstanceHandle> parentMap_;
-    InstanceHandle backgroundControlHandle_ = 0;
-    InstanceHandle backgroundFillHandle_ = 0;
-    InstanceHandle backgroundStrokeHandle_ = 0;
-    InstanceHandle systemTrayFrameHandle_ = 0;
+    std::vector<InstanceHandle> scannedBackgroundControls_;
+    std::vector<InstanceHandle> scannedBackgroundFills_;
+    std::vector<InstanceHandle> scannedBackgroundStrokes_;
+    std::vector<InstanceHandle> scannedSystemTrayFrames_;
 
-    // UI-thread-owned WinRT objects (ONLY mutated/released on taskbarDispatcher_ UI thread)
+    // Thread-safe shared state between pipe server and UI thread (protected by mutex_)
     winrt::Windows::UI::Core::CoreDispatcher taskbarDispatcher_{nullptr};
-    winrt::Windows::UI::Xaml::UIElement backgroundControl_{nullptr};
-    winrt::Windows::UI::Xaml::UIElement backgroundFill_{nullptr};
-    winrt::Windows::UI::Xaml::UIElement backgroundStroke_{nullptr};
-    winrt::Windows::UI::Xaml::UIElement systemTrayFrame_{nullptr};
-
-    bool savedFillState_ = false;
-    winrt::Windows::UI::Xaml::Visibility originalFillVisibility_ = winrt::Windows::UI::Xaml::Visibility::Visible;
-    double originalFillOpacity_ = 1.0;
-
-    bool savedStrokeState_ = false;
-    winrt::Windows::UI::Xaml::Visibility originalStrokeVisibility_ = winrt::Windows::UI::Xaml::Visibility::Visible;
-    double originalStrokeOpacity_ = 1.0;
-
-    winrt::Windows::UI::Composition::ICompositionSurface mountedSurface_{nullptr};
-    winrt::Windows::UI::Composition::CompositionSurfaceBrush mountedBrush_{nullptr};
-    winrt::Windows::UI::Composition::SpriteVisual mountedSprite_{nullptr};
-    winrt::Windows::UI::Composition::ContainerVisual rootContainer_{nullptr};
-    winrt::Windows::UI::Composition::ContainerVisual trayShadowContainer_{nullptr};
-    winrt::event_token sizeChangedToken_{};
-    bool hasSizeChangedToken_ = false;
-    winrt::event_token trayLayoutUpdatedToken_{};
-    bool hasTrayLayoutUpdatedToken_ = false;
-    bool isMounted_ = false;
-    bool trayShadowEnabled_ = false;
-    bool trayShadowLightTheme_ = false;
-    std::uint64_t lastTrayShadowSignature_ = 0;
-
-    // Pending surface parameters for next MountSurfaceOnUiThread (protected by mutex_)
-    UniqueHandle pendingSurfaceHandle_;
-    float requestedLogicalWidth_ = 0.0f;
-    float requestedLogicalHeight_ = 0.0f;
-    bool desiredVisible_ = true;
+    std::unordered_set<std::uint64_t> readySlotKeys_;
+    std::unordered_map<std::uint64_t, PendingMount> pendingMounts_;
+    bool desiredGlobalVisible_ = true;
     bool desiredTrayShadow_ = false;
     bool desiredTrayShadowLightTheme_ = false;
+
+    // UI-thread-owned per-taskbar slots (keyed by Shell_TrayWnd / Shell_SecondaryTrayWnd HWND)
+    std::unordered_map<std::uint64_t, TaskbarSlot> slots_;
 
     Watchdog watchdog_;
 };

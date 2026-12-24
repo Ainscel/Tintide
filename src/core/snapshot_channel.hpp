@@ -7,6 +7,7 @@
 #include <functional>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 namespace tintide {
 
@@ -15,6 +16,12 @@ struct SurfaceSpec {
     std::uint32_t heightPx = 60;
     float logicalWidth = 1536.0f;
     float logicalHeight = 48.0f;
+};
+
+struct TaskbarSurfaceSpec {
+    std::uint64_t taskbarKey = 0;
+    bool isPrimary = false;
+    SurfaceSpec spec{};
 };
 
 // Lightweight thread-safe snapshot bridge between the UI/sensor main thread
@@ -82,6 +89,31 @@ public:
         return true;
     }
 
+    void PublishSurfaceSpecs(std::vector<TaskbarSurfaceSpec> specs) {
+        {
+            std::lock_guard<std::mutex> lock(surfaceMutex_);
+            if (!specs.empty()) {
+                latestSurface_ = specs.front().spec;
+            }
+            latestSurfaceSpecs_ = std::move(specs);
+        }
+        surfaceSpecsGen_.fetch_add(1, std::memory_order_release);
+        NotifyWake();
+    }
+
+    bool PollSurfaceSpecs(std::uint64_t& inOutGeneration, std::vector<TaskbarSurfaceSpec>& outSpecs) const {
+        const std::uint64_t currentGen = surfaceSpecsGen_.load(std::memory_order_acquire);
+        if (currentGen == inOutGeneration) {
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(surfaceMutex_);
+            outSpecs = latestSurfaceSpecs_;
+        }
+        inOutGeneration = currentGen;
+        return true;
+    }
+
 private:
     void NotifyWake() const {
         std::function<void()> cb;
@@ -100,7 +132,9 @@ private:
 
     mutable std::mutex surfaceMutex_;
     SurfaceSpec latestSurface_{};
+    std::vector<TaskbarSurfaceSpec> latestSurfaceSpecs_;
     std::atomic<std::uint64_t> surfaceGen_{0};
+    std::atomic<std::uint64_t> surfaceSpecsGen_{0};
 
     mutable std::mutex wakeMutex_;
     std::function<void()> wakeCallback_;

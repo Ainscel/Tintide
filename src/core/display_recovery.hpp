@@ -27,6 +27,24 @@ inline constexpr std::uint32_t kDxgiErrorDriverInternal = 0x887A0020u;
            std::fabs(current.logicalHeight - target.logicalHeight) > logicalEps;
 }
 
+[[nodiscard]] inline bool SurfaceSpecListChanged(
+    const std::vector<TaskbarSurfaceSpec>& current,
+    const std::vector<TaskbarSurfaceSpec>& target,
+    float logicalEps = 0.25f
+) noexcept {
+    if (current.size() != target.size()) {
+        return true;
+    }
+    for (std::size_t i = 0; i < current.size(); ++i) {
+        if (current[i].taskbarKey != target[i].taskbarKey ||
+            current[i].isPrimary != target[i].isPrimary ||
+            SurfaceSpecChanged(current[i].spec, target[i].spec, logicalEps)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 [[nodiscard]] inline bool IsDeviceLostHResult(long hr) noexcept {
     const auto code = static_cast<std::uint32_t>(hr);
     return code == kDxgiErrorDeviceRemoved ||

@@ -19,7 +19,8 @@ inline constexpr wchar_t kTapDllFileName[] = L"Tintide.TaskbarTap.dll";
 inline constexpr wchar_t kTapLogFileName[] = L"tintide_tap.log";
 inline constexpr wchar_t kProbeInitPrefix[] = L"probe";
 inline constexpr wchar_t kServeInitPrefix[] = L"serve:";
-inline constexpr wchar_t kTapServerPipePrefix[] = L"\\\\.\\pipe\\TintideTapServer_";
+inline constexpr wchar_t kLegacyTapServerPipePrefix[] = L"\\\\.\\pipe\\TintideTapServer_";
+inline constexpr wchar_t kTapServerPipePrefix[] = L"\\\\.\\pipe\\TintideTapServerV2_";
 
 inline constexpr std::uint32_t kTapMessageMagic = 0x54494E54u; // 'TINT'
 
@@ -27,10 +28,11 @@ enum class TapCommand : std::uint32_t {
     Hello = 1,
     MountSurface = 2,
     SetVisible = 3,
-    Detach = 4,       // Restores native taskbar; TAP stays dormant for instant reconnect
-    ShutdownTap = 5,  // Restores native taskbar & stops dormant TAP server (DLL upgrade)
-    SyncSize = 6,     // Verifies active mount health & syncs SpriteVisual logical size on UI thread
-    SetTrayShadow = 7 // Enables/disables contour-hugging DropShadow behind SystemTray text & icons
+    Detach = 4,        // Restores all native taskbars; TAP stays dormant for instant reconnect
+    ShutdownTap = 5,   // Restores all native taskbars & stops dormant TAP server (DLL upgrade)
+    SyncSize = 6,      // Verifies target slot health & syncs SpriteVisual logical size on UI thread
+    SetTrayShadow = 7, // Enables/disables contour-hugging DropShadow behind SystemTray text & icons
+    UnmountSurface = 8 // Restores & unmounts a single target taskbar slot without detaching others
 };
 
 enum class TapStatus : std::uint32_t {
@@ -40,11 +42,25 @@ enum class TapStatus : std::uint32_t {
     Failed = 3
 };
 
+// Legacy v1 48-byte message layout retained solely for graceful ShutdownTap upgrade of older dormant TAPs.
+struct LegacyTapMessageV1 {
+    std::uint32_t magic = kTapMessageMagic;
+    TapCommand command = TapCommand::ShutdownTap;
+    std::uint64_t surfaceHandleValue = 0;
+    std::uint64_t hostProcessHandleValue = 0;
+    std::uint64_t dllHash = 0;
+    float logicalWidth = 0.0f;
+    float logicalHeight = 0.0f;
+    std::uint32_t visible = 1;
+    std::uint32_t reserved = 0;
+};
+
 struct TapMessage {
     std::uint32_t magic = kTapMessageMagic;
     TapCommand command = TapCommand::Hello;
+    std::uint64_t targetTaskbarHwnd = 0;      // 0 = broadcast (SetVisible/SetTrayShadow/Detach); non-zero = specific Shell_*TrayWnd
     std::uint64_t surfaceHandleValue = 0;     // MountSurface: duplicated DComp surface handle
-    std::uint64_t hostProcessHandleValue = 0; // MountSurface: duplicated host process handle (SYNCHRONIZE)
+    std::uint64_t hostProcessHandleValue = 0; // MountSurface: optional duplicated host process handle (SYNCHRONIZE)
     std::uint64_t dllHash = 0;                // Hello: FNV-1a 64-bit hash of host's Tintide.TaskbarTap.dll
     float logicalWidth = 0.0f;
     float logicalHeight = 0.0f;
@@ -58,7 +74,8 @@ struct TapReply {
     std::uint64_t dllHash = 0;
 };
 
-static_assert(sizeof(TapMessage) == 48, "TapMessage binary layout must remain fixed across processes");
+static_assert(sizeof(LegacyTapMessageV1) == 48, "LegacyTapMessageV1 layout must stay 48 bytes");
+static_assert(sizeof(TapMessage) == 56, "TapMessage binary layout must remain fixed across processes");
 static_assert(sizeof(TapReply) == 16, "TapReply binary layout must remain fixed across processes");
 
 } // namespace tintide::tap
